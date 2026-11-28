@@ -37,7 +37,7 @@ jobs:
         with:
           # cargo-ndk: `api:cfg` takes Android's C toolchain from `cargo ndk-env`.
           install_args: cargo-binstall cargo-deny cargo:cargo-public-api cargo:cargo-ndk
-      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # A session bus for the D-Bus tests, which fail without one under CI.
       - run: dbus-run-session -- mise run check
@@ -56,7 +56,7 @@ jobs:
       - uses: jdx/mise-action@f5be966e4a917d54244728e6a5fdcd1d93a35e6c # v5.2.6
         with:
           install_args: github:obi1kenobi/cargo-semver-checks
-      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
@@ -83,7 +83,7 @@ jobs:
       - uses: jdx/mise-action@f5be966e4a917d54244728e6a5fdcd1d93a35e6c # v5.2.6
         with:
           install_args: cargo-binstall cargo:cargo-public-api ${{ matrix.tools }}
-      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: mise run api:cfg:render
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -121,7 +121,7 @@ jobs:
       - uses: jdx/mise-action@f5be966e4a917d54244728e6a5fdcd1d93a35e6c # v5.2.6
         with:
           install_args: cargo-binstall cargo:cargo-public-api cargo:cargo-ndk github:obi1kenobi/cargo-semver-checks
-      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: mise run gates:selftest
 
@@ -159,7 +159,7 @@ jobs:
       - uses: jdx/mise-action@f5be966e4a917d54244728e6a5fdcd1d93a35e6c # v5.2.6
         with:
           install: false
-      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: ${{ matrix.session }} mise run test
 
@@ -174,7 +174,7 @@ jobs:
       - uses: jdx/mise-action@f5be966e4a917d54244728e6a5fdcd1d93a35e6c # v5.2.6
         with:
           install: false
-      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup toolchain install
       - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --workspace --all-targets --locked --target aarch64-apple-ios
@@ -200,7 +200,7 @@ jobs:
           mise run android:dex
           git diff --exit-code -- crates/euripos/src/platform/android/monitor.dex \
             || { echo "::error::monitor.dex is stale; run mise run android:dex and commit it"; exit 1; }
-      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup toolchain install
       - run: rustup target add aarch64-linux-android x86_64-linux-android
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo ndk --platform "$EURIPOS_ANDROID_API" -t aarch64-linux-android build --workspace --all-targets --locked

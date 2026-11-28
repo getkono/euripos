@@ -5,7 +5,7 @@
 ## Setup
 
 1. Install [mise](https://mise.jdx.dev) and [rustup](https://rustup.rs).
-2. `mise trust && mise install` installs the tools pinned in `mise.toml`. `rust-toolchain.toml` pins the Rust toolchain, which rustup installs on first use.
+2. `mise trust && mise install` installs the tools pinned in `mise.toml`. `rust-toolchain.toml` names the Rust toolchain, the latest stable release, which rustup installs on first use; run `rustup update` when a lint CI reports does not show locally.
 3. `hk install` installs the git hooks: formatting and clippy on pre-commit, convco on commit-msg.
 
 ## Tasks
@@ -25,7 +25,7 @@ mise is the task interface. CI runs these same tasks, so a green `mise run check
 | `mise run api:cfg` | Fails when the public API differs between the platforms this host renders (Linux and Android, with an NDK, on Linux; macOS and iOS on macOS; Windows on Windows) or between feature sets; CI's `api-cfg` job diffs every platform (`api:cfg:render`, `api:cfg:diff DIR`) |
 | `mise run api:semver [base]` | `cargo-semver-checks` against `base` (default `origin/main`); breaking only where a commit declares it |
 | `mise run gates:selftest` | Proves each API gate and clippy pedantic reject a seeded violation |
-| `mise run msrv` | `cargo check` on the declared `rust-version` |
+| `mise run msrv` | `cargo check` on the declared `rust-version`, read from `Cargo.toml`, with the committed lockfile and with a fresh MSRV-aware resolution |
 | `mise run size [target]` | Stripped size of the minimal client for a target; CI holds it to a budget |
 | `mise run commits:check [base]` | Conventional Commits on the branch since `base` |
 
@@ -47,7 +47,7 @@ mise is the task interface. CI runs these same tasks, so a green `mise run check
 
 Edition 2024. The minimum supported Rust version is `rust-version` in the root `Cargo.toml`: the stable release two minor versions behind the current stable when it was last set (1.97 while 1.99 is stable). The `msrv` CI job checks it.
 
-Raising it is a minor change, not a breaking one: use `build(msrv): ...`, never `feat!`, and the changelog records it. The development toolchain in `rust-toolchain.toml` is pinned separately and moves on its own commit.
+Raising it is a minor change, not a breaking one: use `build(msrv): ...`, never `feat!`, and the changelog records it. The development toolchain in `rust-toolchain.toml` is separate: it floats on the latest stable release, and what a new release breaks is fixed in a pull request of its own.
 
 ## Design documents
 
