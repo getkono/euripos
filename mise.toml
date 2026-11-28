@@ -18,7 +18,11 @@ java = "temurin-21.0.12+101.0.LTS"
 cargo.binstall = true
 
 [env]
-# The nightly that `cargo public-api` reads rustdoc JSON from.
+# The nightly that `cargo public-api` reads rustdoc JSON from. Dated, unlike
+# the stable development toolchain: rustdoc's JSON format changes between
+# nightlies, and a cargo-public-api release reads only the format versions it
+# knows, so a floating nightly would break the API gates until the tool caught
+# up. Move it together with the cargo-public-api pin in `[tools]`.
 EURIPOS_API_NIGHTLY = "nightly-2026-10-22"
 # The Android API floor builds target (issue #12).
 EURIPOS_ANDROID_API = "29"
@@ -162,11 +166,26 @@ description = "Prove each static gate fails on a seeded violation"
 run = "scripts/gate-selftest"
 
 [tasks.msrv]
-description = "Check the workspace on the declared rust-version"
-run = [
-  "rustup toolchain install 1.97 --profile minimal --no-self-update",
-  "cargo +1.97 check --workspace --all-targets --locked",
-]
+description = "Check the workspace on the declared rust-version, with the committed and a fresh lockfile"
+# The MSRV is read from `rust-version` in Cargo.toml, never spelled here, and
+# every check names it as `+$msrv`, which outranks rust-toolchain.toml. The
+# committed lockfile must build on it; so must a fresh resolution, which is
+# what a downstream user gets today: resolver 3 prefers releases whose
+# `rust-version` the MSRV meets. The fresh lockfile replaces Cargo.lock only
+# for that check, and the trap puts the committed one back.
+shell = "bash -c"
+run = '''
+set -euo pipefail
+msrv="$(cargo +stable metadata --format-version 1 --no-deps | jq -er '.packages[] | select(.name == "euripos") | .rust_version')"
+rustup toolchain install "$msrv" --profile minimal --no-self-update
+cargo "+$msrv" check --workspace --all-targets --locked
+out="${CARGO_TARGET_DIR:-target}/msrv"
+mkdir -p "$out"
+cp Cargo.lock "$out/Cargo.lock"
+trap 'mv "$out/Cargo.lock" Cargo.lock' EXIT
+cargo +stable generate-lockfile
+cargo "+$msrv" check --workspace --all-targets --locked
+'''
 
 [tasks."commits:check"]
 description = "Conventional Commits on this branch since the default branch"
