@@ -1,0 +1,37 @@
+# Non-required, side-by-side trial of vibe-check v0.2.0-rc.3. It runs next to
+# the existing ci and conventional-commits workflows and gates nothing; the
+# "Replace existing CI with vibe-check" issue tracks whether it replaces them.
+name: vibe-check-trial
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vibe-check-trial-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  vibe-check:
+    name: vibe-check (trial)
+    runs-on: ubuntu-24.04
+    env:
+      # mise.toml's java pin (temurin-21.0.12+101.0.LTS, for android:dex) does
+      # not resolve on linux-x64, and vibe-check runs every tool through
+      # `mise exec`, which installs the whole toolset first. No check here
+      # needs java, so mise leaves it out.
+      MISE_DISABLE_TOOLS: java
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Install the pinned toolchain once, as ci.yml does: vibe-check starts
+      # its checks in parallel, and concurrent rustup installs of the same
+      # toolchain race on rustup's download directory.
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: getkono/vibe-check@40403e38b4d810c90c491ac21a7865d6d673ecba # v0.2.0-rc.3
