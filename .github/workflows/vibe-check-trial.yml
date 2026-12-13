@@ -19,6 +19,12 @@ jobs:
   vibe-check:
     name: vibe-check (trial)
     runs-on: ubuntu-24.04
+    env:
+      # mise.toml's java pin (temurin-21.0.12+101.0.LTS, for android:dex) does
+      # not resolve on linux-x64, and vibe-check runs every tool through
+      # `mise exec`, which installs the whole toolset first. No check here
+      # needs java, so mise leaves it out.
+      MISE_DISABLE_TOOLS: java
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
