@@ -19,11 +19,13 @@ mod cache;
 mod https_rr;
 pub(crate) mod message;
 
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 pub(crate) use https_rr::ServiceRecord;
+use tokio::sync::OnceCell;
 
 use crate::NetworkId;
 
@@ -131,11 +133,16 @@ impl HttpsRecords {
     }
 }
 
+/// The lookups in progress, by network and query name. The lookups hold the
+/// cell, so one that is dropped leaves an entry that no longer upgrades.
+type InFlight = HashMap<(Option<NetworkId>, String), Weak<OnceCell<HttpsRecords>>>;
+
 /// HTTPS record lookups through the platform's resolver, cached per
-/// network.
+/// network. Concurrent lookups of one name on one network share a query.
 #[derive(Debug, Default)]
 pub(crate) struct Resolver {
     cache: cache::Cache,
+    in_flight: Mutex<InFlight>,
 }
 
 impl Resolver {
@@ -164,14 +171,48 @@ impl Resolver {
         let Some(name) = query_name(host, port) else {
             return HttpsRecords::Unknown;
         };
-        if let Some(records) = self.cache.get(network, &name) {
-            return records;
-        }
-        let (records, ttl) = resolve(name.clone(), query).await;
-        if let Some(ttl) = ttl {
-            self.cache.insert(network, &name, records.clone(), ttl);
-        }
-        records
+        // One lookup runs the closure and the others wait for its result.
+        // Where it is dropped first, one of those runs its own.
+        self.join(network, &name)
+            .get_or_init(|| async {
+                let records = if let Some(records) = self.cache.get(network, &name) {
+                    records
+                } else {
+                    let (records, ttl) = resolve(name.clone(), query).await;
+                    if let Some(ttl) = ttl {
+                        self.cache.insert(network, &name, records.clone(), ttl);
+                    }
+                    records
+                };
+                self.leave(network, &name);
+                records
+            })
+            .await
+            .clone()
+    }
+
+    /// The lookup of `name` on `network` in progress, or a new one.
+    fn join(&self, network: Option<NetworkId>, name: &str) -> Arc<OnceCell<HttpsRecords>> {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        in_flight.retain(|_, lookup| lookup.strong_count() > 0);
+        let entry = in_flight.entry((network, name.to_owned())).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lookup = Arc::default();
+            *entry = Arc::downgrade(&lookup);
+            lookup
+        })
+    }
+
+    /// Let no later lookup join the one of `name` on `network`, which has its
+    /// result: from here the cache answers, for the result's TTL.
+    fn leave(&self, network: Option<NetworkId>, name: &str) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(network, name.to_owned()));
     }
 }
 
@@ -257,7 +298,7 @@ async fn resolve(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::time::Duration;
 
@@ -611,6 +652,75 @@ mod tests {
             );
         }
         assert_eq!(zone.queries().len(), 4);
+    }
+
+    /// A lookup of `example.com` whose query, counted in `queries`, takes a
+    /// second and then gives `answer`.
+    async fn slow(
+        resolver: &Resolver,
+        network: u32,
+        queries: &Cell<usize>,
+        answer: Option<Answer>,
+    ) -> HttpsRecords {
+        let network = Some(NetworkId::from_key(&network));
+        resolver
+            .lookup_with(network, "example.com", 443, &async |_: &str| {
+                queries.set(queries.get() + 1);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                answer.clone()
+            })
+            .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_lookups_of_a_name_share_one_query() {
+        // A zero TTL, so that no lookup is answered by the cache.
+        let answer = records(&[service(1, &["h3"])], 0);
+        let resolver = Resolver::default();
+        let queries = Cell::new(0);
+        let (first, second, elsewhere) = tokio::join!(
+            slow(&resolver, 1, &queries, answer.clone()),
+            slow(&resolver, 1, &queries, answer.clone()),
+            slow(&resolver, 2, &queries, answer.clone()),
+        );
+        assert_eq!(first.http3(), Http3::Offered);
+        assert_eq!(first, second);
+        assert_eq!(first, elsewhere);
+        assert_eq!(queries.get(), 2, "one for each network");
+        slow(&resolver, 1, &queries, answer).await;
+        assert_eq!(queries.get(), 3, "a finished lookup is not joined");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_is_shared_with_the_lookups_that_waited_for_it_only() {
+        let resolver = Resolver::default();
+        let queries = Cell::new(0);
+        let (first, second) = tokio::join!(
+            slow(&resolver, 1, &queries, None),
+            slow(&resolver, 1, &queries, None),
+        );
+        assert_eq!(
+            (first, second),
+            (HttpsRecords::Unknown, HttpsRecords::Unknown)
+        );
+        assert_eq!(queries.get(), 1);
+        slow(&resolver, 1, &queries, None).await;
+        assert_eq!(queries.get(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_outlives_the_one_it_waited_for() {
+        let answer = records(&[service(1, &["h3"])], 300);
+        let resolver = Resolver::default();
+        let queries = Cell::new(0);
+        let half = Duration::from_millis(500);
+        let (dropped, found) = tokio::join!(
+            tokio::time::timeout(half, slow(&resolver, 1, &queries, answer.clone())),
+            slow(&resolver, 1, &queries, answer.clone()),
+        );
+        assert!(dropped.is_err());
+        assert_eq!(found.http3(), Http3::Offered);
+        assert_eq!(queries.get(), 2, "the second lookup asks for itself");
     }
 
     // A lookup through the platform's resolver can run on a spawned task.

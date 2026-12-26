@@ -67,6 +67,36 @@ The key holds only as far as the query went to the network the key names, and th
 
 `dns::cache::tests`, `dns::message::tests::a_cname_bounds_the_ttl_of_what_it_leads_to` and its counterpart in each of the other platforms' tests, `platform::linux::dns::tests::a_cname_to_no_records_is_kept_no_longer_than_the_default`, `dns::tests::cnames_bound_an_answer_from_above`, `answers_are_cached_per_network_for_their_ttl`, `no_records_are_cached_for_the_negative_ttl_and_failures_not_at_all`.
 
+## Concurrent lookups
+
+### Problem
+
+A client that opens several connections to one origin at once looks its records up several times before the first answer reaches the cache, and each lookup costs a query.
+
+### Constraints
+
+- A lookup can be dropped at any point (a connection attempt that lost its race), and the lookups that wait on it must still get an answer.
+- An answer from one network is not shared with another, as in "Cache".
+- No task outlives the lookups that want its result.
+
+### Alternatives
+
+1. The first lookup of a name on a network runs the query, and the others wait on a shared `tokio::sync::OnceCell`. Where the first is dropped, one of the waiting lookups runs the query itself.
+2. The query runs on a spawned task that every lookup waits on.
+3. No merging: the platform's resolver may merge or cache.
+
+### Choice
+
+1. `dns::Resolver` keeps the lookups in progress by `(Option<NetworkId>, name)`. The result is shared with every lookup that was waiting for it, a failure or a zero TTL included; one that starts after the result is in asks the cache, and otherwise queries again.
+
+### Rationale
+
+Option 1 needs no task and cancels with its callers: the platform query is dropped, and so cancelled, with the lookup that ran it. Its cost is a second query where that lookup is dropped while others wait, and that a lookup held without being polled holds up the ones waiting on it. Option 2 avoids both and needs its own cancellation once no lookup is left. Option 3 leaves the cost where the platform does not merge, as on Linux without a local stub.
+
+### Validated by
+
+`dns::tests::concurrent_lookups_of_a_name_share_one_query`, `a_failure_is_shared_with_the_lookups_that_waited_for_it_only`, `a_lookup_outlives_the_one_it_waited_for`.
+
 ## What the records decide
 
 ### Problem
