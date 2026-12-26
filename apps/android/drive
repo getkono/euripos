@@ -65,6 +65,8 @@ app=org.getkono.euripos.verify
 
 # `-n`: adb would otherwise read this script's stdin.
 device() { adb shell -n "$@"; }
+# Quotes a value for the device's shell, which parses what `device` passes on.
+quoted() { sed "s/'/'\\\\''/g; s/^/'/; s/\$/'/" <<<"$1"; }
 
 [ "$(adb get-state 2>/dev/null)" = device ] \
   || die "adb sees no device, or more than one: connect one, or set ANDROID_SERIAL"
@@ -102,10 +104,12 @@ pac=""
 
 data_saver() { device cmd netpolicy set restrict-background "$1"; }
 wifi() { device svc wifi "$1"; }
+# meter none|true|false: changes the setting of the network `metered` names.
+meter() { device cmd netpolicy set metered-network "$(quoted "${metered%;*}")" "$1"; }
 # `metered` is a line of `cmd netpolicy list wifi-networks`, `NAME;none|true|false`,
 # for the network whose setting was changed.
 unmeter() {
-  [ -z "$metered" ] || device cmd netpolicy set metered-network "${metered%;*}" "${metered##*;}"
+  [ -z "$metered" ] || meter "${metered##*;}"
   metered=""
 }
 wake() {
@@ -131,19 +135,34 @@ authority=""
 trap restore EXIT
 trap 'exit 130' INT TERM
 
-# Whether apps use Wi-Fi now.
+# Prints what the system says of the Wi-Fi network apps use now; fails when they
+# use none.
 on_wifi() {
   local connectivity network
   connectivity="$(device dumpsys connectivity)"
   network="$(sed -n 's/^Active default network: \([0-9]*\)$/\1/p' <<<"$connectivity")"
-  grep -qE "NetworkAgentInfo.*network\{${network:-none}\}.*WIFI" <<<"$connectivity"
+  grep -E "NetworkAgentInfo.*network\{${network:-none}\}.*WIFI" <<<"$connectivity"
+}
+
+# Prints that network's line of `cmd netpolicy list wifi-networks`, which lists
+# every saved one; fails when it is not among them.
+connected_wifi() {
+  local agent line
+  agent="$(on_wifi)" || return
+  while IFS= read -r line; do
+    if [[ "$agent" == *"SSID: \"${line%;*}\""* ]]; then
+      printf '%s\n' "$line"
+      return
+    fi
+  done < <(device cmd netpolicy list wifi-networks)
+  return 1
 }
 
 # Waits until they do, which takes a booted emulator a while.
 join_wifi() {
   local tries
   for ((tries = 1; tries <= 90; tries++)); do
-    if on_wifi; then return; fi
+    if on_wifi >/dev/null; then return; fi
     # Turning it on scans at once; the next scan by itself may be minutes away.
     if ((tries % 30 == 0)); then wifi disable && wifi enable; fi
     sleep 1
@@ -192,13 +211,16 @@ act() {
   local instruction="$1" address
   case "$instruction" in
     "Change whether the current network is metered"*)
-      # Mobile data would take over from a metered Wi-Fi.
-      device svc data disable
-      metered="$(device cmd netpolicy list wifi-networks | head -1)"
-      case "$metered" in
-        *";true") device cmd netpolicy set metered-network "${metered%;*}" false ;;
-        *) device cmd netpolicy set metered-network "${metered%;*}" true ;;
-      esac
+      if metered="$(connected_wifi)"; then
+        # Mobile data would take over from a metered Wi-Fi.
+        device svc data disable
+        case "$metered" in
+          *";true") meter false ;;
+          *) meter true ;;
+        esac
+      else
+        ask "$instruction"
+      fi
       ;;
     "Turn the device's data saving on or off"*)
       if device cmd netpolicy get restrict-background | grep -q enabled; then data_saver false; else data_saver true; fi
@@ -206,7 +228,7 @@ act() {
     "Move the device to another network"*)
       device svc data enable
       unmeter || true
-      if on_wifi; then wifi disable; else wifi enable; fi
+      if on_wifi >/dev/null; then wifi disable; else wifi enable; fi
       ;;
     "Suspend the device"*)
       if [ -n "$emulator" ]; then
