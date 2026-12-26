@@ -292,9 +292,10 @@ ended() {
 }
 
 # run APPLICATION SCENARIO SETTINGS NAME: runs the scenario in a new process of
-# the app and collects its report as NAME.json.
+# the app and collects its report as NAME.json. On an emulator every check runs
+# but https-records, which nothing can, and late-context among the others.
 run() {
-  local application="$1" report="$out/$4.json" line tries reported=""
+  local application="$1" report="$out/$4.json" line tries check status reported=""
   echo "== $4 (API $sdk, $type)" >&2
   rm -f "$report"
   wake
@@ -330,7 +331,6 @@ run() {
       esac
     elif [ "$(device pidof "$application")" != "$pid" ]; then
       break
-    fi
     elif [ "$status" -le 128 ]; then
       # Not a timeout but the end of the log, and nothing more would be read.
       # Another reader would start over, and repeat the steps already done.
@@ -338,6 +338,7 @@ run() {
       failed=1
       exec 3<&-
       return
+    fi
   done
   kill "$logcat" 2>/dev/null || true
   exec 3<&-
@@ -348,6 +349,13 @@ run() {
   device cat "$reported" >"$report"
   jq -r '.error // empty, (.checks[] | "\(.outcome)\t\(.name): \(.detail) \(.timings_ms | if . == {} then "" else tostring end)")' "$report"
   jq -e '.outcome != "failed"' "$report" >/dev/null || failed=1
+  [ -n "$emulator" ] || return 0
+  while IFS= read -r check; do
+    case "$2/$check" in
+      */https-records | all/late-context) ;;
+      *) echo "error: $check was skipped" >&2 && failed=1 ;;
+    esac
+  done < <(jq -r '.checks[]? | select(.outcome == "skipped") | .name' "$report")
 }
 
 if [ "$type" = restricted ]; then
@@ -358,17 +366,6 @@ if [ "$type" = restricted ]; then
 fi
 build "$type" "$app"
 run "$app" "${scenario:-all}" "$settings" "${scenario:-all}"
-if [ -z "$scenario" ]; then
-  if [ -n "$emulator" ] && [ -e "$out/all.json" ]; then
-    # Everything runs here but these: nothing can, or not among the others.
-    for check in $(jq -r '.checks[] | select(.outcome == "skipped") | .name' "$out/all.json"); do
-      case "$check" in
-        https-records | late-context) ;;
-        *) echo "error: $check was skipped" >&2 && failed=1 ;;
-      esac
-    done
-  fi
-  run "$app" late-context '{}' late-context
-fi
+[ -n "$scenario" ] || run "$app" late-context '{}' late-context
 echo "reports: $out" >&2
 exit "$failed"

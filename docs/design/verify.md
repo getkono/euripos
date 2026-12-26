@@ -168,9 +168,9 @@ For the PAC script:
 
 Option 1 in each. `apps/android` is one activity that passes a scenario and settings, from its fields or an intent, to `Verify.run`, writes instructions to the screen and the log, and writes the report to its external files directory. It contains rustls-platform-verifier's Kotlin component at the version in `Cargo.lock`, a device admin, and a receiver, open to adb alone, that sets the PAC script.
 
-`mise run verify:android` (`apps/android/drive`) builds the library for the device's ABI and the app, installs it, runs every scenario, answers each instruction, runs `late-context` in a new process, and leaves the reports in `target/verify-android`. It fails when a check failed or, on an emulator, was skipped although the driver provides for it. It puts back the settings it changed. `--release` builds the app minified. `--restricted` builds it without `ACCESS_NETWORK_STATE` and expects unknown facts, which fails until #135.
+`mise run verify:android` (`apps/android/drive`) builds the library for the device's ABI and the app, installs it, runs every scenario, answers each instruction, runs `late-context` in a new process, and leaves the reports in `target/verify-android`. It fails when a check failed or, on an emulator, was skipped although the driver provides for it, which leaves `https-records`, and `late-context` within `all`; this holds for a scenario run by name too. It puts back the settings it changed. `--release` builds the app minified. `--restricted` builds it without `ACCESS_NETWORK_STATE` and expects unknown facts, which fails until #135.
 
-On an emulator, `verify-origin` serves the origin at `10.0.2.2`, which every network of the emulator reaches. On a phone the driver takes `--origin`, and leaves to the person what needs root or a device owner: suspending the app, and the PAC script.
+On an emulator, `verify-origin` serves the origin at `10.0.2.2`, which every network of the emulator reaches. On a phone the driver takes `--origin`, and leaves to the person what needs root or a device owner: suspending the app, and the PAC script. The metering step changes the setting of the Wi-Fi network the device is connected to, and falls to the person when it is on none.
 
 ### Rationale
 
