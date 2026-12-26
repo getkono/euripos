@@ -322,6 +322,7 @@ dependencies = [
  "bytes",
  "flate2",
  "futures-core",
+ "h2",
  "hickory-resolver",
  "http",
  "http-body",

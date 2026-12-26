@@ -435,7 +435,7 @@ mod tests {
     mod tls {
         use super::Client;
         use crate::tls::{Trust, with_alpn};
-        use crate::{Body, ClientBuilder, Error, Proxy};
+        use crate::{Body, ClientBuilder, Error, ErrorKind, Proxy};
         use http::{Method, Request, Response, Version};
         use http_body::Body as _;
         use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -457,9 +457,9 @@ mod tests {
             accepted: Arc<AtomicUsize>,
         }
 
-        /// A TLS server offering `alpn`, answering every request with
-        /// `hello`.
-        async fn server(alpn: &[&[u8]]) -> Server {
+        /// Accepts TLS as `localhost` offering `alpn`, with the self-signed
+        /// certificate it presents.
+        fn acceptor(alpn: &[&[u8]]) -> (TlsAcceptor, CertificateDer<'static>) {
             let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
                 .expect("a self-signed certificate");
             let certificate = key.cert.der().clone();
@@ -474,7 +474,13 @@ mod tests {
             .with_single_cert(vec![certificate.clone()], private)
             .expect("the key matches the certificate");
             config.alpn_protocols = alpn.iter().map(|id| id.to_vec()).collect();
-            let acceptor = TlsAcceptor::from(Arc::new(config));
+            (TlsAcceptor::from(Arc::new(config)), certificate)
+        }
+
+        /// A TLS server offering `alpn`, answering every request with
+        /// `hello`.
+        async fn server(alpn: &[&[u8]]) -> Server {
+            let (acceptor, certificate) = acceptor(alpn);
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let address = listener.local_addr().expect("address");
             let accepted = Arc::new(AtomicUsize::new(0));
@@ -656,6 +662,172 @@ mod tests {
                 [format!("localhost:{}", server.address.port())]
             );
             assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+        }
+
+        /// What an HTTP/2 server does with a request it is sent.
+        enum Reply {
+            Refuse,
+            Answer,
+        }
+
+        /// A TLS server that speaks HTTP/2 and treats each request as the
+        /// next of `replies` says, then answers the rest, and counts them.
+        async fn refusing(replies: Vec<Reply>) -> (Server, Arc<AtomicUsize>) {
+            let (acceptor, certificate) = acceptor(&[b"h2"]);
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let address = listener.local_addr().expect("address");
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let (counter, seen) = (accepted.clone(), requests.clone());
+            tokio::spawn(async move {
+                let mut replies = replies.into_iter();
+                while let Ok((tcp, _)) = listener.accept().await {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let tls = acceptor.accept(tcp).await.expect("a TLS client");
+                    let mut connection = h2::server::handshake(tls).await.expect("HTTP/2");
+                    while let Some(Ok((_request, mut respond))) = connection.accept().await {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        match replies.next().unwrap_or(Reply::Answer) {
+                            Reply::Refuse => respond.send_reset(h2::Reason::REFUSED_STREAM),
+                            Reply::Answer => {
+                                respond
+                                    .send_response(Response::new(()), false)
+                                    .and_then(|mut body| body.send_data("hello".into(), true))
+                                    .expect("answer");
+                            }
+                        }
+                    }
+                }
+            });
+            let server = Server {
+                address,
+                certificate,
+                accepted,
+            };
+            (server, requests)
+        }
+
+        fn post(server: &Server, body: Body) -> Request<Body> {
+            Request::post(format!("https://localhost:{}/", server.address.port()))
+                .body(body)
+                .expect("request")
+        }
+
+        /// A server that refuses a stream has not processed it, so the
+        /// request is sent again, whatever its method.
+        #[tokio::test]
+        async fn a_refused_h2_request_is_sent_again() {
+            let (server, requests) = refusing(vec![Reply::Refuse]).await;
+            let response = client(&server)
+                .send(post(&server, Body::from("body")))
+                .await
+                .expect("the second attempt is answered");
+            assert_eq!(text(response.into_body()).await, "hello");
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+        }
+
+        /// A server that keeps refusing fails the request after a bounded
+        /// number of attempts.
+        #[tokio::test]
+        async fn an_h2_request_refused_every_time_fails() {
+            let refusals = (0..20).map(|_| Reply::Refuse).collect();
+            let (server, requests) = refusing(refusals).await;
+            let error = client(&server)
+                .send(post(&server, Body::from("body")))
+                .await
+                .expect_err("every attempt is refused");
+            assert_eq!(error.kind(), ErrorKind::Protocol);
+            assert_eq!(requests.load(Ordering::SeqCst), 4);
+        }
+
+        /// A body that streams may be partly consumed, so a refused request
+        /// that carries one fails.
+        #[tokio::test]
+        async fn a_refused_h2_request_with_a_streaming_body_is_not_sent_again() {
+            let (server, requests) = refusing(vec![Reply::Refuse]).await;
+            let error = client(&server)
+                .send(post(&server, Body::wrap(Body::from("body"))))
+                .await
+                .expect_err("the body cannot be sent twice");
+            assert_eq!(error.kind(), ErrorKind::Protocol);
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+        }
+
+        /// An HTTP/2 connection the server closed with a `GOAWAY` while it
+        /// was idle, where the close and the request reach the connection task together: see
+        /// `tests/stale.rs` for how the order is fixed.
+        #[test]
+        fn a_request_that_finds_its_h2_connection_closed_moves_to_a_new_one() {
+            let (acceptor, certificate) = acceptor(&[b"h2"]);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.set_nonblocking(true).expect("non-blocking");
+            let address = listener.local_addr().expect("address");
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let counter = accepted.clone();
+            let (close, closing) = tokio::sync::oneshot::channel::<()>();
+            let (closed, wait_closed) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                runtime.block_on(async move {
+                    let listener = TcpListener::from_std(listener).expect("listener");
+                    let mut closing = Some(closing);
+                    while let Ok((tcp, _)) = listener.accept().await {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let tls = acceptor.accept(tcp).await.expect("a TLS client");
+                        let mut connection = h2::server::handshake(tls).await.expect("HTTP/2");
+                        let serve = async {
+                            while let Some(Ok((_request, mut respond))) = connection.accept().await
+                            {
+                                respond
+                                    .send_response(Response::new(()), false)
+                                    .and_then(|mut body| body.send_data("hello".into(), true))
+                                    .expect("answer");
+                            }
+                        };
+                        match closing.take() {
+                            Some(closing) => {
+                                tokio::select! { () = serve => {}, _ = closing => {} }
+                                connection.abrupt_shutdown(h2::Reason::NO_ERROR);
+                                let _ = poll_fn(|cx| connection.poll_closed(cx)).await;
+                                drop(connection);
+                                closed.send(()).expect("the test is waiting");
+                            }
+                            None => serve.await,
+                        }
+                    }
+                });
+            });
+            let server = Server {
+                address,
+                certificate,
+                accepted,
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .event_interval(1)
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let client = client(&server);
+                assert_eq!(get(&client, &server).await.1, "hello");
+                for _ in 0..32 {
+                    tokio::task::yield_now().await;
+                }
+                close.send(()).expect("the server is waiting");
+                wait_closed
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the server closed");
+                tokio::spawn(async {});
+                let response = client
+                    .send(post(&server, Body::from("body")))
+                    .await
+                    .expect("the request moved to a new connection");
+                assert_eq!(text(response.into_body()).await, "hello");
+            });
+            assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
         }
 
         /// Four requests at once.

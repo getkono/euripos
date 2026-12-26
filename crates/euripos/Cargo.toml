@@ -28,6 +28,8 @@ zstd = ["dep:ruzstd"]
 brotli-decompressor = { version = "6", optional = true }
 bytes = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
+# hyper's HTTP/2, named to read why a server refused a stream.
+h2 = "0.4"
 http = "1"
 http-body = "1"
 hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"] }
