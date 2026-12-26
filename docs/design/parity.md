@@ -229,7 +229,7 @@ Each decoder is pure Rust, so every target builds it with the toolchain it alrea
 | Bypass list for a fixed proxy | Add (#162) | Reaching internal hosts directly takes a second client, and so a second pool |
 | Per-scheme or custom proxy | Defer | The platform's proxy already chooses by scheme, and by PAC script. Reopened by a caller whose routing neither that nor #162 can express |
 | Proxy headers | Defer | Basic credentials are covered ([proxy.md](proxy.md), "Proxy authentication"). Reopened by a proxy that needs a token or another header on `CONNECT`, which a caller cannot set |
-| SOCKS proxies, TLS to the proxy | Exclude | Confirms [proxy.md](proxy.md), "Proxy path": neither is in the scope. Each fails the request where it is the only route; a platform list that also names an `http` proxy or a direct route skips it for those. On Windows, a setting with only a `socks=` entry is ignored today and the request goes direct, which #127 fixes |
+| SOCKS proxies, TLS to the proxy | Exclude | Confirms [proxy.md](proxy.md), "Proxy path": neither is in the scope. Each fails the request where it is the only route; a platform list that also names an `http` proxy or a direct route skips it for those |
 | TLS version limits | Defer | rustls speaks only TLS 1.2 and 1.3, so there is no weak version to turn off. Reopened by a policy that requires 1.3 alone |
 | SNI control | Exclude | A server with several names chooses its certificate by it, so turning it off breaks connections, and the address and the DNS query still tell the network where they go |
 | Certificate revocation lists | Defer | Revocation is the platform verifier's concern. Reopened by a private CA (#120) that publishes a list |

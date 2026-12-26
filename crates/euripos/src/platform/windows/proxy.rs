@@ -5,20 +5,22 @@
 use std::ffi::c_void;
 use std::io;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, GlobalFree, HANDLE, HGLOBAL, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Networking::WinHttp::{
-    ERROR_WINHTTP_AUTODETECTION_FAILED, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
-    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_AUTO_DETECT_TYPE_DHCP, WINHTTP_AUTO_DETECT_TYPE_DNS_A,
-    WINHTTP_AUTOPROXY_AUTO_DETECT, WINHTTP_AUTOPROXY_CONFIG_URL, WINHTTP_AUTOPROXY_OPTIONS,
-    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_PROXY_INFO, WINHTTP_RESET_NOTIFY_NETWORK_CHANGED,
-    WINHTTP_RESET_OUT_OF_PROC, WinHttpCloseHandle, WinHttpGetDefaultProxyConfiguration,
-    WinHttpGetIEProxyConfigForCurrentUser, WinHttpGetProxyForUrl, WinHttpOpen,
-    WinHttpResetAutoProxy,
+    ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT, ERROR_WINHTTP_INVALID_URL,
+    ERROR_WINHTTP_SCRIPT_EXECUTION_ERROR, ERROR_WINHTTP_UNRECOGNIZED_SCHEME,
+    WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_AUTO_DETECT_TYPE_DHCP,
+    WINHTTP_AUTO_DETECT_TYPE_DNS_A, WINHTTP_AUTOPROXY_AUTO_DETECT, WINHTTP_AUTOPROXY_CONFIG_URL,
+    WINHTTP_AUTOPROXY_OPTIONS, WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_PROXY_INFO,
+    WINHTTP_RESET_NOTIFY_NETWORK_CHANGED, WINHTTP_RESET_OUT_OF_PROC, WinHttpCloseHandle,
+    WinHttpGetDefaultProxyConfiguration, WinHttpGetIEProxyConfigForCurrentUser,
+    WinHttpGetProxyForUrl, WinHttpOpen, WinHttpResetAutoProxy,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
@@ -98,11 +100,38 @@ impl User {
 
     /// The fixed proxy for a request to `host` on `port`, over TLS when
     /// `tls`: the list's entry for the request's scheme, or else its entry
-    /// for every scheme, unless the bypass list names the host. `None`
-    /// where the request goes direct.
-    fn fixed(&self, tls: bool, host: &str, port: u16) -> Option<&str> {
+    /// for every scheme, or else its SOCKS proxy, unless the bypass list
+    /// names the host. `None` where the request goes direct.
+    fn fixed(&self, tls: bool, host: &str, port: u16) -> Option<String> {
         let proxy = for_scheme(self.proxy.as_deref()?, tls)?;
         (!bypassed(self.bypass.as_deref().unwrap_or_default(), host, port)).then_some(proxy)
+    }
+
+    /// The routes for a request to `host` on `port`, over TLS when `tls`:
+    /// those `resolve` finds by the automatic configuration for the origin's
+    /// URL, or else the fixed proxy's.
+    fn routes(
+        &self,
+        tls: bool,
+        host: &str,
+        port: u16,
+        resolve: impl FnOnce(&str, &Auto) -> Vec<Hop>,
+    ) -> Result<Vec<Option<crate::proxy::Hop>>, crate::Error> {
+        if let Some(auto) = self.auto() {
+            let url = format!(
+                "{}://{}/",
+                if tls { "https" } else { "http" },
+                crate::proxy::Hop::authority(host, port)
+            );
+            let hops = resolve(&url, &auto);
+            if !hops.is_empty() {
+                return crate::proxy::platform_routes(hops.iter().map(|hop| match hop {
+                    Hop::Direct => None,
+                    Hop::Proxy(address) => Some(address.as_str()),
+                }));
+            }
+        }
+        crate::proxy::platform_routes([self.fixed(tls, host, port).as_deref()])
     }
 }
 
@@ -149,22 +178,40 @@ fn machine() -> windows::core::Result<User> {
 /// The entry of a `WinHTTP` proxy list, entries separated by `;` or
 /// whitespace, that carries `http` requests, or `https` ones when `tls`:
 /// the first `scheme=` entry for that scheme, or else the first entry with
-/// no scheme. A list that names other schemes only (`socks=`, `ftp=`) has
-/// none.
-fn for_scheme(list: &str, tls: bool) -> Option<&str> {
+/// no scheme, or else the `socks=` entry, which carries every scheme that
+/// has no proxy of its own. A list that names other schemes only (`ftp=`)
+/// has none.
+fn for_scheme(list: &str, tls: bool) -> Option<String> {
     let scheme = if tls { "https" } else { "http" };
     let entries = || {
         list.split(|c: char| c == ';' || c.is_whitespace())
             .filter(|entry| !entry.is_empty())
     };
-    entries()
-        .find_map(|entry| {
+    let named = |scheme: &str| {
+        entries().find(|entry| {
             entry
                 .split_once('=')
-                .filter(|(name, _)| name.eq_ignore_ascii_case(scheme))
-                .map(|(_, address)| address)
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case(scheme))
         })
+    };
+    named(scheme)
         .or_else(|| entries().find(|entry| !entry.contains('=')))
+        .or_else(|| named("socks"))
+        .map(address)
+}
+
+/// The proxy that `entry` of a `WinHTTP` proxy list names, `host:port` or
+/// `scheme=host:port`. One named by `socks=` is given the `socks` scheme, so
+/// the proxy path can tell it from an `http` proxy.
+fn address(entry: &str) -> String {
+    match entry.split_once('=') {
+        Some((name, address)) if name.eq_ignore_ascii_case("socks") => {
+            let address = address.split_once("://").map_or(address, |(_, rest)| rest);
+            format!("socks://{address}")
+        }
+        Some((_, address)) => address.to_owned(),
+        None => entry.to_owned(),
+    }
 }
 
 /// Whether a `WinHTTP` bypass list, entries separated by `;` or whitespace,
@@ -328,8 +375,9 @@ unsafe extern "system" fn on_change(context: *mut c_void, _timed_out: bool) {
 /// An automatic configuration is resolved for the request's origin and
 /// gives the script's whole list; where it gives none (discovery finds no
 /// script, or the script cannot be fetched or fails), the fixed proxy
-/// applies, as in Windows' own stack. Settings that cannot be read leave
-/// the request direct.
+/// applies, as in Windows' own stack. A SOCKS proxy fails the request where
+/// it is the only route. Settings that cannot be read leave the request
+/// direct.
 pub(super) fn routes(
     tls: bool,
     host: &str,
@@ -338,37 +386,19 @@ pub(super) fn routes(
     let Ok(settings) = current() else {
         return Ok(vec![None]);
     };
-    if let Some(auto) = settings.auto() {
-        let url = format!(
-            "{}://{}/",
-            if tls { "https" } else { "http" },
-            crate::proxy::Hop::authority(host, port)
-        );
+    settings.routes(tls, host, port, |url, auto| {
         let network =
             crate::monitor::NetworkMonitor::global().and_then(|monitor| monitor.facts().network);
-        if let Some(Ok(hops)) = resolver().map(|resolver| {
-            resolver
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .resolve(&url, &auto, network)
-        }) && !hops.is_empty()
-        {
-            return crate::proxy::platform_routes(hops.iter().map(|hop| match hop {
-                Hop::Direct => None,
-                Hop::Proxy(address) => Some(address.as_str()),
-            }));
-        }
-    }
-    crate::proxy::platform_routes([settings.fixed(tls, host, port)])
+        resolver().map_or_else(Vec::new, |resolver| resolver.resolve(url, auto, network))
+    })
 }
 
 /// The process's resolver, opened on first use; `None` where `WinHTTP`
-/// cannot open a session. One resolution runs at a time, as the cache it
-/// keeps is per session.
-fn resolver() -> Option<&'static Mutex<Resolver>> {
-    static RESOLVER: OnceLock<Option<Mutex<Resolver>>> = OnceLock::new();
+/// cannot open a session.
+fn resolver() -> Option<&'static Resolver> {
+    static RESOLVER: OnceLock<Option<Resolver>> = OnceLock::new();
     RESOLVER
-        .get_or_init(|| Resolver::open().ok().map(Mutex::new))
+        .get_or_init(|| Session::open().ok().map(Resolver::new))
         .as_ref()
 }
 
@@ -389,21 +419,171 @@ pub(crate) struct Auto {
     pub(crate) script: Option<String>,
 }
 
-/// Resolves the proxy for each URL by WPAD discovery or a PAC script,
-/// through a `WinHTTP` session whose cached discovery and script are
-/// discarded when the network changes.
-pub(crate) struct Resolver {
-    session: *mut c_void,
-    network: Option<NetworkId>,
+impl Auto {
+    /// Where a script may come from, in the order to try them.
+    fn sources(&self) -> impl Iterator<Item = Source> {
+        let discovery = self.detect.then_some(Source::Discovery);
+        let script = self.script.clone().map(Source::Script);
+        discovery.into_iter().chain(script)
+    }
 }
 
-// SAFETY: a `WinHTTP` session handle may be used from any thread; the
-// resolver is used by one at a time, behind `&mut`.
-unsafe impl Send for Resolver {}
+/// One place a PAC script comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Source {
+    /// WPAD discovery, which finds the network's script.
+    Discovery,
+    /// This URL.
+    Script(String),
+}
 
-impl Resolver {
-    /// Open the `WinHTTP` session the resolution runs in.
-    pub(crate) fn open() -> io::Result<Self> {
+/// How long a source of a PAC script that failed is left out on the same
+/// network, so that the requests after it do not each wait for it to fail
+/// again.
+const FAILED_FOR: Duration = Duration::from_mins(1);
+
+/// Asks one source of a PAC script about a URL; [`Session`] outside tests.
+trait Lookup {
+    /// Discard what is cached of the network so far.
+    fn reset(&self);
+
+    /// The hops `source`'s script gives for `url`, in the order to try them.
+    /// Blocks while the script is discovered, fetched or run.
+    fn ask(&self, url: &str, source: &Source) -> Result<Vec<Hop>, Failure>;
+}
+
+/// Why a source gave no hops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// It has no usable script, for any URL.
+    Source,
+    /// Its script failed for the URL it was asked about.
+    Url,
+}
+
+/// Resolves the proxy for each URL by WPAD discovery or a PAC script. Many
+/// requests use it at once, and none waits for another's lookup.
+struct Resolver<L = Session> {
+    lookup: L,
+    /// Locked to read or note a failure and to reset the lookup, never while
+    /// a source is asked.
+    memory: Mutex<Memory>,
+}
+
+/// What the resolver knows of the network it was last asked on.
+#[derive(Debug, Default)]
+struct Memory {
+    network: Option<NetworkId>,
+    /// A lookup begun on another network has ended since the last reset, and
+    /// may have left that network's script in the cache.
+    stale: bool,
+    /// The sources that failed, each with the instant from which it is asked
+    /// again.
+    failed: Vec<(Source, Instant)>,
+}
+
+impl Memory {
+    /// Turn to `network`. Whether the lookup's cache must be reset, in which
+    /// case the failures are forgotten too.
+    fn enter(&mut self, network: Option<NetworkId>) -> bool {
+        let reset = self.stale || network != self.network;
+        if reset {
+            *self = Self {
+                network,
+                ..Self::default()
+            };
+        }
+        reset
+    }
+
+    /// Whether `source` failed less than [`FAILED_FOR`] before `now`.
+    fn holds(&self, source: &Source, now: Instant) -> bool {
+        self.failed
+            .iter()
+            .any(|(failed, until)| failed == source && now < *until)
+    }
+
+    /// Note at `now` how `source`, asked on `network`, failed, or that it
+    /// answered, and drop the failures that have expired.
+    fn record(
+        &mut self,
+        source: Source,
+        network: Option<NetworkId>,
+        failure: Option<Failure>,
+        now: Instant,
+    ) {
+        if network != self.network {
+            self.stale = true;
+            return;
+        }
+        self.failed
+            .retain(|(failed, until)| *failed != source && now < *until);
+        if failure == Some(Failure::Source) {
+            self.failed.push((source, now + FAILED_FOR));
+        }
+    }
+}
+
+impl<L: Lookup> Resolver<L> {
+    fn new(lookup: L) -> Self {
+        Self {
+            lookup,
+            memory: Mutex::default(),
+        }
+    }
+
+    /// The hops for `url` under `auto`, in the order to try them, on
+    /// `network`. Blocks while a script is discovered, fetched or run: call
+    /// it off the runtime's worker threads.
+    ///
+    /// Each source is asked in turn until one answers. Where none does, the
+    /// answer is empty: the caller falls back to the fixed proxy, or goes
+    /// direct, as `WinHTTP` and the browsers do. A source that failed is not
+    /// asked again for [`FAILED_FOR`], or until the network changes. A
+    /// network other than the last one asked for also discards what the
+    /// session and the `WinHTTP` service cached, so the proxy is re-read on
+    /// each network rather than once.
+    fn resolve(&self, url: &str, auto: &Auto, network: Option<NetworkId>) -> Vec<Hop> {
+        {
+            let mut memory = self.memory();
+            if memory.enter(network) {
+                // Under the lock, so that no request on the new network is
+                // answered from the last one's cache.
+                self.lookup.reset();
+            }
+        }
+        for source in auto.sources() {
+            if self.memory().holds(&source, Instant::now()) {
+                continue;
+            }
+            let answer = self.lookup.ask(url, &source);
+            let failure = answer.as_ref().err().copied();
+            self.memory()
+                .record(source, network, failure, Instant::now());
+            if let Ok(hops) = answer {
+                return hops;
+            }
+        }
+        Vec::new()
+    }
+
+    fn memory(&self) -> MutexGuard<'_, Memory> {
+        self.memory.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A `WinHTTP` session, which caches the scripts it discovers and fetches.
+struct Session(*mut c_void);
+
+// SAFETY: a `WinHTTP` session handle belongs to no thread, and is closed only
+// on drop.
+unsafe impl Send for Session {}
+// SAFETY: `WinHTTP` allows calls on one session from several threads at once,
+// and the handle is closed only on drop, when no call can be using it.
+unsafe impl Sync for Session {}
+
+impl Session {
+    fn open() -> io::Result<Self> {
         // SAFETY: literal strings; the session is closed on drop.
         let session = unsafe {
             WinHttpOpen(
@@ -417,38 +597,22 @@ impl Resolver {
         if session.is_null() {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self {
-            session,
-            network: None,
-        })
+        Ok(Self(session))
+    }
+}
+
+impl Lookup for Session {
+    fn reset(&self) {
+        // SAFETY: the session is open.
+        let _ = unsafe {
+            WinHttpResetAutoProxy(
+                self.0,
+                WINHTTP_RESET_NOTIFY_NETWORK_CHANGED | WINHTTP_RESET_OUT_OF_PROC,
+            )
+        };
     }
 
-    /// The hops for `url` under `auto`, in the order to try them, on
-    /// `network`. Blocks while the script is fetched or run, or WPAD
-    /// discovers none: call it off the runtime's worker threads.
-    ///
-    /// Where discovery finds no script, the answer is empty: the caller
-    /// falls back to the fixed proxy, or goes direct, as `WinHTTP` and the
-    /// browsers do. A network other than the last one asked
-    /// for discards what the session and the `WinHTTP` service cached, so the
-    /// proxy is re-read on each network rather than once.
-    pub(crate) fn resolve(
-        &mut self,
-        url: &str,
-        auto: &Auto,
-        network: Option<NetworkId>,
-    ) -> io::Result<Vec<Hop>> {
-        if network != self.network {
-            // SAFETY: `session` is open.
-            let _ = unsafe {
-                WinHttpResetAutoProxy(
-                    self.session,
-                    WINHTTP_RESET_NOTIFY_NETWORK_CHANGED | WINHTTP_RESET_OUT_OF_PROC,
-                )
-            };
-            self.network = network;
-        }
-        let script = auto.script.as_deref().map(HSTRING::from);
+    fn ask(&self, url: &str, source: &Source) -> Result<Vec<Hop>, Failure> {
         // The user's default credentials are never offered to the server
         // the script comes from: WPAD lets whoever answers discovery on the
         // network name that server. A script behind authentication fails
@@ -457,55 +621,61 @@ impl Resolver {
             fAutoLogonIfChallenged: BOOL::from(false),
             ..Default::default()
         };
-        if auto.detect {
-            options.dwFlags |= WINHTTP_AUTOPROXY_AUTO_DETECT;
-            options.dwAutoDetectFlags =
-                WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
-        }
-        if let Some(script) = &script {
-            options.dwFlags |= WINHTTP_AUTOPROXY_CONFIG_URL;
-            options.lpszAutoConfigUrl = PCWSTR(script.as_ptr());
-        }
-        if options.dwFlags == 0 {
-            return Ok(vec![Hop::Direct]);
+        let script;
+        match source {
+            Source::Discovery => {
+                options.dwFlags = WINHTTP_AUTOPROXY_AUTO_DETECT;
+                options.dwAutoDetectFlags =
+                    WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
+            }
+            Source::Script(location) => {
+                script = HSTRING::from(location);
+                options.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+                options.lpszAutoConfigUrl = PCWSTR(script.as_ptr());
+            }
         }
         let mut info = WINHTTP_PROXY_INFO::default();
-        // SAFETY: `session` is open; `options` and the strings it points to
+        // SAFETY: the session is open; `options` and the string it points to
         // outlive the call; `info` is written by it and its strings taken
         // once below.
         let result = unsafe {
-            WinHttpGetProxyForUrl(
-                self.session,
-                &HSTRING::from(url),
-                &raw mut options,
-                &raw mut info,
-            )
+            WinHttpGetProxyForUrl(self.0, &HSTRING::from(url), &raw mut options, &raw mut info)
         };
         // SAFETY: as above.
         let (proxy, _bypass) = unsafe { (take(info.lpszProxy), take(info.lpszProxyBypass)) };
         match result {
             Ok(()) if info.dwAccessType == WINHTTP_ACCESS_TYPE_NO_PROXY => Ok(vec![Hop::Direct]),
             Ok(()) => Ok(proxy.as_deref().map_or_else(|| vec![Hop::Direct], hops)),
-            Err(error)
-                if error.code().0
-                    == windows::core::HRESULT::from_win32(ERROR_WINHTTP_AUTODETECTION_FAILED).0 =>
-            {
-                Ok(Vec::new())
-            }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(failure(error.code())),
         }
     }
 }
 
-impl Drop for Resolver {
+impl Drop for Session {
     fn drop(&mut self) {
-        // SAFETY: `session` is open and not used again.
-        let _ = unsafe { WinHttpCloseHandle(self.session) };
+        // SAFETY: the session is open and not used again.
+        let _ = unsafe { WinHttpCloseHandle(self.0) };
+    }
+}
+
+/// What failed with `code`, an error of `WinHttpGetProxyForUrl`: the script
+/// as it ran for the URL, or else finding and fetching the script.
+fn failure(code: HRESULT) -> Failure {
+    let url = [
+        ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT,
+        ERROR_WINHTTP_SCRIPT_EXECUTION_ERROR,
+        ERROR_WINHTTP_INVALID_URL,
+        ERROR_WINHTTP_UNRECOGNIZED_SCHEME,
+    ];
+    if url.iter().any(|&error| code == HRESULT::from_win32(error)) {
+        Failure::Url
+    } else {
+        Failure::Source
     }
 }
 
 /// The hops in a `WinHTTP` proxy list: entries separated by `;` or
-/// whitespace, each `host:port`, `scheme=host:port`, or `DIRECT`.
+/// whitespace, each a proxy ([`address`]) or `DIRECT`.
 fn hops(list: &str) -> Vec<Hop> {
     list.split(|c: char| c == ';' || c.is_whitespace())
         .filter(|entry| !entry.is_empty())
@@ -513,8 +683,7 @@ fn hops(list: &str) -> Vec<Hop> {
             if entry.eq_ignore_ascii_case("DIRECT") {
                 Hop::Direct
             } else {
-                let address = entry.split_once('=').map_or(entry, |(_, address)| address);
-                Hop::Proxy(address.to_owned())
+                Hop::Proxy(address(entry))
             }
         })
         .collect()
@@ -524,11 +693,16 @@ fn hops(list: &str) -> Vec<Hop> {
 mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
-    use std::sync::Arc;
-    use std::time::Duration;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
 
     use tokio::sync::Notify;
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, WIN32_ERROR};
+    use windows::Win32::Networking::WinHttp::{
+        ERROR_WINHTTP_AUTODETECTION_FAILED, ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT,
+        ERROR_WINHTTP_SCRIPT_EXECUTION_ERROR, ERROR_WINHTTP_TIMEOUT,
+        ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT,
+    };
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_OPTION_VOLATILE, REG_SZ, RegCloseKey,
         RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW,
@@ -536,8 +710,8 @@ mod tests {
     use windows::core::{Error, HRESULT, HSTRING, PCWSTR};
 
     use super::{
-        Auto, Hop, Resolver, User, Watch, bypassed, config, current, for_scheme, from_settings,
-        hops, routes,
+        Auto, FAILED_FOR, Failure, Hop, Lookup, Memory, Resolver, Session, Source, User, Watch,
+        bypassed, config, current, failure, for_scheme, from_settings, hops, routes,
     };
     use crate::{NetworkId, ProxyConfig};
 
@@ -586,17 +760,41 @@ mod tests {
 
     #[test]
     fn the_fixed_proxy_is_the_entry_for_the_scheme_or_for_every_scheme() {
-        assert_eq!(for_scheme("proxy:3128", false), Some("proxy:3128"));
-        assert_eq!(for_scheme("proxy:3128", true), Some("proxy:3128"));
+        let for_scheme = |list, tls| for_scheme(list, tls).unwrap_or_default();
+        assert_eq!(for_scheme("proxy:3128", false), "proxy:3128");
+        assert_eq!(for_scheme("proxy:3128", true), "proxy:3128");
         let list = "ftp=f:21; http=http://plain:80 https=secure:443;every:8080";
-        assert_eq!(for_scheme(list, false), Some("http://plain:80"));
-        assert_eq!(for_scheme(list, true), Some("secure:443"));
-        assert_eq!(
-            for_scheme("HTTP=plain:80;every:8080", true),
-            Some("every:8080")
-        );
-        assert_eq!(for_scheme("http=plain:80;socks=s:1080", true), None);
-        assert_eq!(for_scheme(" ; ", false), None);
+        assert_eq!(for_scheme(list, false), "http://plain:80");
+        assert_eq!(for_scheme(list, true), "secure:443");
+        assert_eq!(for_scheme("HTTP=plain:80;every:8080", true), "every:8080");
+        // A SOCKS proxy carries only what no other entry does.
+        let list = "socks=s:1080;http=plain:80";
+        assert_eq!(for_scheme(list, false), "plain:80");
+        assert_eq!(for_scheme(list, true), "socks://s:1080");
+        assert_eq!(for_scheme("socks=s:1080;every:8080", true), "every:8080");
+        assert_eq!(for_scheme("SOCKS=http://s:1080", true), "socks://s:1080");
+        assert_eq!(for_scheme("ftp=f:21", true), "");
+        assert_eq!(for_scheme(" ; ", false), "");
+    }
+
+    // A user who sets only a SOCKS proxy must not have traffic sent around
+    // it.
+    #[test]
+    fn a_setting_with_only_a_socks_proxy_fails_the_request() {
+        let user = User {
+            auto_detect: true,
+            proxy: Some("socks=127.0.0.1:1080".into()),
+            bypass: Some("*.internal.example".into()),
+            ..User::default()
+        };
+        let routes = |host, hops: &[Hop]| user.routes(true, host, 443, |_, _| hops.to_vec());
+        let error = routes("example.com", &[]).expect_err("SOCKS is not supported");
+        assert_eq!(error.kind(), crate::ErrorKind::Connect);
+        assert_eq!(routes("a.internal.example", &[]).expect("ok"), [None]);
+        assert_eq!(routes("example.com", &[Hop::Direct]).expect("ok"), [None]);
+        // Nor where a script names nothing else.
+        let error = routes("example.com", &hops("socks=127.0.0.1:1080")).expect_err("SOCKS");
+        assert_eq!(error.kind(), crate::ErrorKind::Connect);
     }
 
     #[test]
@@ -626,8 +824,14 @@ mod tests {
             bypass: Some("*.internal.example".into()),
             ..User::default()
         };
-        assert_eq!(user.fixed(false, "example.com", 80), Some("plain:80"));
-        assert_eq!(user.fixed(true, "example.com", 443), Some("secure:443"));
+        assert_eq!(
+            user.fixed(false, "example.com", 80),
+            Some("plain:80".into())
+        );
+        assert_eq!(
+            user.fixed(true, "example.com", 443),
+            Some("secure:443".into())
+        );
         assert_eq!(user.fixed(true, "a.internal.example", 443), None);
         assert_eq!(User::default().fixed(true, "example.com", 443), None);
         assert_eq!(user.auto(), None);
@@ -674,6 +878,10 @@ mod tests {
             hops("http=a:80;https=b:443"),
             [Hop::Proxy("a:80".into()), Hop::Proxy("b:443".into())]
         );
+        assert_eq!(
+            hops("socks=s:1080 DIRECT"),
+            [Hop::Proxy("socks://s:1080".into()), Hop::Direct]
+        );
         assert_eq!(hops(" ; "), []);
     }
 
@@ -690,13 +898,166 @@ mod tests {
         );
     }
 
+    const URL: &str = "http://example.com/";
+
+    type Answer = Result<Vec<Hop>, Failure>;
+
+    /// A lookup that answers with a function of the source, and notes what
+    /// it was asked.
+    struct Fake<F> {
+        answer: F,
+        asked: Mutex<Vec<Source>>,
+        resets: Mutex<usize>,
+    }
+
+    impl<F: Fn(&Source) -> Answer> Fake<F> {
+        fn new(answer: F) -> Self {
+            Self {
+                answer,
+                asked: Mutex::default(),
+                resets: Mutex::default(),
+            }
+        }
+
+        /// The sources asked since the last call.
+        fn asked(&self) -> Vec<Source> {
+            std::mem::take(&mut self.asked.lock().unwrap())
+        }
+
+        /// The resets since the last call.
+        fn resets(&self) -> usize {
+            std::mem::take(&mut self.resets.lock().unwrap())
+        }
+    }
+
+    impl<F: Fn(&Source) -> Answer> Lookup for Fake<F> {
+        fn reset(&self) {
+            *self.resets.lock().unwrap() += 1;
+        }
+
+        fn ask(&self, _: &str, source: &Source) -> Answer {
+            self.asked.lock().unwrap().push(source.clone());
+            (self.answer)(source)
+        }
+    }
+
+    /// Discovery, then the script at a URL, and that script.
+    fn both() -> (Auto, Source) {
+        let script = "http://pac.example/".to_owned();
+        let auto = Auto {
+            detect: true,
+            script: Some(script.clone()),
+        };
+        (auto, Source::Script(script))
+    }
+
     #[test]
-    fn no_automatic_configuration_is_direct() {
-        let mut resolver = Resolver::open().unwrap();
-        let hops = resolver
-            .resolve("http://example.com/", &Auto::default(), None)
-            .unwrap();
-        assert_eq!(hops, [Hop::Direct]);
+    fn no_automatic_configuration_gives_no_hops() {
+        let resolver = Resolver::new(Fake::new(|_| Ok(vec![Hop::Direct])));
+        assert_eq!(resolver.resolve(URL, &Auto::default(), None), []);
+        assert_eq!(resolver.lookup.asked(), []);
+    }
+
+    // Each lookup answers only once the other has begun, so one that had to
+    // wait for the other to end would fail.
+    #[test]
+    fn parallel_requests_do_not_wait_for_each_others_lookup() {
+        let begun = (Mutex::new(0), Condvar::new());
+        let resolver = Resolver::new(Fake::new(|_| {
+            let (count, changed) = &begun;
+            let mut count = count.lock().unwrap();
+            *count += 1;
+            changed.notify_all();
+            let (_count, wait) = changed
+                .wait_timeout_while(count, Duration::from_secs(5), |count| *count < 2)
+                .unwrap();
+            if wait.timed_out() {
+                return Err(Failure::Url);
+            }
+            Ok(vec![Hop::Direct])
+        }));
+        let auto = Auto {
+            detect: true,
+            script: None,
+        };
+        std::thread::scope(|scope| {
+            let requests = [(); 2].map(|()| scope.spawn(|| resolver.resolve(URL, &auto, None)));
+            for request in requests {
+                assert_eq!(request.join().unwrap(), [Hop::Direct]);
+            }
+        });
+    }
+
+    #[test]
+    fn a_failed_source_is_not_asked_again_until_the_network_changes() {
+        let (auto, script) = both();
+        let proxy = [Hop::Proxy("proxy:3128".into())];
+        let resolver = Resolver::new(Fake::new(|source| match source {
+            Source::Discovery => Err(Failure::Source),
+            Source::Script(_) => Ok(proxy.to_vec()),
+        }));
+        let ask = |network: u32| {
+            let network = Some(NetworkId::from_key(&network));
+            assert_eq!(resolver.resolve(URL, &auto, network), proxy);
+            (resolver.lookup.asked(), resolver.lookup.resets())
+        };
+        let every = vec![Source::Discovery, script.clone()];
+        assert_eq!(ask(1), (every.clone(), 1));
+        assert_eq!(ask(1), (vec![script.clone()], 0));
+        assert_eq!(ask(2), (every, 1));
+        assert_eq!(ask(2), (vec![script], 0));
+    }
+
+    #[test]
+    fn a_script_that_fails_for_one_url_is_asked_about_the_next() {
+        let (auto, script) = both();
+        let resolver = Resolver::new(Fake::new(|_| Err(Failure::Url)));
+        for _ in 0..2 {
+            assert_eq!(resolver.resolve(URL, &auto, None), []);
+            assert_eq!(resolver.lookup.asked(), [Source::Discovery, script.clone()]);
+        }
+    }
+
+    #[test]
+    fn a_remembered_failure_expires_and_an_answer_clears_it() {
+        let mut memory = Memory::default();
+        let now = Instant::now();
+        let source = Source::Discovery;
+        memory.record(source.clone(), None, Some(Failure::Source), now);
+        assert!(memory.holds(&source, now));
+        assert!(memory.holds(&source, now + FAILED_FOR / 2));
+        assert!(!memory.holds(&source, now + FAILED_FOR));
+        assert!(!memory.holds(&both().1, now));
+        memory.record(source.clone(), None, None, now);
+        assert!(!memory.holds(&source, now));
+    }
+
+    // A lookup the network changed under says nothing about the new network,
+    // but may have cached the old one's script after the reset.
+    #[test]
+    fn a_lookup_that_outlives_its_network_only_resets_the_cache_again() {
+        let network = |key: u32| Some(NetworkId::from_key(&key));
+        let mut memory = Memory::default();
+        assert!(memory.enter(network(1)));
+        assert!(memory.enter(network(2)));
+        let now = Instant::now();
+        memory.record(Source::Discovery, network(1), Some(Failure::Source), now);
+        assert!(!memory.holds(&Source::Discovery, now));
+        assert!(memory.enter(network(2)));
+        assert!(!memory.enter(network(2)));
+    }
+
+    #[test]
+    fn only_a_failure_of_the_script_itself_is_about_one_url() {
+        for (code, expected) in [
+            (ERROR_WINHTTP_AUTODETECTION_FAILED, Failure::Source),
+            (ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT, Failure::Source),
+            (ERROR_WINHTTP_TIMEOUT, Failure::Source),
+            (ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT, Failure::Url),
+            (ERROR_WINHTTP_SCRIPT_EXECUTION_ERROR, Failure::Url),
+        ] {
+            assert_eq!(failure(HRESULT::from_win32(code)), expected, "{code}");
+        }
     }
 
     /// Serve `script` as a PAC file to every request, on loopback, for the
@@ -737,27 +1098,31 @@ mod tests {
             script: Some(script),
         };
         let network = Some(NetworkId::from_key(&1_u32));
-        let mut resolver = Resolver::open().unwrap();
+        let resolver = Resolver::new(Session::open().unwrap());
         assert_eq!(
-            resolver
-                .resolve("http://other.example/", &auto, network)
-                .unwrap(),
+            resolver.resolve("http://other.example/", &auto, network),
             [Hop::Proxy("127.0.0.1:3128".into())]
         );
         assert_eq!(
-            resolver
-                .resolve("http://direct.example/", &auto, network)
-                .unwrap(),
+            resolver.resolve("http://direct.example/", &auto, network),
             [Hop::Direct]
         );
         // A new network discards the cached script, and it is fetched again.
         let network = Some(NetworkId::from_key(&2_u32));
         assert_eq!(
-            resolver
-                .resolve("http://other.example/", &auto, network)
-                .unwrap(),
+            resolver.resolve("http://other.example/", &auto, network),
             [Hop::Proxy("127.0.0.1:3128".into())]
         );
+    }
+
+    #[test]
+    fn a_pac_script_that_cannot_be_fetched_is_a_failed_source() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = listener.local_addr().unwrap();
+        drop(listener);
+        let script = Source::Script(format!("http://{closed}/proxy.pac"));
+        let session = Session::open().unwrap();
+        assert_eq!(session.ask(URL, &script), Err(Failure::Source));
     }
 
     #[tokio::test]
