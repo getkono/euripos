@@ -22,6 +22,10 @@ release = false
 name = "netlab-reference"
 release = false
 
+[[package]]
+name = "verify"
+release = false
+
 [changelog]
 protect_breaking_commits = true
 sort_commits = "oldest"
