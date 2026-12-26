@@ -1,6 +1,7 @@
-//! The four timeouts, their defaults, and the futures that enforce them.
+//! The four timeouts, their defaults, and the futures that enforce them; and
+//! how long the pool keeps an idle connection.
 //!
-//! See docs/baseline.md, "Default timeouts".
+//! See docs/baseline.md, "Default timeouts" and "Idle connections".
 
 use std::future::Future;
 use std::time::Duration;
@@ -21,6 +22,9 @@ pub(crate) const DEFAULT_TOTAL: Duration = Duration::from_secs(30);
 
 /// How long reading the response may wait while no bytes arrive.
 pub(crate) const DEFAULT_READ_STALL: Duration = Duration::from_secs(30);
+
+/// How long a pooled connection may go unused before it is closed.
+pub(crate) const POOL_IDLE: Duration = Duration::from_secs(90);
 
 /// The four timeouts a client applies. Each is finite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

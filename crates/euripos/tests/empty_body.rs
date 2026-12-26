@@ -236,6 +236,88 @@ async fn an_upload_not_yet_written_out_keeps_its_connection_busy() {
     assert_eq!(connections, 2);
 }
 
+/// An upload of `left` more pieces, each ready when asked for.
+struct Pieces {
+    piece: Bytes,
+    left: usize,
+}
+
+impl http_body::Body for Pieces {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let Some(left) = self.left.checked_sub(1) else {
+            return Poll::Ready(None);
+        };
+        self.left = left;
+        Poll::Ready(Some(Ok(Frame::data(self.piece.clone()))))
+    }
+}
+
+/// The connection an early response leaves behind is not reused, and still
+/// sends the rest of its upload: here far more than the socket buffers hold,
+/// which the server reads only once the caller is done with the response.
+#[tokio::test]
+async fn an_upload_that_outlives_its_response_is_still_sent() {
+    const PIECE: usize = 1 << 20;
+    const PIECES: usize = 32;
+
+    let in_memory = Body::from(vec![b'x'; PIECE * PIECES]);
+    let streamed = Body::wrap(Pieces {
+        piece: Bytes::from(vec![b'x'; PIECE]),
+        left: PIECES,
+    });
+    for (kind, upload) in [("in memory", in_memory), ("streamed", streamed)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("a connection");
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.expect("a request head"));
+            }
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+            stream.write_all(answer).await.expect("the early answer");
+            finished.await.expect("the caller is done");
+            // No byte of the chunked framing is an `x`.
+            let mut received = 0;
+            let mut buffer = vec![0; 1 << 16];
+            while received < PIECE * PIECES {
+                let read = stream.read(&mut buffer).await.expect("the upload");
+                if read == 0 {
+                    break;
+                }
+                received += buffer[..read]
+                    .iter()
+                    .map(|byte| usize::from(*byte == b'x'))
+                    .sum::<usize>();
+            }
+            received
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .total_timeout(Duration::from_secs(10))
+            .build();
+        let request = Request::post(format!("http://{address}/"))
+            .body(upload)
+            .expect("request");
+        let response = client.send(request).await.expect("the early answer");
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body().bytes().await.expect("its body");
+        finish.send(()).expect("the server waits");
+        let received = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the rest of the upload arrives")
+            .expect("the server");
+        assert_eq!(received, PIECE * PIECES, "{kind}");
+    }
+}
+
 /// An upload the server read in full before it answered is no obstacle.
 #[tokio::test]
 async fn an_unread_empty_response_to_a_finished_upload_keeps_its_connection() {
