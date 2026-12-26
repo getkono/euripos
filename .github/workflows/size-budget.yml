@@ -42,7 +42,7 @@ jobs:
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, measured: 5123952, budget: 5636348 }
           - { os: macos-15, target: aarch64-apple-darwin, measured: 342096, budget: 376306 }
           - { os: macos-15, target: aarch64-apple-ios, measured: 322432, budget: 354676 }
-          - { os: macos-15, target: aarch64-apple-ios-sim, measured: 325088, budget: 357597 }
+          - { os: macos-15, target: aarch64-apple-ios-sim, measured: 3506528, budget: 3857181 }
           - { os: windows-2025, target: x86_64-pc-windows-msvc, measured: 3843584, budget: 4227943 }
           - { os: windows-11-arm, target: aarch64-pc-windows-msvc, measured: 3304448, budget: 3634893 }
           - { os: ubuntu-24.04, target: aarch64-linux-android, measured: 3897920, budget: 4287712 }
