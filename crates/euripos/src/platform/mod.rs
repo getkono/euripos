@@ -345,12 +345,19 @@ impl ServerCertVerifier for ExtraRoots {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use rustls::client::WebPkiServerVerifier;
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::crypto::ring::default_provider;
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
+    use rustls::crypto::ring::{default_provider, sign::any_supported_type};
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+    use rustls::sign::{CertifiedKey, SingleCertAndKey};
+    use rustls::{
+        CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore, ServerConfig,
+        SignatureScheme, SupportedProtocolVersion,
+    };
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
 
     use super::ExtraRoots;
 
@@ -379,7 +386,7 @@ mod tests {
             _cert: &CertificateDer<'_>,
             _dss: &DigitallySignedStruct,
         ) -> Result<HandshakeSignatureValid, Error> {
-            unreachable!("no test signs a handshake")
+            unreachable!("handshakes use a WebPKI verifier as the platform")
         }
 
         fn verify_tls13_signature(
@@ -388,7 +395,7 @@ mod tests {
             _cert: &CertificateDer<'_>,
             _dss: &DigitallySignedStruct,
         ) -> Result<HandshakeSignatureValid, Error> {
-            unreachable!("no test signs a handshake")
+            unreachable!("handshakes use a WebPKI verifier as the platform")
         }
 
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -398,17 +405,95 @@ mod tests {
 
     /// A self-signed certificate for `localhost`, whose subject is `subject`.
     fn certificate(subject: &str) -> CertificateDer<'static> {
+        certificate_and_key(subject).0
+    }
+
+    fn certificate_and_key(subject: &str) -> (CertificateDer<'static>, rcgen::KeyPair) {
         let mut params =
             rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("a valid name");
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, subject);
         let key = rcgen::KeyPair::generate().expect("a key");
-        params
+        let certificate = params
             .self_signed(&key)
             .expect("a self-signed certificate")
             .der()
-            .clone()
+            .clone();
+        (certificate, key)
+    }
+
+    /// A platform verifier that trusts one certificate no test presents, and
+    /// checks handshake signatures as the real ones do.
+    fn webpki_platform() -> Arc<WebPkiServerVerifier> {
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate("other")).expect("a root");
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(default_provider()))
+            .build()
+            .expect("a verifier")
+    }
+
+    /// What a client makes of a loopback handshake over `version` with a
+    /// server that presents `certificate`, an added root the platform does not
+    /// know, and signs with `key`.
+    async fn handshake(
+        version: &'static SupportedProtocolVersion,
+        certificate: CertificateDer<'static>,
+        key: &rcgen::KeyPair,
+    ) -> Result<(), Error> {
+        let provider = Arc::new(default_provider());
+        let signer = any_supported_type(&PrivatePkcs8KeyDer::from(key.serialize_der()).into())
+            .expect("a supported key");
+        // Unlike `with_single_cert`, this takes a key of another certificate.
+        let presented = CertifiedKey::new(vec![certificate.clone()], signer);
+        let server = ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[version])
+            .expect("ring supports the version")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(SingleCertAndKey::from(presented)));
+        let verifier = ExtraRoots::new(webpki_platform(), vec![certificate], provider.clone())
+            .expect("a verifier");
+        let client = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[version])
+            .expect("ring supports the version")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("an address");
+        let accept = async {
+            let (tcp, _) = listener.accept().await.expect("a connection");
+            // The client's side reports a refusal.
+            let _ = TlsAcceptor::from(Arc::new(server)).accept(tcp).await;
+        };
+        let connect = async {
+            let tcp = TcpStream::connect(address).await.expect("connect");
+            let name = ServerName::try_from("localhost").expect("a name");
+            TlsConnector::from(Arc::new(client))
+                .connect(name, tcp)
+                .await
+                .map(|_| ())
+        };
+        let both = async { tokio::join!(accept, connect).1 };
+        tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("the handshake ends")
+            .map_err(|error| error.downcast::<Error>().expect("a TLS error"))
+    }
+
+    #[tokio::test]
+    async fn an_extra_root_completes_a_handshake_only_with_its_own_key() {
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let (root, key) = certificate_and_key("root");
+            assert_eq!(handshake(version, root.clone(), &key).await, Ok(()));
+            let (_, other) = certificate_and_key("root");
+            assert_eq!(
+                handshake(version, root, &other).await,
+                Err(Error::InvalidCertificate(CertificateError::BadSignature)),
+                "{version:?}"
+            );
+        }
     }
 
     /// What a client whose platform says `platform`, with `root` added, makes
@@ -471,16 +556,7 @@ mod tests {
 
     #[test]
     fn signature_schemes_are_the_platforms() {
-        let platform = WebPkiServerVerifier::builder_with_provider(
-            Arc::new({
-                let mut roots = rustls::RootCertStore::empty();
-                roots.add(certificate("other")).expect("a root");
-                roots
-            }),
-            Arc::new(default_provider()),
-        )
-        .build()
-        .expect("a verifier");
+        let platform = webpki_platform();
         let schemes = platform.supported_verify_schemes();
         let extra = ExtraRoots::new(
             platform,
