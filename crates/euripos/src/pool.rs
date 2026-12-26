@@ -662,8 +662,13 @@ impl http_body::Body for Uploading {
 }
 
 /// An HTTP/1.1 connection's byte stream, whose flushes `upload` records.
+///
+/// Each write is at most `write_limit` bytes ([`platform::WRITE_LIMIT`]), so
+/// that a flush does not follow a large body the system took whole and has
+/// yet to send.
 struct Http1Io {
     io: Io,
+    write_limit: usize,
     upload: Arc<Upload>,
 }
 
@@ -683,7 +688,9 @@ impl AsyncWrite for Http1Io {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+        let this = self.get_mut();
+        let buf = &buf[..buf.len().min(this.write_limit)];
+        Pin::new(&mut this.io).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -691,7 +698,20 @@ impl AsyncWrite for Http1Io {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+        let mut room = self.write_limit;
+        let fitting = bufs
+            .iter()
+            .take_while(|buf| {
+                let left = room.checked_sub(buf.len());
+                room = left.unwrap_or(room);
+                left.is_some()
+            })
+            .count();
+        match bufs.get(fitting) {
+            // Nothing before it to write: a part of it is the whole write.
+            Some(over) if room == self.write_limit => self.poll_write(cx, over),
+            _ => Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, &bufs[..fitting]),
+        }
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -738,6 +758,7 @@ where
             let upload = Arc::<Upload>::default();
             let io = Http1Io {
                 io: connection.io,
+                write_limit: platform::WRITE_LIMIT,
                 upload: upload.clone(),
             };
             let (sender, driver) = http1::handshake(TokioIo::new(io)).await?;
@@ -993,17 +1014,53 @@ fn host_header(authority: &Authority, scheme: Option<&Scheme>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoxError, Dst, Hop, Pool, Refused, Setting, absolute_form, fails_over, origin_form, shared,
+        BoxError, Dst, Hop, Http1Io, Io, Pool, Refused, Setting, absolute_form, fails_over,
+        origin_form, platform, shared,
     };
     use crate::timeout::Timeouts;
     use crate::tls::Trust;
     use crate::{Body, Error, ErrorKind, TimeoutKind};
     use http::{HeaderValue, Request, Uri, header};
     use std::future::{Ready, ready};
+    use std::io::IoSlice;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Context, Poll};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower_service::Service;
+
+    /// No write is over the limit, none takes nothing, and every byte still
+    /// arrives in order.
+    #[tokio::test]
+    async fn a_write_takes_no_more_than_the_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut io = Http1Io {
+            io: Io::Tcp(platform::connect("127.0.0.1", port).await.unwrap()),
+            write_limit: 4,
+            upload: Arc::default(),
+        };
+        let (mut server, _) = listener.accept().await.unwrap();
+        assert_eq!(io.write(b"abcdef").await.unwrap(), 4);
+        // Whole pieces, a small one before one over the limit, and an empty
+        // one before it.
+        for pieces in [&["ef", "gh", "i"][..], &["j", "klmno"], &["", "pqrstu"]] {
+            let mut pieces: Vec<_> = pieces
+                .iter()
+                .map(|piece| IoSlice::new(piece.as_bytes()))
+                .collect();
+            let mut pieces = &mut pieces[..];
+            while pieces.iter().any(|piece| !piece.is_empty()) {
+                let written = io.write_vectored(pieces).await.unwrap();
+                assert!((1..=4).contains(&written), "{written}");
+                IoSlice::advance_slices(&mut pieces, written);
+            }
+        }
+        io.shutdown().await.unwrap();
+        let mut received = String::new();
+        server.read_to_string(&mut received).await.unwrap();
+        assert_eq!(received, "abcdefghijklmnopqrstu");
+    }
 
     /// Makes a connection, failing the first time it is asked.
     #[derive(Clone, Default)]
