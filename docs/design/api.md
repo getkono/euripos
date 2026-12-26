@@ -149,7 +149,7 @@ Two methods on the shared handle need no platform type and no callback registrat
 
 ### Validated by
 
-The design only, until #16; its pull request names the netlab metric.
+The design only, until #16; its pull request adds a deterministic loopback test: after `suspend` no pooled connection or timer stays active, and the first request after `resume` succeeds although the server closed the pooled connection in between.
 
 ## Configuration
 
@@ -189,7 +189,7 @@ The reqwest-parity features (#8) add the knobs whose right value only the caller
 
 ### Rationale
 
-Each of the four timeouts bounds a distinct failure the scope names, and each has a remedy only the caller knows (a long upload needs a longer total). An unbounded request is the reqwest gap the scope lists, so disabling one (option 2) is not offered: a caller who needs a very long bound sets one. Every other knob waits for its evidence.
+Each of the four timeouts bounds a distinct failure the scope names, and each has a remedy only the caller knows (a long upload needs a longer total). An unbounded request is the reqwest gap the scope lists, so disabling one (option 2) is not offered: a caller who needs a very long bound sets one. Every other tuning knob waits for its evidence; a parity setting waits only for its design section.
 
 ### Validated by
 

@@ -226,7 +226,7 @@ Option 1 in each. A block ends where a report on the same network clears the blo
 
 ### Rationale
 
-The blocked status is the platform's own statement that this app's traffic is blocked, and it covers Doze, App Standby and background restrictions alike, where the idle broadcast (option 2) covers Doze alone and says nothing about this app. Publishing the end as its own event lets the pool tell a resume from a metering change without comparing facts. The pool's response, and the netlab evidence for it, are #16.
+The blocked status is the platform's own statement that this app's traffic is blocked, and it covers Doze, App Standby and background restrictions alike, where the idle broadcast (option 2) covers Doze alone and says nothing about this app. Publishing the end as its own event lets the pool tell a resume from a metering change without comparing facts. The pool's response, and the deterministic test for it, are #16.
 
 A blocked state (option 2) is lost whenever a block and its end fall between two readings: within one 50 ms settle window, as when a frozen app thaws, the reading after the block equals the one before it, and two published readings folded into one change compare unblocked to unblocked. A count only grows, so neither hides it.
 
