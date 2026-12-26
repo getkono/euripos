@@ -8,6 +8,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use bytes::Bytes;
 use euripos::http::{Request, Response};
 use euripos::{Body, Client};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -184,6 +185,50 @@ async fn dropping_the_client_closes_its_idle_connections() {
     assert_eq!(next(&mut events, BOUND).await, Some(Event::Accepted(0)));
     drop(client);
     assert_eq!(next(&mut events, BOUND).await, Some(Event::Closed(0)));
+}
+
+/// Uploads of different sizes. hyper reaches the end of one by another path
+/// when less than its write buffer's limit, about 400 KiB, is left the last
+/// time the socket takes some. These are closer together than that and span
+/// more than a socket takes at once, so some of them end each way.
+fn uploads() -> impl Iterator<Item = Bytes> {
+    const SMALLEST: usize = 8 << 20;
+    const STEP: usize = 256 << 10;
+    const SIZES: usize = 24;
+
+    let longest = Bytes::from(vec![b'x'; SMALLEST + STEP * SIZES]);
+    (0..SIZES).map(move |size| longest.slice(..SMALLEST + STEP * size))
+}
+
+/// A connection whose upload outlived its response closes once the upload is
+/// sent, though the server says nothing more.
+#[tokio::test]
+async fn a_connection_closes_once_an_upload_that_outlived_its_response_is_sent() {
+    let client = client();
+    for upload in uploads() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let request = Request::post(format!("http://{address}/"))
+            .body(Body::from(upload.clone()))
+            .expect("request");
+        let (response, mut stream) = tokio::join!(client.send(request), async {
+            let (mut stream, _) = listener.accept().await.expect("a connection");
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.expect("a request head"));
+            }
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+            stream.write_all(answer).await.expect("the early answer");
+            stream
+        });
+        let response = response.expect("the early answer");
+        response.into_body().bytes().await.expect("its body");
+
+        let mut received = Vec::with_capacity(upload.len());
+        let closed = timeout(BOUND, stream.read_to_end(&mut received)).await;
+        assert_eq!(received.len(), upload.len(), "the whole upload arrives");
+        assert!(closed.is_ok(), "{} bytes: it stayed open", upload.len());
+    }
 }
 
 fn current_thread() -> Runtime {
