@@ -974,12 +974,13 @@ impl Upload {
         }
     }
 
-    fn flushed(&self) {
+    /// The connection was flushed. Whether that ended the upload.
+    fn flushed(&self) -> bool {
         // Only the end of a body taken whole: a flush between two of its
         // pieces is not the end of it.
-        let _ =
-            self.0
-                .compare_exchange(Self::TAKEN, Self::SENT, Ordering::AcqRel, Ordering::Relaxed);
+        self.0
+            .compare_exchange(Self::TAKEN, Self::SENT, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
     }
 
     fn is_sent(&self) -> bool {
@@ -1082,8 +1083,14 @@ impl AsyncWrite for Http1Io {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let flushed = Pin::new(&mut this.io).poll_flush(cx);
-        if let Poll::Ready(Ok(())) = flushed {
-            this.upload.flushed();
+        if let Poll::Ready(Ok(())) = flushed
+            && this.upload.flushed()
+        {
+            // hyper 1.12 looks for its next request, or for the pool having
+            // dropped the connection, only before this flush. When the
+            // response ended before the upload it does not look again, and a
+            // dropped connection stays open: poll it once more.
+            cx.waker().wake_by_ref();
         }
         flushed
     }
