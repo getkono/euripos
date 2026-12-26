@@ -126,7 +126,7 @@ An explicit `Unknown` variant makes the caller name the unknown case where it ma
 
 ### Problem
 
-Mobile apps are suspended. A client that keeps pools and timers alive in the background wastes radio time and wakes, and one that resumes with stale connections fails its first requests (scope: "pools suspended in the background").
+Mobile apps are suspended. A client that keeps pools and timers alive in the background may waste radio time and wakes, which is not measured ([verification.md](verification.md)), and one that resumes with stale connections fails its first requests (scope: "pools suspended in the background").
 
 ### Constraints
 

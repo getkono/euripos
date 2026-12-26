@@ -30,11 +30,11 @@ Option 2. No claim in the docs, the README or a release note rests on an answer 
 | The energy cost of keepalive, reconnecting and the monitor | The report holds outcomes and durations, not energy | #104 for the policy, #10 for the measurement |
 | Vendor power management that departs from stock Android | It differs per vendor and release; the emulator runs stock Android, and one phone stands for one vendor | #55 checks Doze and App Standby on one phone |
 | Carrier behaviour: 464XLAT, NAT timeouts, proxies in the path | It belongs to the carrier, and no check identifies it | #136 for the facts reported behind 464XLAT |
-| Satellite and ultra-constrained networks | No scenario or device reaches one | #105 for Android, which never reports `UltraConstrained` |
+| Satellite and ultra-constrained networks | No scenario or device reaches one | #187 for Apple, which reports `UltraConstrained` but has been tested on a fixture only; #105 for Android, which never reports it |
 | Multipath TCP | It is off ([ADR 0003](../adr/0003-apple-network-framework.md)), and nobody is evaluating it | None |
 | `Cellular` on Windows and Linux without a built-in modem | A USB-tethered phone probably appears as Ethernet; this has not been checked | #45 and #51, which need a modem |
 
-A question leaves the table when there is a way to measure it: file an issue that names the device or network, the metric and the result that would answer it, and replace the row with a link to where the answer is recorded.
+When there is a way to measure a question, file an issue that names the device or network, the metric and the result that would answer it, and put its number in the last column. The row, and the rule above, stay until the result is recorded; only then is the row replaced with a link to where the answer is.
 
 ### Rationale
 
