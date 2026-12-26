@@ -1,6 +1,6 @@
 # vibe-check configuration, mirroring what `ci.yml` and
 # `conventional-commits.yml` check today. Side-by-side trial of
-# vibe-check v0.2.0-rc.1; every key is documented by `vibe-check schema`.
+# vibe-check v0.2.0-rc.3; every key is documented by `vibe-check schema`.
 version = 1
 
 [rust]
