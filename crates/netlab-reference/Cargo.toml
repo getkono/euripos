@@ -1,0 +1,33 @@
+[package]
+name = "netlab-reference"
+description = "The Rust reference clients of docs/design/netlab.md: unmodified hyper-util and reqwest"
+publish = false
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# No dependency on `euripos`, and none of `euripos` on this crate: what the
+# references pull in stays out of the library's dependency graph.
+[dependencies]
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "rustls-platform-verifier", "tls12"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["client-legacy", "http1", "http2", "tokio"] }
+# reqwest's default features, with `rustls-no-provider` in place of
+# `default-tls`, whose aws-lc-rs `deny.toml` bans.
+reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "rustls-no-provider", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["net", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+hyper = { version = "1", features = ["server", "http1"] }
+tokio = { version = "1", features = ["io-util", "macros"] }
+
+[lints]
+workspace = true

@@ -147,7 +147,57 @@ Option 2 would make an optimization's merge depend on a stack euripos does not c
 
 ### Validated by
 
-#84 and #85: each reference produces a results file in #83's format, and #9's comparison table cites them.
+#84 and #85: each reference produces a results file in #83's format, and #9's comparison table cites them. The Rust programs exist ("Rust reference programs"); `netlab run` does not take them as sides yet, so they have produced no results file.
+
+## Rust reference programs
+
+### Problem
+
+Principle 3 compares every optimization with an unmodified hyper-util client and with reqwest, so each needs a program that runs the workloads of [baseline.md](../baseline.md), "Baseline program", and prints its object.
+
+### Constraints
+
+- What the programs depend on stays out of the `euripos` crate's dependency graph, so its binary-size budget does not see it.
+- `deny.toml` bans aws-lc-rs across the workspace, and reqwest's default TLS feature brings it.
+- The programs measure the client and not a difference between two programs: the same workload loop, clock and statistics.
+- `examples/baseline.rs` builds alone at any revision, so it cannot share code with another crate.
+
+### Alternatives
+
+1. One unpublished workspace crate with a program per client over one shared workload loop.
+2. A Cargo workspace of its own in a netlab directory, with its own lockfile.
+3. A program per client among the examples of `crates/euripos`.
+
+### Choice
+
+1. `crates/netlab-reference`, with the programs `reference-hyper-util` and `reference-reqwest`. They take the arguments of `examples/baseline.rs` and print its fields. `cargo build --release --locked -p netlab-reference` builds both.
+
+| Field | In a reference program |
+|---|---|
+| `client` | the package measured, `hyper-util` or `reqwest` |
+| `version` | that package's version in the `Cargo.lock` the program was built from |
+| `errors` | `Connect` (no connection, or a failed TLS handshake), `Request` (a failure after that and before the response head) or `Body` (the response body broke off) |
+
+Both clients keep their defaults, so what they do differently from the baseline is part of what is measured:
+
+| | hyper-util | reqwest |
+|---|---|---|
+| Built with | `client::legacy::Client::builder`, over hyper-rustls's connector | `Client::builder`, with the default features except the crypto provider |
+| `TCP_NODELAY` | off | on |
+| Request timeout | none | none |
+| System proxy | not read | used |
+
+TLS is the baseline's in both: rustls on ring, with the platform verifier, offering HTTP/2 and HTTP/1.1.
+
+### Rationale
+
+The workspace's lockfile, lints, licence and advisory checks and CI jobs cover option 1 with nothing added, and the references get the same hyper, h2 and rustls versions as the euripos of the same revision, so a difference is not a dependency's. Option 2 needs a second lockfile kept in step and its own CI steps. Its one gain, reqwest on its default aws-lc-rs, would make a comparison with euripos also one between crypto providers, which is #60's question. Option 3 puts reqwest among the library's development dependencies.
+
+The loop and the statistics repeat `examples/baseline.rs`, which the last constraint forces; a test holds the field names. The two programs share one build, so Cargo gives hyper-util the features both need. Features of these crates add items and change no default.
+
+### Validated by
+
+`crates/netlab-reference`'s unit tests (argument parsing, percentiles, the locked version) and `tests/loopback.rs`, which runs each client against a loopback server and checks the object, its counts and its error kinds. CI builds and runs them on every platform with the rest of the workspace. The tests use plain HTTP. Every workload over HTTPS against netlab's own server, and that both clients choose HTTP/2 when it is offered, were checked by hand.
 
 ## Fixed profiles and workloads
 
