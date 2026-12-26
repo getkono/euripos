@@ -90,8 +90,10 @@ impl NetworkFacts {
 /// Two values are equal when they name the same network: the same interface
 /// and the same route out of it. The value changes when the interface or the
 /// network behind it changes, so connections made under one `NetworkId` can
-/// be told apart from those made under the next. It names no vendor, SSID or
-/// address, and means nothing outside the process that read it.
+/// be told apart from those made under the next. Whether each IP version is
+/// available is a fact about the network ([`NetworkFacts::ipv6`]), reported
+/// beside its identity. It names no vendor, SSID or address, and means
+/// nothing outside the process that read it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NetworkId(u64);
 

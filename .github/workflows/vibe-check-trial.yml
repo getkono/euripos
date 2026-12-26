@@ -28,6 +28,9 @@ jobs:
       # its checks in parallel, and concurrent rustup installs of the same
       # toolchain race on rustup's download directory.
       - run: rustup show active-toolchain || rustup toolchain install
+      # As in ci.yml: Ubuntu denies unprivileged user namespaces, which the
+      # network namespace tests run in; they fail without one under CI.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: getkono/vibe-check@40403e38b4d810c90c491ac21a7865d6d673ecba # v0.2.0-rc.3
         with:
           # On a push to main, vibe-check's default base, origin/main, is the
