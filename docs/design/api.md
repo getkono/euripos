@@ -26,7 +26,7 @@ Callers need one handle to send requests through, shared across tasks, and a way
 
 ### Rationale
 
-Every current setting is a finite `Duration` that cannot be invalid, so nothing can fail at build time. Platform work that can fail (trust store initialisation on Android, network monitors) is initialised lazily and reports through the first request's `Error`, so the caller handles one failure path instead of two. Option 2 adds an error path no setting can reach; option 3 hides shared state and cannot be configured per use. Changing `build` to return a `Result` later is a breaking change, recorded in the pull request that adds this API. `Client` opts out of `UnwindSafe` and `RefUnwindSafe` through a private marker field: the pooled hyper-util client the transport (#3) puts behind it holds shared state that is neither, and removing an auto trait when it lands would be a breaking change, while adding the traits back later is not.
+Every setting is valid by its type: a `Duration`, a count, a switch, or a `Proxy`, `Certificate` or `Identity` whose own constructor reports what is wrong with it. So nothing the caller gave can fail at build time. Platform work that can fail (trust store initialisation on Android, network monitors) is initialised lazily and reports through the first request's `Error`, so the caller handles one failure path instead of two. Option 2 adds an error path no setting can reach; option 3 hides shared state and cannot be configured per use. Changing `build` to return a `Result` later is a breaking change, recorded in the pull request that adds this API. `Client` opts out of `UnwindSafe` and `RefUnwindSafe` through a private marker field: the pooled hyper-util client the transport (#3) puts behind it holds shared state that is neither, and removing an auto trait when it lands would be a breaking change, while adding the traits back later is not.
 
 ### Validated by
 
@@ -186,6 +186,8 @@ The reqwest-parity features (#8) add the knobs whose right value only the caller
 | `max_redirects` (default 10) | reqwest's redirect policy; an API client that must see every `3xx` sets `0` ([parity.md](parity.md), "Redirects") |
 | `cookie_store` (default off) | reqwest's `cookie_store`; a session behind a login needs it, and a plain client sends no cookie it was not given ([parity.md](parity.md), "Cookies") |
 | `proxy(Proxy)` and `no_proxy()` (default: the platform's proxy) | reqwest's `proxy` and `no_proxy`; a network reachable only through a proxy, or a proxy that needs credentials, has no other way in ([proxy.md](proxy.md)) |
+| `extra_root_certificates` and `only_root_certificates` (default: the platform's roots) | reqwest's `tls_certs_merge` and `tls_certs_only`; a server whose certificate a private CA issued has no other way in ([tls.md](tls.md), "Root certificates") |
+| `identity(Identity)` (default: none) | reqwest's `identity`; a server that requires mutual TLS has no other way in ([tls.md](tls.md), "Client certificate") |
 
 ### Rationale
 

@@ -121,7 +121,7 @@ The task has no timer while nothing is idle. While requests keep reusing a conne
 
 ### Choice
 
-1. `crates/euripos/src/tls.rs` builds one rustls `ClientConfig` per client on its first `https` request: the platform verifier, the safe default protocol versions, and ALPN `h2`, `http/1.1`. With `crypto-ring` (a default feature) the provider is `rustls::crypto::ring::default_provider()`, whatever the process installed as its default (#32). With no `crypto-*` feature it is the process-wide default (`rustls::crypto::CryptoProvider::install_default`), the path ADR 0001 specifies for a build without one; with none installed, an `https` request fails with `ErrorKind::Tls`. A failure to build the configuration is not kept, so a provider installed later is used.
+1. `crates/euripos/src/tls.rs` builds one rustls `ClientConfig` per client on its first `https` request: the platform verifier, the safe default protocol versions, and ALPN `h2`, `http/1.1`. With `crypto-ring` (a default feature) the provider is `rustls::crypto::ring::default_provider()`, whatever the process installed as its default (#32). With no `crypto-*` feature it is the process-wide default (`rustls::crypto::CryptoProvider::install_default`), the path ADR 0001 specifies for a build without one; with none installed, an `https` request fails with `ErrorKind::Tls`. A failure to build the configuration is not kept, so a provider installed later is used. A client given roots or a certificate of its own builds the configuration [tls.md](design/tls.md) designs instead.
 
 ### Rationale
 
