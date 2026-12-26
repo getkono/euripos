@@ -12,10 +12,14 @@ publish = false
 release_always = false
 semver_check = true
 
-# A `git_only` workspace releases unpublished packages too. Leaving the harness
-# out also keeps one releasable package, and so the `v{{ version }}` tags.
+# A `git_only` workspace releases unpublished packages too. Leaving these out
+# also keeps one releasable package, and so the `v{{ version }}` tags.
 [[package]]
 name = "netlab"
+release = false
+
+[[package]]
+name = "netlab-reference"
 release = false
 
 [changelog]

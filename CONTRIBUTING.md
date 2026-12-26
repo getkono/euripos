@@ -73,6 +73,7 @@ Design precedes code. A change that adds or alters a behaviour lands a design se
 - `crates/euripos` is the facade crate and the only published one. An internal crate is added only where a `docs/scope.md` principle needs it.
 - `crates/verify` (#131) is the shared device verification suite, unpublished and outside the facade's dependency graph. The Kotlin and Swift apps that run it (#133, #134) live in `apps/` and hold no test logic: a scenario is written once, in the crate.
 - `crates/netlab` is the A/B regression harness ([docs/design/netlab.md](docs/design/netlab.md)), unpublished and outside the facade's dependency graph. It runs on Linux and compiles everywhere.
+- `crates/netlab-reference` holds the Rust reference clients netlab compares euripos with ([docs/design/netlab.md](docs/design/netlab.md), "Rust reference programs"), unpublished and outside the facade's dependency graph.
 - Platform code lives in one internal module per platform behind `cfg(target_os = ...)`. Everything else branches on the capabilities that module reports, never on `cfg`.
 - No `cfg` on a public item. A platform fact is a typed value that may be `Unknown`.
 
