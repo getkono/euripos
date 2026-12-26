@@ -107,6 +107,15 @@ mod linux {
         address
     }
 
+    /// A loopback port nothing listens on, free when asked.
+    fn free_port() -> String {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port")
+            .port()
+            .to_string()
+    }
+
     /// Runs `command`, calls `act` once for each instruction it prints, and
     /// returns its report.
     fn attend(mut command: Command, mut act: impl FnMut(&Child)) -> Value {
@@ -126,12 +135,7 @@ mod linux {
 
     #[test]
     fn requests_go_through_the_configured_proxy() {
-        // Free when asked, and the runner binds it at once.
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .and_then(|listener| listener.local_addr())
-            .expect("a free port")
-            .port()
-            .to_string();
+        let port = free_port();
         let output = verify(&["proxy", "--unattended", "--proxy-port", &port])
             .env("http_proxy", format!("http://127.0.0.1:{port}"))
             .env_remove("no_proxy")
@@ -175,6 +179,11 @@ mod linux {
         let run = |trusted: bool| {
             let mut command = verify(&["tls", "--unattended", "--origin"]);
             command.arg(format!("https://{address}/"));
+            // The suite's proxy is not running yet when this check does.
+            let port = free_port();
+            command.env("https_proxy", format!("http://127.0.0.1:{port}"));
+            command.env_remove("no_proxy").env_remove("NO_PROXY");
+            command.args(["--proxy-port", &port]);
             if trusted {
                 command.env("SSL_CERT_FILE", &roots);
             }
@@ -191,6 +200,11 @@ mod linux {
     }
 
     /// Stopping the process is a suspend as far as it can tell.
+    ///
+    /// An exception to CONTRIBUTING.md's "never sleeps for the full duration
+    /// it asserts": the absence is the input, measured on the wall clock of
+    /// another process, so it must last longer than the 5 s that count as a
+    /// suspend.
     #[test]
     fn a_request_after_a_suspend_is_checked() {
         let signal = |child: &Child, name: &str| {
@@ -277,9 +291,11 @@ mod linux {
         let address = origin(|mut tcp| answer(&mut tcp));
         let mut command = verify(&["network-change", "--step-timeout", "30", "--origin"]);
         command.arg(format!("http://{address}/"));
-        for proxy in ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"] {
-            command.env_remove(proxy);
-        }
+        // A device configured beforehand for the proxy checks.
+        let port = free_port();
+        command.env("http_proxy", format!("http://127.0.0.1:{port}"));
+        command.env_remove("no_proxy").env_remove("NO_PROXY");
+        command.args(["--proxy-port", &port]);
         let mut gateways = (2..).map(|n| format!("192.0.2.{}", n * 10));
         let report = attend(command, |_| {
             let gateway = gateways.next().expect("endless");

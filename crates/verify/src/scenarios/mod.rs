@@ -50,9 +50,6 @@ pub(crate) static CHECKS: &[Check] = &[
     ),
     check!("tls", "untrusted-certificate", tls::untrusted_certificate),
     check!("tls", "trusted-certificate", tls::trusted_certificate),
-    check!("proxy", "proxy-credentials", proxy::credentials),
-    check!("proxy", "configured-proxy", proxy::configured),
-    check!("proxy", "pac-script", proxy::pac_script),
     check!("https-records", "https-records", https_records::observed),
     check!(
         "network-change",
@@ -69,4 +66,9 @@ pub(crate) static CHECKS: &[Check] = &[
         "request-after-a-resume",
         suspend_resume::request_after
     ),
+    // Last: a device left on the suite's proxy, which is gone once its check
+    // ends, would fail every request after it.
+    check!("proxy", "proxy-credentials", proxy::credentials),
+    check!("proxy", "configured-proxy", proxy::configured),
+    check!("proxy", "pac-script", proxy::pac_script),
 ];

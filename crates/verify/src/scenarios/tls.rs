@@ -5,7 +5,7 @@ use std::time::Duration;
 use euripos::ErrorKind;
 
 use crate::check::{
-    Context, Verdict, app_client, describe, failed, get, loopback_client, passed, skipped,
+    Context, Verdict, describe, failed, get, get_ok, loopback_client, passed, skipped,
 };
 use crate::server::FaultServer;
 
@@ -38,6 +38,6 @@ pub(crate) async fn trusted_certificate(context: &Context<'_>) -> Verdict {
     if !origin.starts_with("https://") {
         return skipped("the `origin` setting is not an https URL");
     }
-    let (status, _) = get(&app_client(), origin).await?;
+    let status = get_ok(&context.app_client(), origin).await?;
     Ok(passed(format!("{origin} answered {status}")))
 }

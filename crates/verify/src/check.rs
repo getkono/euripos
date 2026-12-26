@@ -146,6 +146,17 @@ impl Context<'_> {
             .ok_or_else(|| Stop::Skipped("needs the `origin` setting".into()))
     }
 
+    /// A client as an app would build it. With the `proxy_port` setting the
+    /// device's proxy is the suite's, which runs only during the proxy
+    /// checks, so it goes direct.
+    pub(crate) fn app_client(&self) -> Client {
+        let builder = Client::builder().total_timeout(BOUND);
+        match self.settings.proxy_port {
+            Some(_) => builder.no_proxy().build(),
+            None => builder.build(),
+        }
+    }
+
     /// Waits until `holds`, or fails once the step timeout has passed.
     pub(crate) async fn wait_until(
         &self,
@@ -177,11 +188,6 @@ pub(crate) fn loopback_client() -> Client {
     Client::builder().no_proxy().total_timeout(BOUND).build()
 }
 
-/// A client as an app would build it.
-pub(crate) fn app_client() -> Client {
-    Client::builder().total_timeout(BOUND).build()
-}
-
 /// `GET url`, its body read to the end so that its connection is reusable.
 pub(crate) async fn get(
     client: &Client,
@@ -196,9 +202,21 @@ pub(crate) async fn get(
     Ok((status, String::from_utf8_lossy(&body).into_owned()))
 }
 
+/// [`get`], failing on any status but a success: an error page may come from
+/// something in front of the server.
+pub(crate) async fn get_ok(client: &Client, url: &str) -> Result<StatusCode, Stop> {
+    let (status, _) = get(client, url).await?;
+    if status.is_success() {
+        Ok(status)
+    } else {
+        failed(format!("{url} answered {status}, not a success"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Check, Context, passed};
+    use super::{Check, Context, Stop, get_ok, loopback_client, passed};
+    use crate::server::FaultServer;
     use crate::{Outcome, Settings};
 
     #[tokio::test]
@@ -213,6 +231,15 @@ mod tests {
             announce: None,
         };
         assert_eq!(check.run(&context).await.outcome, Outcome::Failed);
+    }
+
+    #[tokio::test]
+    async fn an_error_status_is_not_an_answer() {
+        let server = FaultServer::start().await.expect("a server");
+        let client = loopback_client();
+        assert!(get_ok(&client, &server.url("/ok")).await.is_ok());
+        let missing = get_ok(&client, &server.url("/nonesuch")).await;
+        assert!(matches!(missing, Err(Stop::Failed(why)) if why.contains("404")));
     }
 
     #[tokio::test]

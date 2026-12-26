@@ -114,6 +114,8 @@ mod tests {
         assert_eq!(names.len(), scenarios::CHECKS.len());
         let scenarios: BTreeSet<_> = scenario_names().into_iter().collect();
         assert_eq!(scenarios.len(), scenario_names().len());
+        // It may leave the device on a proxy that is gone.
+        assert_eq!(scenario_names().last(), Some(&"proxy"));
     }
 
     /// With nobody at the device and no origin, on the host's real network.

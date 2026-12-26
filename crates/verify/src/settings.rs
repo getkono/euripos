@@ -14,11 +14,13 @@ use crate::scenarios::facts::FACTS;
 #[non_exhaustive]
 pub struct Settings {
     /// An `http` or `https` URL with a small response, which every network
-    /// the device moves between reaches. The checks that need a server off
+    /// the device moves between reaches, and which answers with a success
+    /// status. The checks that need a server off
     /// the device are skipped without it.
     pub origin: Option<String>,
     /// The loopback port the suite's proxy listens on, for a device already
-    /// configured to use it; any free port when absent.
+    /// configured to use it; any free port when absent. The checks that use
+    /// `origin` then go direct, as that proxy serves only its own checks.
     pub proxy_port: Option<u16>,
     /// The facts the device is known to have, by
     /// `NetworkFacts` method name, as the value's `Debug` form.

@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use crate::check::{Context, Stop, Verdict, app_client, facts, get, passed, skipped};
+use crate::check::{Context, Stop, Verdict, facts, get_ok, passed, skipped};
 
 /// The facts name another network after the device moved to one.
 pub(crate) async fn facts_follow(context: &Context<'_>) -> Verdict {
@@ -16,11 +16,11 @@ pub(crate) async fn facts_follow(context: &Context<'_>) -> Verdict {
 pub(crate) async fn request_after(context: &Context<'_>) -> Verdict {
     let origin = context.origin()?;
     context.someone()?;
-    let client = app_client();
-    get(&client, origin).await?;
+    let client = context.app_client();
+    get_ok(&client, origin).await?;
     move_network(context).await?;
     let start = Instant::now();
-    let (status, _) = get(&client, origin).await?;
+    let status = get_ok(&client, origin).await?;
     Ok(
         passed(format!("answered {status} on {:?}", facts().interface()))
             .timing("recovery", start.elapsed()),

@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::check::{Context, Verdict, app_client, facts, failed, get, loopback_client, passed};
+use crate::check::{Context, Verdict, facts, failed, get_ok, loopback_client, passed, skipped};
 use crate::server::FaultServer;
 
 /// How often the wall clock is read while waiting for a suspend.
@@ -14,15 +14,21 @@ const AWAY: Duration = Duration::from_secs(5);
 /// A request on a connection from before the suspend succeeds after it.
 pub(crate) async fn request_after(context: &Context<'_>) -> Verdict {
     let announce = context.someone()?;
+    if context.settings.origin.is_none() && std::env::consts::OS == "ios" {
+        return skipped(
+            "needs the `origin` setting: iOS may close a suspended app's sockets, the suite's own \
+             server's among them",
+        );
+    }
     let server = FaultServer::start().await?;
     let local = server.url("/ok");
     // Without an origin, only the client's own state is checked: loopback
-    // connections survive a suspend.
+    // connections survive a suspend everywhere but on iOS.
     let (url, client) = match &context.settings.origin {
-        Some(origin) => (origin.as_str(), app_client()),
+        Some(origin) => (origin.as_str(), context.app_client()),
         None => (local.as_str(), loopback_client()),
     };
-    get(&client, url).await?;
+    get_ok(&client, url).await?;
     announce(
         "Suspend the device, or put the app in the background until the system freezes it, for \
          at least 15 seconds; then bring it back",
@@ -50,7 +56,7 @@ pub(crate) async fn request_after(context: &Context<'_>) -> Verdict {
             .await?;
     }
     let start = Instant::now();
-    let (status, _) = get(&client, url).await?;
+    let status = get_ok(&client, url).await?;
     Ok(passed(format!("{url} answered {status}"))
         .timing("away", away)
         .timing("recovery", start.elapsed()))
