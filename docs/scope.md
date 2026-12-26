@@ -20,17 +20,22 @@ HTTP semantics run on hyper 1.x and hyper-util (HTTP/1.1, HTTP/2) and h3 (HTTP/3
 - live telemetry (RTT, throughput, loss and reordering signals the transport exposes);
 - what the server announces (ALPN, `Alt-Svc`, HTTPS/SVCB records).
 
+## Who it is for
+
+Apps on devices whose network changes: phones first, then laptops. A server or tool on a stable network is well served by reqwest. euripos still aims to be no worse than reqwest there, in correctness, speed and the features such users rely on, so that one implementation serves every target.
+
 ## Principles
 
 1. **Platform-agnostic public API.** No `cfg` on a public item. A platform fact surfaces as a typed value that may be `Unknown`, never as a platform type. API quality is checked statically: clippy pedantic with warnings denied, the Rust API Guidelines checklist, a `cargo public-api` snapshot and `cargo-semver-checks`.
 2. **One implementation per platform: the one that behaves correctly there.** A second implementation of the same concern on one platform needs an ADR showing that no single option is better in every way.
 3. **An optimization ships only with evidence.** Every behaviour that departs from a plain hyper/hyper-util client names its metric and shows a win over that baseline, and over reqwest, on the trace-replay lab (netlab). Without that evidence it stays off or is removed. The platform's own HTTP client is measured beside them and reported, as a reference rather than a gate; [netlab.md](design/netlab.md) names each one and defines the variables, the comparison and the regression rule.
+   Correctness is not an optimization. Not using a connection whose network is gone (#6), resending a request that never left the client because its reused connection was closed, or that the server states it did not process (an HTTP/2 stream it refused, or one above a GOAWAY's last stream) (#112), and suspending and resuming with the app (#16) are correctness: each is on by default once a deterministic test shows the failure and the fix. A comparison may still be measured, but it does not gate the change. Retry policy, hedging, racing and keepalive tuning stay evidence-gated. A setting or response detail that reqwest offers is parity, not an optimization, and needs a design section rather than a measurement.
 4. **Unknown is not a default.** A fact the platform cannot observe is `Unknown` (for example, metered on a Linux host without NetworkManager), never "not metered".
-5. **Rust API only.** Apps embed euripos in their own Rust core and wrap that in their own uniffi/JNI layer.
+5. **Rust API only.** Apps embed euripos in their own Rust core and wrap that in their own uniffi/JNI layer. The repository's own Kotlin and Swift apps exist to verify euripos on devices the way an app embeds it; they are not published and are not bindings.
 
 ## Why not reqwest
 
-Each item is a gap documented in reqwest's own tracker. The claim euripos makes for each must be backed by netlab evidence (Principle 3) before it appears in the README.
+Each item is a gap documented in reqwest's own tracker. The claim euripos makes for each must be backed by what Principle 3 asks of it (netlab evidence for an optimization, a deterministic test for correctness) before it appears in the README.
 
 | Gap in reqwest | euripos |
 |---|---|

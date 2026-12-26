@@ -12,7 +12,7 @@ reqwest is the right default for a server or a CLI on a stable network. It was n
 
 ## Evidence over assertion
 
-Every behaviour that departs from a plain hyper client must show a measured win over that baseline, and over reqwest, on real network paths recorded with [PathTrace](https://github.com/justin13888/PathTrace) and replayed in emulation. A behaviour without that evidence stays off.
+Every optimization over a plain hyper client must show a measured win over that baseline, and over reqwest, on real network paths recorded with [PathTrace](https://github.com/justin13888/PathTrace) and replayed in emulation. An optimization without that evidence stays off. Correctness fixes, such as not using a connection whose network is gone, need a deterministic test instead ([docs/scope.md](docs/scope.md#principles), Principle 3).
 
 ## License
 

@@ -1,6 +1,6 @@
 # Baseline client
 
-The plain client every euripos optimization is measured against (`docs/scope.md`, Principle 3, and "Development is driven by measured paths"). It implements the public API in [docs/design/api.md](design/api.md) on hyper 1.x and hyper-util, with no adaptive behaviour: nothing in it reacts to the network, the path or the server beyond what HTTP and ALPN require. netlab runs it beside an unmodified hyper-util client and reqwest. A later change that departs from it names its metric and shows its win over this revision.
+The plain client every euripos optimization is measured against (`docs/scope.md`, Principle 3, and "Development is driven by measured paths"). It implements the public API in [docs/design/api.md](design/api.md) on hyper 1.x and hyper-util, with no adaptive behaviour: nothing in it reacts to the network, the path or the server beyond what HTTP and ALPN require. netlab runs it beside an unmodified hyper-util client and reqwest. A later optimization names its metric and shows its win over this revision; Principle 3 says what correctness fixes and parity settings need instead.
 
 ## Transport
 
@@ -164,6 +164,6 @@ The example's unit tests (`cargo test --example baseline`: argument parsing and 
 
 ## Baseline revision
 
-The baseline is the `v0.1.0` tag, `6e7fc7716f10d1be63984cba02d598c35aba5aa4`, the first release. Later changes are measured against that revision: netlab builds the baseline from it, and a change that departs from it names its metric and shows its win over it.
+The baseline is the `v0.1.0` tag, `6e7fc7716f10d1be63984cba02d598c35aba5aa4`, the first release. Later changes are measured against that revision: netlab builds the baseline from it, and an optimization names its metric and shows its win over it. Correctness fixes and parity settings do not need that win (`docs/scope.md`, Principle 3).
 
 It replaces `8c30f34b4edc20b6034ebbf3c8103aa2f7f860c0`, the commit that merged #33. That commit predates the Network.framework connection on macOS and iOS (#54, [ADR 0003](adr/0003-apple-network-framework.md)) that "Transport" describes, so a baseline built from it on Apple would connect through BSD sockets instead (#81). `v0.1.0` is still non-adaptive in the sense of "Transport": the network facts are reported through `Client::network_facts` but nothing in the request path reads them, the HTTPS-record resolver has no caller until #15, and per-network socket binding and the platform proxy are platform integration (`docs/scope.md`, "Platform integration"), not tuning.

@@ -99,7 +99,7 @@ Option 1 for both. Signals settle when the platform has been quiet for 50 ms, or
 
 Comparing readings rather than events makes a flood of signals that change nothing publish nothing, however the platform phrases them, and the settle window bounds the readings a flood causes to about one per second. Confirming a new network or a loss makes a reading taken mid-change, the empty interface list among them, invisible unless it lasts. Option 3 would still publish the empty list. Option 2 trusts each platform's event taxonomy, which is where both Tailscale bugs came from. A fact change on the same network skips confirmation because it evicts nothing.
 
-The cost is latency: a real switch is published 550 ms or more after it happens. The pool (#6) is evidence-gated and its netlab result measures time to the first successful request after a change, which includes this delay; the constants are tuned there.
+The cost is latency: a real switch is published 550 ms or more after it happens. The pool (#6) is correctness, tested deterministically; its netlab comparison measures time to the first successful request after a change, which includes this delay; the constants are tuned there.
 
 A thread of its own (where option 2 and 3 tie the monitor to a runtime that may shut down, as every `#[tokio::test]` does) keeps one monitor per process, which matches the platform state it reads, needs no runtime from the caller, and lets readings block briefly on a local system call. Network state is per process, so a per-client monitor (option 2) duplicates sockets and D-Bus connections for no gain.
 

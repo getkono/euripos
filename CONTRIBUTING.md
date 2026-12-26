@@ -69,6 +69,7 @@ Design precedes code. A change that adds or alters a behaviour lands a design se
 ## Code layout
 
 - `crates/euripos` is the facade crate and the only published one. An internal crate is added only where a `docs/scope.md` principle needs it.
+- `crates/verify` (#131) is the shared device verification suite, unpublished and outside the facade's dependency graph. The Kotlin and Swift apps that run it (#133, #134) live in `apps/` and hold no test logic: a scenario is written once, in the crate.
 - Platform code lives in one internal module per platform behind `cfg(target_os = ...)`. Everything else branches on the capabilities that module reports, never on `cfg`.
 - No `cfg` on a public item. A platform fact is a typed value that may be `Unknown`.
 
