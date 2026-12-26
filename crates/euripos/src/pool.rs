@@ -17,12 +17,14 @@ use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
+use bytes::Bytes;
 use http::uri::{Authority, Scheme};
 use http::{HeaderValue, Method, Request, Response, StatusCode, Uri, header};
+use http_body::{Frame, SizeHint};
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper::upgrade::Upgraded;
@@ -192,12 +194,15 @@ impl Pool {
                     };
                     match checkout {
                         Ok(connection) => {
-                            let abandoned = connection
-                                .fallback_ref()
-                                .map(|http1| http1.inner().abandoned.clone());
+                            let http1 = connection.fallback_ref().map(|http1| {
+                                let http1 = http1.inner();
+                                (http1.abandoned.clone(), http1.upload.clone())
+                            });
+                            let (abandoned, upload) = http1.unzip();
                             let lease = Lease {
                                 connection: Box::new(connection),
                                 abandoned,
+                                upload,
                                 clean: false,
                             };
                             break (dst, lease);
@@ -304,11 +309,13 @@ fn into_error(error: BoxError) -> Error {
 /// A connection checked out of the pool for one exchange.
 ///
 /// It goes back to the pool when dropped. An HTTP/1.1 connection dropped
-/// before its response body ended is marked unusable, so it is closed rather
-/// than handed to the next request mid-exchange.
+/// before its exchange ended, response body and request body both, is marked
+/// unusable, so it is closed rather than handed to the next request
+/// mid-exchange.
 pub(crate) struct Lease {
     connection: Box<dyn Exchange>,
     abandoned: Option<Arc<AtomicBool>>,
+    upload: Option<Arc<Upload>>,
     clean: bool,
 }
 
@@ -318,9 +325,11 @@ impl Lease {
         Box::pin(async move { future.await.map_err(into_error) })
     }
 
-    /// The exchange completed: the connection may serve the next request.
+    /// The response ended: the connection may serve the next request, unless
+    /// the response overtook the request's body. hyper still sends that body
+    /// then, and the next request would wait for it.
     pub(crate) fn release(mut self) {
-        self.clean = true;
+        self.clean = self.upload.as_ref().is_none_or(|upload| upload.is_sent());
     }
 }
 
@@ -572,6 +581,137 @@ impl AsyncWrite for Io {
     }
 }
 
+/// How far the current request's body has got on an HTTP/1.1 connection.
+///
+/// hyper drops a body once it has taken all of it, with the end perhaps
+/// still in its write buffer, and flushes the connection only once that
+/// buffer is empty: a flush after the drop is the end of the upload.
+#[derive(Debug, Default)]
+struct Upload(AtomicU8);
+
+impl Upload {
+    /// Everything was written to the connection.
+    const SENT: u8 = 0;
+    /// hyper has taken the whole body.
+    const TAKEN: u8 = 1;
+    /// hyper is still reading the body.
+    const SENDING: u8 = 2;
+
+    /// `body`, its progress recorded here. A request with no body has
+    /// nothing to upload.
+    fn track(self: &Arc<Self>, body: Body) -> Uploading {
+        let upload = if http_body::Body::is_end_stream(&body) {
+            self.0.store(Self::SENT, Ordering::Release);
+            None
+        } else {
+            self.0.store(Self::SENDING, Ordering::Release);
+            Some(Taken(self.clone()))
+        };
+        Uploading {
+            body,
+            _upload: upload,
+        }
+    }
+
+    fn flushed(&self) {
+        // Only the end of a body taken whole: a flush between two of its
+        // pieces is not the end of it.
+        let _ =
+            self.0
+                .compare_exchange(Self::TAKEN, Self::SENT, Ordering::AcqRel, Ordering::Relaxed);
+    }
+
+    fn is_sent(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::SENT
+    }
+}
+
+/// Marks its upload taken when hyper drops the body that holds it.
+struct Taken(Arc<Upload>);
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.0.0.store(Upload::TAKEN, Ordering::Release);
+    }
+}
+
+/// A request body whose progress an [`Upload`] records.
+struct Uploading {
+    body: Body,
+    _upload: Option<Taken>,
+}
+
+impl http_body::Body for Uploading {
+    type Data = Bytes;
+    type Error = Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
+        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// An HTTP/1.1 connection's byte stream, whose flushes `upload` records.
+struct Http1Io {
+    io: Io,
+    upload: Arc<Upload>,
+}
+
+impl AsyncRead for Http1Io {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Http1Io {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let flushed = Pin::new(&mut this.io).poll_flush(cx);
+        if let Poll::Ready(Ok(())) = flushed {
+            this.upload.flushed();
+        }
+        flushed
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
 /// Makes an HTTP/1.1 connection over each connection `connect` opens.
 #[derive(Clone)]
 struct Http1<C> {
@@ -595,7 +735,12 @@ where
         let connecting = self.connect.call(dst);
         Box::pin(async move {
             let connection = connecting.await?;
-            let (sender, driver) = http1::handshake(TokioIo::new(connection.io)).await?;
+            let upload = Arc::<Upload>::default();
+            let io = Http1Io {
+                io: connection.io,
+                upload: upload.clone(),
+            };
+            let (sender, driver) = http1::handshake(TokioIo::new(io)).await?;
             tokio::spawn(async move {
                 // The connection's error reaches the request it failed.
                 let _ = driver.await;
@@ -604,6 +749,7 @@ where
                 sender,
                 form: connection.form,
                 abandoned: Arc::default(),
+                upload,
             })
         })
     }
@@ -721,11 +867,12 @@ where
 
 /// Sends requests over one HTTP/1.1 connection, one at a time.
 struct Http1Sender {
-    sender: http1::SendRequest<Body>,
+    sender: http1::SendRequest<Uploading>,
     form: Form,
     /// Set when a request was abandoned mid-exchange, after which the
     /// connection is never reused.
     abandoned: Arc<AtomicBool>,
+    upload: Arc<Upload>,
 }
 
 impl Http1Sender {
@@ -751,6 +898,7 @@ impl Service<Request<Body>> for Http1Sender {
             Form::Absolute(auth) => absolute_form(request, auth.as_ref()),
             Form::Origin => origin_form(request),
         };
+        let request = request.map(|body| self.upload.track(body));
         let sending = self.sender.send_request(request);
         Box::pin(async move { Ok(sending.await?) })
     }

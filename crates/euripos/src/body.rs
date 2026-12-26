@@ -149,7 +149,8 @@ struct Streaming {
 }
 
 impl Streaming {
-    /// The body ended: its connection may serve the next request.
+    /// The body ended: its connection may serve the next request once the
+    /// request's own body is sent too.
     fn finish(&mut self) {
         self.done = true;
         if let Some(lease) = self.lease.take() {
