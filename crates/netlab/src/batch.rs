@@ -83,16 +83,20 @@ pub(crate) fn run(options: &Options) -> Result<(Results, PathBuf)> {
         |workload| workload.name().into(),
         &options.workloads,
     )?;
-    check_tools()?;
+    check_tools(options.smoke)?;
+    if let Some(out) = &options.out {
+        check_writable(out)?;
+    }
     let machine = Machine::host();
     let cores = match options.cores {
         Some(cores) => cores,
         None => machine.choose_cores()?,
     };
-    let dir = Path::new(&output("git", &["rev-parse", "--show-toplevel"])?).join("target/netlab");
+    let root = PathBuf::from(output("git", &["rev-parse", "--show-toplevel"])?);
+    let dir = root.join("target/netlab");
     fs::create_dir_all(dir.join("results"))?;
 
-    let (sides, programs) = build_sides(options, &dir)?;
+    let (sides, programs) = build_sides(options, &root, &dir)?;
 
     let mut notes = Vec::new();
     // Declared before the lab, so the CPU settings outlast it.
@@ -158,11 +162,9 @@ pub(crate) fn run(options: &Options) -> Result<(Results, PathBuf)> {
     results.cells = measure_all(&lab, &cells, &programs, options.repetitions)?;
     let after = environment()?;
     results.discard_if_changed(&after);
-    if machine.throttle_count(cores) != throttled {
-        results
-            .not_citable_because
-            .push("a lab core was throttled during the batch".into());
-    }
+    results
+        .not_citable_because
+        .extend(throttling(throttled, machine.throttle_count(cores)));
     drop(lab);
     drop(guard);
 
@@ -180,18 +182,43 @@ fn too_few_runs(repetitions: u32) -> Option<String> {
         .then(|| format!("{repetitions} runs per cell are fewer than {REPETITIONS}"))
 }
 
+/// Why a batch whose throttle counters read `before` and `after` is not
+/// citable, if it is not.
+fn throttling(before: Option<u64>, after: Option<u64>) -> Option<String> {
+    (before != after).then(|| "a lab core was throttled during the batch".into())
+}
+
+/// Fails where the results could not be written to `path`, so that a batch
+/// does not find out at its end. A file already there keeps its content.
+fn check_writable(path: &Path) -> Result<()> {
+    let existed = path.exists();
+    fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .map_err(|error| format!("--out {}: {error}", path.display()))?;
+    if !existed {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 /// Each side by its name in the results, with the program it runs.
 type Programs = Vec<(&'static str, PathBuf)>;
 
-fn build_sides(options: &Options, dir: &Path) -> Result<(BTreeMap<String, Side>, Programs)> {
-    let (baseline, program) = build(&options.baseline, dir)?;
+fn build_sides(
+    options: &Options,
+    root: &Path,
+    dir: &Path,
+) -> Result<(BTreeMap<String, Side>, Programs)> {
+    let (baseline, program) = build(&options.baseline, root, dir)?;
     let mut sides = BTreeMap::from([
         (BASELINE.to_owned(), baseline.clone()),
         (CONTROL.to_owned(), baseline),
     ]);
     let mut programs = vec![(BASELINE, program.clone()), (CONTROL, program)];
     if let Some(candidate) = &options.candidate {
-        let (side, program) = build(candidate, dir)?;
+        let (side, program) = build(candidate, root, dir)?;
         sides.insert(CANDIDATE.into(), side);
         programs.push((CANDIDATE, program));
     }
@@ -254,7 +281,7 @@ fn measure(
 
 #[cfg(test)]
 mod tests {
-    use super::{duration_of, select, too_few_runs};
+    use super::{check_writable, duration_of, select, throttling, too_few_runs};
     use crate::profile::{Workload, profiles};
 
     #[test]
@@ -282,6 +309,32 @@ mod tests {
             Some("9 runs per cell are fewer than 10")
         );
         assert_eq!(too_few_runs(10), None);
+    }
+
+    #[test]
+    fn a_batch_during_which_a_core_was_throttled_is_not_citable() {
+        assert_eq!(
+            throttling(Some(4), Some(5)).as_deref(),
+            Some("a lab core was throttled during the batch")
+        );
+        assert_eq!(throttling(Some(4), Some(4)), None);
+        assert_eq!(throttling(None, None), None);
+    }
+
+    #[test]
+    fn an_unwritable_destination_is_refused_and_a_writable_one_left_alone() {
+        let dir = std::env::temp_dir().join(format!("netlab-out-{}", std::process::id()));
+        let out = dir.join("out.json");
+        let error = check_writable(&out).expect_err("no directory").to_string();
+        assert!(error.contains("out.json"), "{error}");
+        std::fs::create_dir(&dir).expect("create");
+        check_writable(&out).expect("writable");
+        assert!(!out.exists());
+        std::fs::write(&out, "earlier").expect("write");
+        check_writable(&out).expect("writable");
+        let kept = std::fs::read_to_string(&out).expect("read");
+        std::fs::remove_dir_all(&dir).expect("remove");
+        assert_eq!(kept, "earlier");
     }
 
     #[test]

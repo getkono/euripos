@@ -124,20 +124,7 @@ fn compare(baseline: &str, candidate: &str) -> Result<bool> {
     let baseline = Results::load(&baseline_path)?;
     let candidate = Results::load(&candidate_path)?;
     let comparison = compare_sides((&baseline, baseline_side), (&candidate, candidate_side))?;
-    let mut reasons = Vec::new();
-    for (path, results) in [(&baseline_path, &baseline), (&candidate_path, &candidate)] {
-        for reason in &results.not_citable_because {
-            let reason = format!("{}: {reason}", path.display());
-            if !reasons.contains(&reason) {
-                reasons.push(reason);
-            }
-        }
-    }
-    if baseline.started_at != candidate.started_at {
-        reasons.push(
-            "the two sides are from different batches, so their runs were not interleaved".into(),
-        );
-    }
+    let reasons = not_citable_because((&baseline_path, &baseline), (&candidate_path, &candidate));
     println!(
         "{}\n{}",
         verdict_line(reasons.is_empty(), &reasons),
@@ -147,6 +134,26 @@ fn compare(baseline: &str, candidate: &str) -> Result<bool> {
         )
     );
     Ok(true)
+}
+
+/// Why a comparison of a side of each of two files, or of one file twice, may
+/// not be cited; empty when it may.
+fn not_citable_because(baseline: (&Path, &Results), candidate: (&Path, &Results)) -> Vec<String> {
+    let mut reasons = Vec::new();
+    for (path, results) in [baseline, candidate] {
+        for reason in &results.not_citable_because {
+            let reason = format!("{}: {reason}", path.display());
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+    }
+    if baseline.1.started_at != candidate.1.started_at {
+        reasons.push(
+            "the two sides are from different batches, so their runs were not interleaved".into(),
+        );
+    }
+    reasons
 }
 
 /// Splits `FILE:SIDE`; `side` where none is named.
@@ -159,9 +166,37 @@ fn split_side<'a>(argument: &'a str, side: &'a str) -> (PathBuf, &'a str) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::Path;
 
-    use super::{parse, split_side};
+    use super::{Results, not_citable_because, parse, split_side};
+
+    #[test]
+    fn a_comparison_is_citable_only_within_one_citable_batch() {
+        let batch = |started_at, reasons: &[&str]| {
+            let mut results = Results::new(started_at, BTreeMap::new(), BTreeMap::new());
+            results.not_citable_because = reasons.iter().map(|&reason| reason.into()).collect();
+            results
+        };
+        let (x, y) = (Path::new("x.json"), Path::new("y.json"));
+        let quiet = batch(1, &[]);
+        assert_eq!(
+            not_citable_because((x, &quiet), (x, &quiet)),
+            Vec::<String>::new()
+        );
+        let smoke = batch(1, &["this is a smoke run"]);
+        assert_eq!(
+            not_citable_because((x, &smoke), (x, &smoke)),
+            ["x.json: this is a smoke run"]
+        );
+        assert_eq!(
+            not_citable_because((x, &quiet), (y, &batch(2, &["noise"]))),
+            [
+                "y.json: noise",
+                "the two sides are from different batches, so their runs were not interleaved"
+            ]
+        );
+    }
 
     #[test]
     fn defaults_compare_the_baseline_with_head() {
