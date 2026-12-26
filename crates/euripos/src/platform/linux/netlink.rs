@@ -24,11 +24,15 @@ const RTM_DELADDR: u16 = 21;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
+const RTM_NEWRULE: u16 = 32;
+const RTM_DELRULE: u16 = 33;
 
-/// `struct rtmsg`, `struct ifinfomsg` and `struct ifaddrmsg` lengths.
+/// `struct rtmsg`, `struct ifinfomsg`, `struct ifaddrmsg` and `struct
+/// fib_rule_hdr` lengths.
 const RTMSG_LEN: usize = 12;
 const IFINFOMSG_LEN: usize = 16;
 const IFADDRMSG_LEN: usize = 8;
+const RULE_HEADER_LEN: usize = 12;
 
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
@@ -52,8 +56,9 @@ const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 
 /// `RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE |
-/// RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE`.
-const GROUPS: u32 = 0x1 | 0x10 | 0x40 | 0x100 | 0x400;
+/// RTMGRP_IPV4_RULE | RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE`, and
+/// `RTNLGRP_IPV6_RULE` (19), which has no `RTMGRP_*` name, as its bit.
+const GROUPS: u32 = 0x1 | 0x10 | 0x40 | 0x80 | 0x100 | 0x400 | (1 << 18);
 
 /// The route the kernel picks to a destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,7 +149,8 @@ enum Reply {
     Error,
 }
 
-/// A netlink socket subscribed to link, address and route changes.
+/// A netlink socket subscribed to link, address, route and routing-rule
+/// changes.
 pub(super) struct Signals {
     socket: TokioSocket,
 }
@@ -198,6 +204,9 @@ pub(super) fn is_signal(datagram: &[u8]) -> bool {
             .get(..IFADDRMSG_LEN)
             .is_some_and(|header| !matches!(header[3], RT_SCOPE_LINK | RT_SCOPE_HOST)),
         RTM_NEWROUTE | RTM_DELROUTE => route_is_signal(message.payload),
+        // Any rule: which traffic it selects, and for which table, is for
+        // the kernel to say when it is asked for the route.
+        RTM_NEWRULE | RTM_DELRULE => message.payload.len() >= RULE_HEADER_LEN,
         _ => false,
     })
 }
@@ -361,9 +370,9 @@ mod tests {
 
     use super::{
         AF_INET, IFINFOMSG_LEN, IFLA_IFNAME, IFLA_WIRELESS, Kernel, Link, RTA_GATEWAY, RTA_OIF,
-        RTA_PREFSRC, RTA_TABLE, RTM_DELROUTE, RTM_F_CLONED, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE,
-        RTN_UNICAST, Route, encode, is_signal, messages, parse_link, parse_route, push_attribute,
-        route_request,
+        RTA_PREFSRC, RTA_TABLE, RTM_DELROUTE, RTM_DELRULE, RTM_F_CLONED, RTM_NEWADDR, RTM_NEWLINK,
+        RTM_NEWROUTE, RTM_NEWRULE, RTN_UNICAST, RULE_HEADER_LEN, Route, encode, is_signal,
+        messages, parse_link, parse_route, push_attribute, route_request,
     };
 
     fn rtmsg(family: u8, table: u8, kind: u8, flags: u32) -> Vec<u8> {
@@ -430,6 +439,14 @@ mod tests {
         assert!(is_signal(&global));
         assert!(!is_signal(&link));
         assert!(!is_signal(&host));
+    }
+
+    #[test]
+    fn a_rule_change_is_a_signal() {
+        let rule = [0; RULE_HEADER_LEN];
+        assert!(is_signal(&encode(RTM_NEWRULE, 0, 0, &rule)));
+        assert!(is_signal(&encode(RTM_DELRULE, 0, 0, &rule)));
+        assert!(!is_signal(&encode(RTM_NEWRULE, 0, 0, &rule[1..])));
     }
 
     #[test]

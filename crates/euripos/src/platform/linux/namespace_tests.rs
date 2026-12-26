@@ -4,6 +4,7 @@
 //! Each test changes one thing. Where the kernel says so in only one kind of
 //! notification, the test fails if the monitor does not follow that kind.
 
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -249,12 +250,11 @@ fn a_lost_notification_is_a_signal() {
     in_namespace("a_lost_notification_is_a_signal", async || {
         // Routes in the local table, which are not signals.
         let local_routes = |range: std::ops::Range<u32>| {
-            let commands: String = range
-                .map(|n| {
-                    let address = std::net::Ipv4Addr::from(0x0a00_0000 + n);
-                    format!("route add local {address} dev lo\n")
-                })
-                .collect();
+            let mut commands = String::new();
+            for n in range {
+                let address = std::net::Ipv4Addr::from(0x0a00_0000 + n);
+                writeln!(commands, "route add local {address} dev lo").unwrap();
+            }
             ip_batch(&commands);
         };
         uplink();
@@ -283,5 +283,41 @@ fn a_lost_notification_is_a_signal() {
             .await
             .expect("a lost notification is a signal");
         assert_ne!(source.observe().network, home.network);
+    });
+}
+
+// How WireGuard and Tailscale take traffic over: the routes are already in a
+// table of their own, and only the rule that selects it changes.
+#[test]
+fn an_ipv4_rule_change_alone_is_followed() {
+    in_namespace("an_ipv4_rule_change_alone_is_followed", async || {
+        uplink();
+        ip("address add 192.0.2.7/24 dev uplink");
+        ip("route add default via 192.0.2.1");
+        ip("route add default via 192.0.2.254 table 100");
+        let (monitor, mut changes, home) = monitor();
+
+        ip("rule add priority 100 lookup 100");
+        moves(monitor, &mut changes, &home).await;
+
+        ip("rule delete priority 100");
+        returns(monitor, &mut changes, &home).await;
+    });
+}
+
+#[test]
+fn an_ipv6_rule_change_alone_is_followed() {
+    in_namespace("an_ipv6_rule_change_alone_is_followed", async || {
+        uplink();
+        ip("address add 2001:db8:1::7/64 dev uplink nodad");
+        ip("route add default via 2001:db8:1::1");
+        ip("-6 route add default via 2001:db8:1::2 table 100");
+        let (monitor, mut changes, home) = monitor();
+
+        ip("-6 rule add priority 100 lookup 100");
+        moves(monitor, &mut changes, &home).await;
+
+        ip("-6 rule delete priority 100");
+        returns(monitor, &mut changes, &home).await;
     });
 }
