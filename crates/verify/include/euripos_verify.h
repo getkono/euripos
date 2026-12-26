@@ -14,8 +14,10 @@ extern "C" {
  * `settings` is a JSON object, or NULL for the defaults.
  * `announce` is called with `context` and an instruction for the person or
  * driver at the device, always on the calling thread; the instruction is
- * valid only during the call. NULL when nobody is there: each check that
- * needs someone is then skipped.
+ * valid only during the call. It must return promptly, without waiting for
+ * the person to act or to dismiss a dialog: a call that blocks for seconds
+ * can pass for a suspend. NULL when nobody is there: each check that needs
+ * someone is then skipped.
  *
  * It blocks until the scenario ends, so call it off the main thread. */
 char *euripos_verify_run(const char *scenario, const char *settings,

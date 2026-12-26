@@ -37,8 +37,10 @@ pub fn scenario_names() -> Vec<&'static str> {
 /// Runs `scenario`, or every scenario for [`ALL`], and reports each check.
 ///
 /// `announce` is given each instruction for the person or driver at the
-/// device, on the calling thread; the suite then waits for its effect.
-/// Without it, each check that needs someone is skipped.
+/// device, on the calling thread; the suite then waits for its effect. It
+/// must return promptly, without waiting for the person to act or to dismiss
+/// a dialog: a call that blocks for seconds can pass for a suspend. Without
+/// it, each check that needs someone is skipped.
 ///
 /// Blocks until the scenario ends. A run that cannot start (an unknown
 /// scenario, invalid settings, a call from inside a tokio runtime) is a
