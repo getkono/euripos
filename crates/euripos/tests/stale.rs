@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use euripos::http::Request;
 use euripos::{Client, Error, ErrorKind};
+use socket2::SockRef;
 
 /// Bounds every wait, so a request that is never answered fails the test.
 const BOUND: Duration = Duration::from_secs(10);
@@ -70,6 +71,12 @@ fn closes_when_idle() -> (
         read_request(&mut first).expect("the first request");
         answer(&mut first);
         closing.recv_timeout(BOUND).expect("told to close");
+        // The drop returns once the client's kernel has acknowledged the close.
+        // Without this it returns before that, and where loopback delivers
+        // later (macOS and iOS) the request can be written first.
+        SockRef::from(&first)
+            .set_linger(Some(BOUND))
+            .expect("linger");
         drop(first);
         closed.send(()).expect("the test is waiting");
         let (mut second, _) = listener.accept().expect("the second connection");
@@ -83,9 +90,9 @@ fn closes_when_idle() -> (
 /// The close and the request reach the client's connection task together, as
 /// when a server closes an idle connection just before a request. The
 /// runtime has one thread and looks for socket events after every task, so
-/// the order is fixed: the server closes while that thread is blocked, the
-/// request is queued, the empty task runs, the runtime sees the close, and
-/// only then does the connection task run and find both.
+/// the order is fixed: the server closes, and the close arrives, while that
+/// thread is blocked, the request is queued, the empty task runs, the runtime
+/// sees the close, and only then does the connection task run and find both.
 #[test]
 fn a_request_that_finds_its_reused_connection_closed_moves_to_a_new_one() {
     let (address, close, closed, server) = closes_when_idle();
