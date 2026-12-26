@@ -72,6 +72,8 @@ pub(crate) struct Decoder {
     coding: Coding,
     /// Encoded bytes received and not yet decoded.
     pending: BytesMut,
+    /// Set once the encoded body has had a byte.
+    started: bool,
 }
 
 /// The decoding state of one content coding.
@@ -133,6 +135,7 @@ impl Decoder {
         Self {
             coding,
             pending: BytesMut::new(),
+            started: false,
         }
     }
 
@@ -141,6 +144,7 @@ impl Decoder {
     /// the encoded bytes held stay those of one unfinished unit of the
     /// coding.
     pub(crate) fn feed(&mut self, input: &[u8]) {
+        self.started |= !input.is_empty();
         self.pending.extend_from_slice(input);
     }
 
@@ -161,8 +165,12 @@ impl Decoder {
 
     /// Once the encoded body has ended: the next step of the output left,
     /// `None` once it is all handed out, or an error when the body ended
-    /// before its coding's end.
+    /// before its coding's end. An encoded body of no bytes is an empty
+    /// body, not a stream cut short.
     pub(crate) fn finish(&mut self) -> io::Result<Option<Bytes>> {
+        if !self.started {
+            return Ok(None);
+        }
         if let Some(output) = self.next()? {
             return Ok(Some(output));
         }
@@ -323,6 +331,9 @@ mod zstd {
         decoder: FrameDecoder,
         /// Inside a frame: what is known of it.
         frame: Option<Frame>,
+        /// Inside a skippable frame: how many bytes of it are still to be
+        /// dropped.
+        skip: u32,
     }
 
     #[derive(Clone, Copy)]
@@ -340,6 +351,7 @@ mod zstd {
             Self {
                 decoder,
                 frame: None,
+                skip: 0,
             }
         }
     }
@@ -357,6 +369,16 @@ mod zstd {
                     return Ok((used, output.into()));
                 }
                 let rest = &input[used..];
+                if self.skip > 0 {
+                    // Dropped as it arrives: the frame may be up to 4 GiB.
+                    let dropped = u32::try_from(rest.len()).unwrap_or(u32::MAX).min(self.skip);
+                    if dropped == 0 {
+                        return Ok((used, Bytes::new()));
+                    }
+                    self.skip -= dropped;
+                    used += dropped as usize;
+                    continue;
+                }
                 let Some(frame) = self.frame else {
                     let header = self.start_frame(rest)?;
                     if header == 0 {
@@ -406,9 +428,9 @@ mod zstd {
             }
         }
 
-        /// Starts the next frame, or skips a skippable one, once its header
-        /// is at the start of `input`, and returns how many bytes it used:
-        /// none while the header has not all arrived.
+        /// Starts the next frame, skippable or not, once its header is at
+        /// the start of `input`, and returns how many bytes the header is:
+        /// none while it has not all arrived.
         fn start_frame(&mut self, input: &[u8]) -> io::Result<usize> {
             let Some(magic) = input.get(..4) else {
                 return Ok(0);
@@ -419,8 +441,8 @@ mod zstd {
                 let Some(size) = input.get(4..8) else {
                     return Ok(0);
                 };
-                let whole = 8 + u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
-                return Ok(if input.len() < whole { 0 } else { whole });
+                self.skip = u32::from_le_bytes([size[0], size[1], size[2], size[3]]);
+                return Ok(8);
             }
             if magic != MAGIC {
                 return Err(invalid("not a zstd frame"));
@@ -451,7 +473,7 @@ mod zstd {
         }
 
         pub(crate) fn finish(&self) -> io::Result<()> {
-            if self.frame.is_some() {
+            if self.frame.is_some() || self.skip > 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "the zstd stream ended inside a frame",
@@ -585,6 +607,70 @@ mod tests {
             include_bytes!("../tests/parity/fixtures/hello.zst"),
             true,
         );
+    }
+
+    /// A body of no bytes under a content coding holds no encoded stream to
+    /// be cut short: it decodes to an empty body.
+    #[cfg(any(feature = "gzip", feature = "brotli", feature = "zstd"))]
+    #[test]
+    fn an_empty_encoded_body_decodes_to_an_empty_body() {
+        for (coding, enabled) in super::CODINGS {
+            if !enabled {
+                continue;
+            }
+            let output = decode_in_steps(coding, b"", 1).expect(coding);
+            assert!(output.is_empty(), "{coding}");
+            let mut decoder = Decoder::for_coding(coding).expect("a decoder in this build");
+            decoder.feed(b"");
+            assert!(decoder.finish().expect(coding).is_none(), "{coding}");
+        }
+    }
+
+    /// A skippable frame of `content` zeros (RFC 8878 §3.1.2).
+    #[cfg(feature = "zstd")]
+    fn skippable(content: u16) -> Vec<u8> {
+        let mut frame = 0x184D_2A53_u32.to_le_bytes().to_vec();
+        frame.extend_from_slice(&u32::from(content).to_le_bytes());
+        frame.resize(frame.len() + usize::from(content), 0);
+        frame
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_skips_skippable_frames_in_any_pieces_and_rejects_truncation() {
+        let mut encoded = skippable(0);
+        encoded.extend_from_slice(&skippable(5000));
+        encoded.extend_from_slice(include_bytes!("../tests/parity/fixtures/hello.zst"));
+        encoded.extend_from_slice(&skippable(9));
+        for step in [1, 7, 4096, encoded.len()] {
+            let decoded = decode_in_steps("zstd", &encoded, step).expect("decodes");
+            assert_eq!(decoded, plain().into_bytes(), "{step}");
+        }
+        // Cut inside the last frame's content, after its header, then
+        // inside its header.
+        for cut in [1, 9, 10] {
+            let truncated = &encoded[..encoded.len() - cut];
+            let error = decode_in_steps("zstd", truncated, 7).expect_err("truncated");
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{cut}");
+        }
+    }
+
+    /// A skippable frame may declare 4 GiB, so its content is dropped as it
+    /// arrives rather than held until the frame is whole.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_does_not_hold_a_skippable_frame() {
+        let mut decoder = Decoder::for_coding("zstd").expect("a decoder in this build");
+        let mut header = skippable(0);
+        header[4..].copy_from_slice(&u32::MAX.to_le_bytes());
+        decoder.feed(&header);
+        for _ in 0..64 {
+            decoder.feed(&[0; 16 << 10]);
+            assert!(decoder.next().expect("skips").is_none());
+            assert!(decoder.pending.is_empty(), "held");
+        }
+        assert!(decoder.pending.capacity() <= 64 << 10, "grew");
+        assert!(decoder.finish().is_err(), "the frame never ended");
     }
 
     /// Reads `encoded`, arriving as one piece, through a decoded body for
