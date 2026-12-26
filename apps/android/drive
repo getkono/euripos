@@ -316,7 +316,9 @@ run() {
   exec 3< <(exec adb logcat -v raw --pid="$pid" -s euripos-verify </dev/null)
   local logcat=$!
   while [ -z "$reported" ]; do
-    if read -r -t 5 line <&3; then
+    status=0
+    read -r -t 5 line <&3 || status=$?
+    if [ "$status" = 0 ]; then
       case "$line" in
         "ACTION: "*)
           echo "$line" >&2
@@ -329,6 +331,13 @@ run() {
     elif [ "$(device pidof "$application")" != "$pid" ]; then
       break
     fi
+    elif [ "$status" -le 128 ]; then
+      # Not a timeout but the end of the log, and nothing more would be read.
+      # Another reader would start over, and repeat the steps already done.
+      echo "error: $4: adb logcat ended while the app was running" >&2
+      failed=1
+      exec 3<&-
+      return
   done
   kill "$logcat" 2>/dev/null || true
   exec 3<&-
