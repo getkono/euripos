@@ -35,7 +35,7 @@ use hyper::upgrade::Upgraded;
 use hyper_util::client::pool::{cache, negotiate};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::runtime::Handle;
+use tokio::runtime::{self, Handle};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -269,14 +269,15 @@ impl Pool {
     }
 }
 
-/// The origins the pool holds an entry for, and the task that closes their
+/// The origins the pool holds an entry for, and the tasks that close their
 /// idle connections. `S` is one origin's connections.
 struct Origins<S> {
     entries: HashMap<Dst, Origin<S>>,
     make: Box<dyn Fn() -> Origin<S> + Send>,
-    /// Runs [`reap`] while a connection is idle. It may have been lost with
-    /// the runtime it was spawned on.
-    reaper: Option<JoinHandle<()>>,
+    /// Runs [`reap`] while a connection is idle, on each runtime that left one
+    /// idle: a runtime may stop, or be kept without being driven, while
+    /// another goes on. One may have been lost with its runtime.
+    reapers: HashMap<runtime::Id, JoinHandle<()>>,
 }
 
 impl<S: Clone + Send + 'static> Origins<S> {
@@ -284,7 +285,7 @@ impl<S: Clone + Send + 'static> Origins<S> {
         Arc::new(Mutex::new(Self {
             entries: HashMap::new(),
             make: Box::new(make),
-            reaper: None,
+            reapers: HashMap::new(),
         }))
     }
 
@@ -316,13 +317,17 @@ impl<S: Clone + Send + 'static> Origins<S> {
             origin.in_flight -= 1;
             origin.unused_since = now;
         }
-        // A reaper already running wakes no later than this connection's
-        // time: every connection has the same timeout.
-        if let Some(since) = origins.prune(dst, now)
-            && origins.reaper.as_ref().is_none_or(JoinHandle::is_finished)
-        {
-            let reaper = reap(Arc::downgrade(this), since + POOL_IDLE);
-            origins.reaper = Some(runtime.spawn(reaper));
+        let Some(since) = origins.prune(dst, now) else {
+            return;
+        };
+        // A reaper already on this runtime wakes no later than this
+        // connection's time: every connection has the same timeout.
+        let id = runtime.id();
+        let reapers = &mut origins.reapers;
+        if reapers.get(&id).is_none_or(JoinHandle::is_finished) {
+            reapers.retain(|_, reaper| !reaper.is_finished());
+            let reaper = reap(Arc::downgrade(this), id, since + POOL_IDLE);
+            reapers.insert(id, runtime.spawn(reaper));
         }
     }
 
@@ -351,12 +356,16 @@ impl<S: Clone + Send + 'static> Origins<S> {
 }
 
 /// Closes the idle connections of `origins` as their time comes, the first
-/// at `next`, and ends when none is idle.
+/// at `next`, and ends when none is idle. It runs on the runtime `id`.
 ///
 /// It wakes for the longest idle connection only, so a client with no idle
 /// connection has no timer, and one that stops sending wakes only while
 /// connections it left open remain.
-async fn reap<S: Clone + Send + 'static>(origins: Weak<Mutex<Origins<S>>>, mut next: Instant) {
+async fn reap<S: Clone + Send + 'static>(
+    origins: Weak<Mutex<Origins<S>>>,
+    id: runtime::Id,
+    mut next: Instant,
+) {
     loop {
         tokio::time::sleep_until(next).await;
         let Some(origins) = origins.upgrade() else {
@@ -365,7 +374,7 @@ async fn reap<S: Clone + Send + 'static>(origins: Weak<Mutex<Origins<S>>>, mut n
         let mut origins = lock(&origins);
         let Some(since) = origins.prune_all(Instant::now()) else {
             // Under the lock, so the next idle connection starts another.
-            origins.reaper = None;
+            origins.reapers.remove(&id);
             return;
         };
         next = since + POOL_IDLE;
@@ -1733,28 +1742,43 @@ mod tests {
         assert_eq!(origins(&pool), 0);
     }
 
-    /// A connection whose timer is late, as after its runtime went away, is
+    /// A connection whose timer is late, as when its runtime is not driven, is
     /// dropped by the next request to the origin instead of handed to it.
     #[tokio::test(start_paused = true)]
     async fn an_expired_connection_is_dropped_at_the_next_checkout() {
-        let origins = Origins::new(|| {
-            Origin::new((), |(), _| Unused {
+        let made = AtomicUsize::new(0);
+        let origins = Origins::new(move || {
+            let number = made.fetch_add(1, Ordering::SeqCst);
+            Origin::new(number, |_, _| Unused {
                 http1_since: None,
                 http2: true,
             })
         });
         let dst = Dst::from_uri(&Uri::from_static("https://example.com/")).expect("origin");
-        let prune = |now| super::lock(&origins).prune(&dst, now);
-        let idle = tokio::time::Instant::now();
-        let expiry = idle + POOL_IDLE;
-        let (in_flight, ()) = Origins::enter(&origins, &dst);
-        assert_eq!(prune(expiry), None, "a request is using it");
-        assert_eq!(super::lock(&origins).entries.len(), 1);
+        let advance = tokio::time::advance;
+
+        let (long, first) = Origins::enter(&origins, &dst);
+        advance(POOL_IDLE * 2).await;
+        let (short, second) = Origins::enter(&origins, &dst);
+        assert_eq!(second, first, "a request is using it");
+        drop((long, short));
+        // The timer never fires.
+        for (_, reaper) in super::lock(&origins).reapers.drain() {
+            reaper.abort();
+        }
+
+        advance(POOL_IDLE * 9 / 10).await;
+        let (in_flight, reused) = Origins::enter(&origins, &dst);
+        assert_eq!(reused, first, "it has not expired");
         drop(in_flight);
-        let almost = idle + POOL_IDLE * 9 / 10;
-        assert_eq!(prune(almost), Some(idle));
-        assert_eq!(prune(expiry), None);
-        assert!(super::lock(&origins).entries.is_empty());
+        for (_, reaper) in super::lock(&origins).reapers.drain() {
+            reaper.abort();
+        }
+
+        advance(POOL_IDLE).await;
+        assert_eq!(super::lock(&origins).entries.len(), 1, "its timer is late");
+        let (_in_flight, fresh) = Origins::enter(&origins, &dst);
+        assert_ne!(fresh, first, "it expired");
     }
 
     /// An HTTP/2 connection is idle only while no request uses it, and then

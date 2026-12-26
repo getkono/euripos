@@ -12,6 +12,7 @@ use euripos::http::{Request, Response};
 use euripos::{Body, Client};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::{advance, pause, resume, timeout};
 
@@ -185,28 +186,79 @@ async fn dropping_the_client_closes_its_idle_connections() {
     assert_eq!(next(&mut events, BOUND).await, Some(Event::Closed(0)));
 }
 
+fn current_thread() -> Runtime {
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+/// A connection `client` leaves idle on `runtime` closes in time.
+fn an_idle_connection_closes_on(runtime: &Runtime, client: &Client) {
+    runtime.block_on(async {
+        let (address, mut events) = server().await;
+        get(client, address).await;
+        assert_eq!(next(&mut events, BOUND).await, Some(Event::Accepted(0)));
+        pass(IDLE).await;
+        assert_eq!(next(&mut events, BOUND).await, Some(Event::Closed(0)));
+    });
+}
+
 /// A client outlives the runtime a connection went idle on: idle connections
 /// still close on the next one.
 #[test]
 fn idle_connections_close_on_a_later_runtime() {
-    let runtime = || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime")
-    };
     let client = client();
-    let first = runtime();
+    let first = current_thread();
     first.block_on(async {
         let (address, _events) = server().await;
         get(&client, address).await;
     });
     drop(first);
-    runtime().block_on(async {
+    an_idle_connection_closes_on(&current_thread(), &client);
+}
+
+/// The same when the first runtime still exists but nothing drives it, as
+/// between two `block_on` calls.
+#[test]
+fn idle_connections_close_while_an_earlier_runtime_is_not_driven() {
+    let client = client();
+    let first = current_thread();
+    first.block_on(async {
+        let (address, _events) = server().await;
+        get(&client, address).await;
+    });
+    an_idle_connection_closes_on(&current_thread(), &client);
+    drop(first);
+}
+
+/// A connection past its time is not handed out, though its timer has not
+/// fired: that is on another runtime, whose clock this test does not move.
+/// The connection itself still works there, so nothing else stops its reuse.
+#[test]
+fn an_expired_connection_is_not_reused_before_its_timer_fires() {
+    let client = client();
+    let first = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (address, mut events) = first.block_on(async {
         let (address, mut events) = server().await;
         get(&client, address).await;
         assert_eq!(next(&mut events, BOUND).await, Some(Event::Accepted(0)));
+        (address, events)
+    });
+    current_thread().block_on(async {
+        assert_eq!(next(&mut events, QUIET).await, None);
         pass(IDLE).await;
-        assert_eq!(next(&mut events, BOUND).await, Some(Event::Closed(0)));
+        get(&client, address).await;
+        // The two ends of the server race to report.
+        let seen = [
+            next(&mut events, BOUND).await,
+            next(&mut events, BOUND).await,
+        ];
+        assert!(seen.contains(&Some(Event::Closed(0))), "{seen:?}");
+        assert!(seen.contains(&Some(Event::Accepted(1))), "{seen:?}");
     });
 }

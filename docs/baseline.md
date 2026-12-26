@@ -75,11 +75,11 @@ A pool that never closes a connection keeps an idle socket open until the server
 - No periodic wakeups on metered or constrained paths (`docs/scope.md`, "Why not reqwest").
 - Never close a connection a request is using: over HTTP/1.1 until the exchange ends, over HTTP/2 while any request to the origin is in flight.
 - Never forget an origin a request is in flight to, or the next request would open a second HTTP/2 connection beside the one being made.
-- A client may outlive the runtime its last request ran on.
+- A client may outlive the runtime its last request ran on, or that runtime may still exist but not be driven, as a current-thread one between two `block_on` calls.
 
 ### Alternatives
 
-1. One task per pool that sleeps until the longest idle connection expires, started when a connection becomes idle and ended when none is, over a map of euripos's own that counts each origin's requests in flight.
+1. A task that sleeps until the longest idle connection expires, one on each runtime that leaves a connection idle, started when one becomes idle and ended when none is, over a map of euripos's own that counts each origin's requests in flight.
 2. The same task over hyper-util's `map`.
 3. A timer in each connection's task.
 4. A sweep at a fixed interval, as hyper-util's legacy client does.
@@ -87,17 +87,19 @@ A pool that never closes a connection keeps an idle socket open until the server
 
 ### Choice
 
-1, with a timeout of 90 seconds, `POOL_IDLE` in `crates/euripos/src/timeout.rs`, which is reqwest's default. There is no setting for it. An HTTP/1.1 connection is idle from the end of its last exchange, and an HTTP/2 one from the end of the last request to its origin; a new request to either restarts its time. Closing means dropping the pool's handle, so hyper shuts the connection down in its own way, and an upload that outlived its response is still sent.
+1, with a timeout of 90 seconds, `POOL_IDLE` in `crates/euripos/src/timeout.rs`, which is reqwest's default. There is no setting for it. An HTTP/1.1 connection is idle from the end of its last exchange, and an HTTP/2 one from the end of the last request to its origin; a new request to either restarts its time. Closing means dropping the pool's handle, so hyper shuts the connection down in its own way, and an upload that outlived its response is still sent. After such an upload hyper can leave the connection open until the server closes it or sends something (#150).
 
 When a request ends, the connections to its origin that closed or were abandoned are dropped, and the origin leaves the pool if none is left and no other request to it is in flight. An idle connection that the server closes is noticed at the next request to the origin or when the task next wakes, so its origin stays for at most the timeout. The same check runs before each checkout, so a connection whose timer is late is not handed out.
 
+The task runs on the runtime of the request that left the connection idle, and closes every idle connection of the pool, whichever runtime left it. A client used on one runtime has one task. A connection left idle on a runtime that is then not driven stays open until that runtime is driven again or a task on another one wakes.
+
 ### Rationale
 
-The task has no timer while nothing is idle. While requests keep reusing a connection it can wake without closing anything, at most once per timeout, because the time it was set for has moved; once they stop, it wakes only to close what they left. A wake touches memory and not the network, except to close a connection. Option 2 has no way to look an entry up without making it, nor to remove one without visiting all; the map is the thinnest of the hyper-util layers, a `HashMap` and a constructor. Option 3 cannot remove the origin, so it needs the shared state of option 1 as well. Option 4 is the periodic wakeup the scope rules out, and option 5 keeps the last sockets of a quiet client open forever. The value is not tuned: 90 seconds is what a reqwest user has now, and a different one is an optimization that needs evidence.
+The task has no timer while nothing is idle. While requests keep reusing a connection it can wake without closing anything, at most once per timeout on each runtime, because the time it was set for has moved; once they stop, it wakes only to close what they left. A wake touches memory and not the network, except to close a connection. Option 2 has no way to look an entry up without making it, nor to remove one without visiting all; the map is the thinnest of the hyper-util layers, a `HashMap` and a constructor. Option 3 cannot remove the origin, so it needs the shared state of option 1 as well. Option 4 is the periodic wakeup the scope rules out, and option 5 keeps the last sockets of a quiet client open forever. The value is not tuned: 90 seconds is what a reqwest user has now, and a different one is an optimization that needs evidence.
 
 ### Validated by
 
-`crates/euripos/tests/idle.rs`: an idle connection closes at 90 seconds, each connection at its own time, not while its response is unread, with the client when that is dropped, and on a later runtime than the first. `pool::tests::an_h2_connection_closes_an_idle_timeout_after_its_last_request`, `pool::tests::an_origin_with_no_connection_and_no_request_leaves_the_pool` and `pool::tests::an_expired_connection_is_dropped_at_the_next_checkout`. The tests move tokio's clock forward, so none waits the 90 seconds.
+`crates/euripos/tests/idle.rs`: an idle connection closes at 90 seconds, each connection at its own time, not while its response is unread, with the client when that is dropped, and on a later runtime than the first, whether the first was dropped or is not driven; `an_expired_connection_is_not_reused_before_its_timer_fires` covers a late timer over HTTP/1.1. `an_upload_that_outlives_its_response_is_still_sent` in `crates/euripos/tests/empty_body.rs` covers the upload. `pool::tests::an_h2_connection_closes_an_idle_timeout_after_its_last_request`, `pool::tests::an_origin_with_no_connection_and_no_request_leaves_the_pool` and `pool::tests::an_expired_connection_is_dropped_at_the_next_checkout`. The tests move tokio's clock forward, so none waits the 90 seconds.
 
 ## TLS and protocol negotiation
 
