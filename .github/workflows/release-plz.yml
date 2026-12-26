@@ -21,7 +21,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup toolchain install
       - uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
         with:
           command: release
@@ -44,7 +44,13 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: rustup show active-toolchain || rustup toolchain install
+      # The action brings its own cargo-semver-checks, which reads rustdoc JSON
+      # like `mise run api:semver` does, so this job runs on that task's dated
+      # toolchain, not the floating stable.
+      - run: |
+          toolchain="$(sed -n 's/^EURIPOS_SEMVER_TOOLCHAIN = "\(.*\)"$/\1/p' mise.toml)"
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
       - uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
         with:
           command: release-pr

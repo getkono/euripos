@@ -7,7 +7,7 @@ An async Rust HTTP client with a platform-agnostic API and first-class integrati
 - Public API: no `cfg` on public items; platform facts surface as typed values that may be `Unknown`. Idiomatic Rust (Rust API Guidelines), checked statically (clippy pedantic, `cargo public-api`, `cargo-semver-checks`).
 - Platform code lives in one internal module per platform behind `cfg(target_os)`; everything else branches on the capabilities it reports, never on `cfg`.
 - One implementation per platform. A second implementation of the same concern on one platform needs an ADR in `docs/adr/` showing that no single option dominates.
-- Optimizations are evidence-gated: a behaviour that departs from a plain hyper/hyper-util client names its metric and shows a netlab win over that baseline and over reqwest. Issues labelled `evidence-gated` are not done without that result.
+- Optimizations are evidence-gated: a behaviour that departs from a plain hyper/hyper-util client names its metric and shows a netlab win over that baseline and over reqwest. Issues labelled `evidence-gated` are not done without that result. Correctness fixes (`docs/scope.md`, Principle 3) are not optimizations: they need a deterministic test instead.
 - Runtime: tokio only, never abstracted over. No wasm target.
 - Design precedes code: a design section in `docs/` (Problem / Constraints / Alternatives / Choice / Rationale / Validated by) lands before or with the code.
 
