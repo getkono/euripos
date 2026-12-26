@@ -208,7 +208,7 @@ In Doze and App Standby the platform blocks the app's network traffic. Connectio
 ### Constraints
 
 - The monitor's events are internal, and the pool consumes them (#6).
-- What the pool does on resume (revalidate or evict) is a departure from a plain hyper client, and evidence-gated with the rest of the lifecycle policy (#16).
+- What the pool does on resume (revalidate or evict) is correctness, tested deterministically (#16; `docs/scope.md`, Principle 3).
 
 ### Alternatives
 
