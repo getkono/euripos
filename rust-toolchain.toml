@@ -1,6 +1,8 @@
 [toolchain]
-# The development toolchain, pinned so lints do not change under a branch.
+# The development toolchain floats on the latest stable release. Rust is
+# forward-compatible, so a new release breaks only what the repository then
+# fixes (a new lint, say), the day it is seen, in a pull request of its own.
 # The MSRV is `rust-version` in Cargo.toml and has its own CI job.
-channel = "1.99.1"
+channel = "stable"
 components = ["clippy", "rustfmt"]
 profile = "minimal"

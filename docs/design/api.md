@@ -205,7 +205,7 @@ API quality and platform-agnosticism are checked statically (Principle 1), or th
 
 - Every gate is a mise task that CI runs (CONTRIBUTING.md, "Tasks").
 - A gate that never fails proves nothing: each is shown to reject a violation.
-- `cargo public-api` reads rustdoc JSON, which needs a pinned nightly (`EURIPOS_API_NIGHTLY`).
+- `cargo public-api` reads rustdoc JSON, which needs a pinned nightly (`EURIPOS_API_NIGHTLY`). `cargo-semver-checks` reads it too, from a pinned stable release (`EURIPOS_SEMVER_TOOLCHAIN`).
 
 ### Alternatives
 
