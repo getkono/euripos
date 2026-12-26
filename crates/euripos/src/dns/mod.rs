@@ -19,11 +19,13 @@ mod cache;
 mod https_rr;
 pub(crate) mod message;
 
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 pub(crate) use https_rr::ServiceRecord;
+use tokio::sync::OnceCell;
 
 use crate::NetworkId;
 
@@ -36,9 +38,9 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// section 2.4.2: clients limit the chain).
 const MAX_ALIASES: usize = 4;
 
-/// How long the absence of records is kept where the platform reports no
-/// negative-caching TTL for it.
-const DEFAULT_NEGATIVE_TTL: Duration = Duration::from_secs(60);
+/// How long, in seconds, the absence of records is kept where the platform
+/// reports no negative-caching TTL for it.
+pub(crate) const DEFAULT_NEGATIVE_TTL: u32 = 60;
 
 /// The longest the absence of records is kept (RFC 2308, section 5).
 const MAX_NEGATIVE_TTL: Duration = Duration::from_hours(3);
@@ -53,12 +55,35 @@ pub(crate) enum Answer {
     NoRecords { negative_ttl: Option<u32> },
 }
 
+impl Answer {
+    /// This answer as reached through CNAME records, the least of whose TTLs
+    /// is `cname_ttl`; `None` where there were none. The answer holds only
+    /// while every CNAME on the way to it does.
+    pub(crate) fn through_cnames(mut self, cname_ttl: Option<u32>) -> Self {
+        if let Some(bound) = cname_ttl {
+            match &mut self {
+                Self::Records(records) => {
+                    for record in records {
+                        record.ttl = record.ttl.min(bound);
+                    }
+                }
+                Self::NoRecords { negative_ttl } => {
+                    let ttl = negative_ttl.unwrap_or(DEFAULT_NEGATIVE_TTL);
+                    *negative_ttl = Some(ttl.min(bound));
+                }
+            }
+        }
+        self
+    }
+}
+
 /// One HTTPS record as the platform returned it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Record {
     /// The wire-format RDATA (RFC 9460, section 2.2).
     pub(crate) rdata: Vec<u8>,
-    /// Its TTL, in seconds.
+    /// Its TTL, in seconds, or that of a CNAME on the way to it where that
+    /// is less.
     pub(crate) ttl: u32,
 }
 
@@ -72,6 +97,11 @@ pub(crate) enum HttpsRecords {
         owner: Arc<str>,
         records: Arc<[ServiceRecord]>,
     },
+    /// The origin's records alias it to `target`, and no `ServiceMode`
+    /// record was found there: the endpoint is `target` itself, on the
+    /// origin's port and with no parameters, tried before the origin's own
+    /// addresses (RFC 9460, section 3).
+    Alias { target: Arc<str> },
     /// Nothing usable is known: the origin publishes no records, the
     /// platform cannot query them, or the query failed. A connection falls
     /// back to the origin's addresses, as without HTTPS records.
@@ -86,7 +116,7 @@ pub(crate) enum Http3 {
     /// Records exist and none lists `h3`, so HTTP/3 is not attempted
     /// (Happy Eyeballs v3).
     NotOffered,
-    /// No records are known; `Alt-Svc` decides.
+    /// No `ServiceMode` records are known; `Alt-Svc` decides.
     Unknown,
 }
 
@@ -98,16 +128,21 @@ impl HttpsRecords {
                 Http3::Offered
             }
             Self::Services { .. } => Http3::NotOffered,
-            Self::Unknown => Http3::Unknown,
+            Self::Alias { .. } | Self::Unknown => Http3::Unknown,
         }
     }
 }
 
+/// The lookups in progress, by network and query name. The lookups hold the
+/// cell, so one that is dropped leaves an entry that no longer upgrades.
+type InFlight = HashMap<(Option<NetworkId>, String), Weak<OnceCell<HttpsRecords>>>;
+
 /// HTTPS record lookups through the platform's resolver, cached per
-/// network.
+/// network. Concurrent lookups of one name on one network share a query.
 #[derive(Debug, Default)]
 pub(crate) struct Resolver {
     cache: cache::Cache,
+    in_flight: Mutex<InFlight>,
 }
 
 impl Resolver {
@@ -136,14 +171,48 @@ impl Resolver {
         let Some(name) = query_name(host, port) else {
             return HttpsRecords::Unknown;
         };
-        if let Some(records) = self.cache.get(network, &name) {
-            return records;
-        }
-        let (records, ttl) = resolve(name.clone(), query).await;
-        if let Some(ttl) = ttl {
-            self.cache.insert(network, &name, records.clone(), ttl);
-        }
-        records
+        // One lookup runs the closure and the others wait for its result.
+        // Where it is dropped first, one of those runs its own.
+        self.join(network, &name)
+            .get_or_init(|| async {
+                let records = if let Some(records) = self.cache.get(network, &name) {
+                    records
+                } else {
+                    let (records, ttl) = resolve(name.clone(), query).await;
+                    if let Some(ttl) = ttl {
+                        self.cache.insert(network, &name, records.clone(), ttl);
+                    }
+                    records
+                };
+                self.leave(network, &name);
+                records
+            })
+            .await
+            .clone()
+    }
+
+    /// The lookup of `name` on `network` in progress, or a new one.
+    fn join(&self, network: Option<NetworkId>, name: &str) -> Arc<OnceCell<HttpsRecords>> {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        in_flight.retain(|_, lookup| lookup.strong_count() > 0);
+        let entry = in_flight.entry((network, name.to_owned())).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lookup = Arc::default();
+            *entry = Arc::downgrade(&lookup);
+            lookup
+        })
+    }
+
+    /// Let no later lookup join the one of `name` on `network`, which has its
+    /// result: from here the cache answers, for the result's TTL.
+    fn leave(&self, network: Option<NetworkId>, name: &str) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(network, name.to_owned()));
     }
 }
 
@@ -173,6 +242,10 @@ async fn resolve(
     mut name: String,
     query: &impl AsyncFn(&str) -> Option<Answer>,
 ) -> (HttpsRecords, Option<Duration>) {
+    // What the lookup says where it ends without a service: the name the
+    // aliases reached, whether or not the last query succeeded (RFC 9460,
+    // section 3).
+    let mut end = HttpsRecords::Unknown;
     let mut ttl = Duration::MAX;
     for _ in 0..=MAX_ALIASES {
         let answer = tokio::time::timeout(QUERY_TIMEOUT, query(&name))
@@ -180,14 +253,11 @@ async fn resolve(
             .ok()
             .flatten();
         let records = match answer {
-            None => return (HttpsRecords::Unknown, None),
+            None => return (end, None),
             Some(Answer::NoRecords { negative_ttl }) => {
-                let negative = negative_ttl
-                    .map_or(DEFAULT_NEGATIVE_TTL, |seconds| {
-                        Duration::from_secs(u64::from(seconds))
-                    })
-                    .min(MAX_NEGATIVE_TTL);
-                return (HttpsRecords::Unknown, Some(ttl.min(negative)));
+                let negative = negative_ttl.unwrap_or(DEFAULT_NEGATIVE_TTL);
+                let negative = Duration::from_secs(u64::from(negative)).min(MAX_NEGATIVE_TTL);
+                return (end, Some(ttl.min(negative)));
             }
             Some(Answer::Records(records)) => records,
         };
@@ -195,8 +265,7 @@ async fn resolve(
             ttl = ttl.min(Duration::from_secs(u64::from(least)));
         }
         // A record that is malformed or makes an unknown key mandatory is
-        // ignored; with none left, the origin is as if it published none
-        // (RFC 9460, section 8).
+        // ignored; with none left, the name is as if it published none (RFC 9460, section 8).
         let (aliases, mut services): (Vec<ServiceRecord>, Vec<ServiceRecord>) = records
             .iter()
             .filter_map(|record| https_rr::parse(&record.rdata).ok())
@@ -211,19 +280,25 @@ async fn resolve(
             };
             return (records, Some(ttl));
         }
-        // An alias to `.`, to itself, or nothing usable: no service is
-        // published (section 2.5.1).
+        // An alias to `.`: no service is published (section 2.5.1).
+        if !aliases.is_empty() && aliases.iter().all(|alias| alias.target.is_none()) {
+            return (HttpsRecords::Unknown, Some(ttl));
+        }
         match aliases.into_iter().find_map(|alias| alias.target) {
             Some(target) if target != name => name = target,
-            _ => return (HttpsRecords::Unknown, Some(ttl)),
+            // An alias to itself, or nothing usable.
+            _ => return (end, Some(ttl)),
         }
+        end = HttpsRecords::Alias {
+            target: name.as_str().into(),
+        };
     }
-    (HttpsRecords::Unknown, Some(ttl))
+    (end, Some(ttl))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::time::Duration;
 
@@ -260,6 +335,13 @@ mod tests {
         }
         out.push(0);
         out
+    }
+
+    /// What a lookup says of an origin whose aliases end at `target`.
+    fn alias_to(target: &str) -> HttpsRecords {
+        HttpsRecords::Alias {
+            target: target.into(),
+        }
     }
 
     #[expect(
@@ -327,6 +409,25 @@ mod tests {
         assert_eq!(query_name("[2001:db8::1]", 443), None);
         assert_eq!(query_name("::1", 443), None);
         assert_eq!(query_name(".", 443), None);
+    }
+
+    #[test]
+    fn cnames_bound_an_answer_from_above() {
+        let none = |negative_ttl| Answer::NoRecords { negative_ttl };
+        for (negative_ttl, cname_ttl, bounded) in [
+            (Some(120), None, Some(120)),
+            (None, None, None),
+            (Some(120), Some(5), Some(5)),
+            (Some(120), Some(300), Some(120)),
+            (None, Some(5), Some(5)),
+            (None, Some(300), Some(DEFAULT_NEGATIVE_TTL)),
+        ] {
+            assert_eq!(
+                none(negative_ttl).through_cnames(cname_ttl),
+                none(bounded),
+                "{negative_ttl:?} through {cname_ttl:?}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -420,7 +521,7 @@ mod tests {
             zone.queries(),
             ["none.example", "failing.example", "failing.example"]
         );
-        tokio::time::advance(DEFAULT_NEGATIVE_TTL).await;
+        tokio::time::advance(Duration::from_secs(u64::from(DEFAULT_NEGATIVE_TTL))).await;
         zone.lookup(&resolver, 1, "none.example", 443).await;
         assert_eq!(zone.queries().len(), 4);
     }
@@ -486,7 +587,8 @@ mod tests {
         let resolver = Resolver::default();
         assert_eq!(
             zone.lookup(&resolver, 1, "a.example", 443).await,
-            HttpsRecords::Unknown
+            alias_to("b.example"),
+            "the last target of a chain that is too long"
         );
         assert_eq!(zone.queries().len(), MAX_ALIASES + 1);
         assert_eq!(
@@ -498,6 +600,127 @@ mod tests {
             HttpsRecords::Unknown
         );
         assert_eq!(zone.queries().len(), MAX_ALIASES + 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_alias_to_a_name_without_records_keeps_its_target() {
+        let none = |negative_ttl| Some(Answer::NoRecords { negative_ttl });
+        let zone = Zone::new([
+            ("example.com", records(&[alias("cdn.example")], 300)),
+            ("cdn.example", none(Some(30))),
+            ("long.example", records(&[alias("mid.example")], 300)),
+            ("mid.example", records(&[alias("broken.example")], 300)),
+            ("broken.example", records(&[b"\x00".to_vec()], 300)),
+            ("loop.example", records(&[alias("self.example")], 300)),
+            ("self.example", records(&[alias("self.example")], 300)),
+            ("closed.example", records(&[alias("root.example")], 300)),
+            ("root.example", records(&[vec![0, 0, 0]], 300)),
+        ]);
+        let resolver = Resolver::default();
+        for (host, expected) in [
+            ("example.com", alias_to("cdn.example")),
+            ("long.example", alias_to("broken.example")),
+            ("loop.example", alias_to("self.example")),
+            // An alias to `.` says there is no service.
+            ("closed.example", HttpsRecords::Unknown),
+        ] {
+            let found = zone.lookup(&resolver, 1, host, 443).await;
+            assert_eq!(found, expected, "{host}");
+            assert_eq!(found.http3(), Http3::Unknown, "{host}");
+        }
+
+        let queries = zone.queries().len();
+        zone.lookup(&resolver, 1, "example.com", 443).await;
+        assert_eq!(zone.queries().len(), queries, "the target is cached");
+        tokio::time::advance(Duration::from_secs(30)).await;
+        zone.lookup(&resolver, 1, "example.com", 443).await;
+        assert_eq!(
+            zone.queries().len(),
+            queries + 2,
+            "for no longer than the absence of its records"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_alias_whose_target_cannot_be_queried_is_kept_but_not_cached() {
+        let zone = Zone::new([("example.com", records(&[alias("cdn.example")], 300))]);
+        let resolver = Resolver::default();
+        for _ in 0..2 {
+            assert_eq!(
+                zone.lookup(&resolver, 1, "example.com", 443).await,
+                alias_to("cdn.example")
+            );
+        }
+        assert_eq!(zone.queries().len(), 4);
+    }
+
+    /// A lookup of `example.com` whose query, counted in `queries`, takes a
+    /// second and then gives `answer`.
+    async fn slow(
+        resolver: &Resolver,
+        network: u32,
+        queries: &Cell<usize>,
+        answer: Option<Answer>,
+    ) -> HttpsRecords {
+        let network = Some(NetworkId::from_key(&network));
+        resolver
+            .lookup_with(network, "example.com", 443, &async |_: &str| {
+                queries.set(queries.get() + 1);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                answer.clone()
+            })
+            .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_lookups_of_a_name_share_one_query() {
+        // A zero TTL, so that no lookup is answered by the cache.
+        let answer = records(&[service(1, &["h3"])], 0);
+        let resolver = Resolver::default();
+        let queries = Cell::new(0);
+        let (first, second, elsewhere) = tokio::join!(
+            slow(&resolver, 1, &queries, answer.clone()),
+            slow(&resolver, 1, &queries, answer.clone()),
+            slow(&resolver, 2, &queries, answer.clone()),
+        );
+        assert_eq!(first.http3(), Http3::Offered);
+        assert_eq!(first, second);
+        assert_eq!(first, elsewhere);
+        assert_eq!(queries.get(), 2, "one for each network");
+        slow(&resolver, 1, &queries, answer).await;
+        assert_eq!(queries.get(), 3, "a finished lookup is not joined");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_is_shared_with_the_lookups_that_waited_for_it_only() {
+        let resolver = Resolver::default();
+        let queries = Cell::new(0);
+        let (first, second) = tokio::join!(
+            slow(&resolver, 1, &queries, None),
+            slow(&resolver, 1, &queries, None),
+        );
+        assert_eq!(
+            (first, second),
+            (HttpsRecords::Unknown, HttpsRecords::Unknown)
+        );
+        assert_eq!(queries.get(), 1);
+        slow(&resolver, 1, &queries, None).await;
+        assert_eq!(queries.get(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_outlives_the_one_it_waited_for() {
+        let answer = records(&[service(1, &["h3"])], 300);
+        let resolver = Resolver::default();
+        let queries = Cell::new(0);
+        let half = Duration::from_millis(500);
+        let (dropped, found) = tokio::join!(
+            tokio::time::timeout(half, slow(&resolver, 1, &queries, answer.clone())),
+            slow(&resolver, 1, &queries, answer.clone()),
+        );
+        assert!(dropped.is_err());
+        assert_eq!(found.http3(), Http3::Offered);
+        assert_eq!(queries.get(), 2, "the second lookup asks for itself");
     }
 
     // A lookup through the platform's resolver can run on a spawned task.

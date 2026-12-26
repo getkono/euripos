@@ -21,9 +21,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::NetworkManagement::Dns::{
     DNS_QUERY_CANCEL, DNS_QUERY_REQUEST, DNS_QUERY_REQUEST_VERSION1, DNS_QUERY_RESULT,
-    DNS_QUERY_RESULTS_VERSION1, DNS_QUERY_STANDARD, DNS_RECORDW, DNS_TYPE_HTTPS, DNS_TYPE_SOA,
-    DNS_UNKNOWN_DATA, DNSREC_ANSWER, DNSREC_SECTION, DnsCancelQuery, DnsFree, DnsFreeRecordList,
-    DnsQueryEx,
+    DNS_QUERY_RESULTS_VERSION1, DNS_QUERY_STANDARD, DNS_RECORDW, DNS_TYPE_CNAME, DNS_TYPE_HTTPS,
+    DNS_TYPE_SOA, DNS_UNKNOWN_DATA, DNSREC_ANSWER, DNSREC_SECTION, DnsCancelQuery, DnsFree,
+    DnsFreeRecordList, DnsQueryEx,
 };
 use windows::core::PCWSTR;
 
@@ -198,7 +198,8 @@ unsafe fn take(status: i32, records: *const DNS_RECORDW) -> Option<Answer> {
 /// The answer that a query's status and record list make: the HTTPS records
 /// of the answer section, as RDATA; no records where the name does not exist
 /// or has none, with the negative TTL of an SOA in the list; and no answer
-/// for any other status.
+/// for any other status. The TTLs are bounded by those of the answer
+/// section's CNAME records.
 ///
 /// # Safety
 ///
@@ -211,6 +212,7 @@ unsafe fn answer(status: i32, records: *const DNS_RECORDW) -> Option<Answer> {
     }
     let mut found = Vec::new();
     let mut negative_ttl = None;
+    let mut cname_ttl: Option<u32> = None;
     // SAFETY: the caller's contract.
     for record in unsafe { list(records) } {
         // SAFETY: the caller's contract: `record` is a live record.
@@ -219,13 +221,17 @@ unsafe fn answer(status: i32, records: *const DNS_RECORDW) -> Option<Answer> {
         // SAFETY: as above.
         } else if let Some(ttl) = unsafe { soa(record) } {
             negative_ttl = negative_ttl.or(Some(ttl));
+        // SAFETY: as above.
+        } else if let Some(ttl) = unsafe { cname(record) } {
+            cname_ttl = Some(cname_ttl.map_or(ttl, |least| least.min(ttl)));
         }
     }
-    Some(if status == SUCCESS && !found.is_empty() {
+    let answer = if status == SUCCESS && !found.is_empty() {
         Answer::Records(found)
     } else {
         Answer::NoRecords { negative_ttl }
-    })
+    };
+    Some(answer.through_cnames(cname_ttl))
 }
 
 /// The records of the list `head` starts.
@@ -281,6 +287,25 @@ unsafe fn https(record: *const DNS_RECORDW) -> Option<Record> {
         rdata: rdata.to_vec(),
         ttl,
     })
+}
+
+/// The TTL of a CNAME record of the answer section. `None` for any other
+/// record.
+///
+/// # Safety
+///
+/// `record` is a live record.
+unsafe fn cname(record: *const DNS_RECORDW) -> Option<u32> {
+    // SAFETY: the caller's contract; every bit pattern of `Flags` is a `u32`.
+    let (kind, section, ttl) = unsafe {
+        (
+            (*record).wType,
+            (*record).Flags.DW & DNSREC_SECTION,
+            (*record).dwTtl,
+        )
+    };
+    // Section 0 is allowed, as in `https`.
+    (kind == DNS_TYPE_CNAME.0 && section <= DNSREC_ANSWER).then_some(ttl)
 }
 
 /// The negative-caching TTL an SOA record gives (RFC 2308, section 5): the
@@ -417,6 +442,28 @@ mod tests {
                     ttl: 60,
                 },
             ]))
+        );
+    }
+
+    #[test]
+    fn a_cname_of_the_answer_section_bounds_the_ttl_of_what_it_leads_to() {
+        let mut list = List::new();
+        list.push(DNS_TYPE_CNAME.0, DNSREC_ANSWER, 60);
+        list.push(DNS_TYPE_CNAME.0, 0, 5);
+        list.push(DNS_TYPE_CNAME.0, DNSREC_ADDITIONAL, 1);
+        assert_eq!(
+            list.answer(DNS_INFO_NO_RECORDS),
+            Some(Answer::NoRecords {
+                negative_ttl: Some(5)
+            })
+        );
+        list.https(DNSREC_ANSWER, 300, SERVICE);
+        assert_eq!(
+            list.answer(SUCCESS),
+            Some(Answer::Records(vec![Record {
+                rdata: SERVICE.to_vec(),
+                ttl: 5,
+            }]))
         );
     }
 

@@ -26,7 +26,9 @@ The scope lists "what the server announces (ALPN, `Alt-Svc`, HTTPS/SVCB records)
 
 1. Every platform hands back RDATA. Linux re-encodes the `SVCB` hickory decoded (with hickory's own cache off, so the only cache is the per-network one); Android reads the whole response `android_res_nresult` returns with `dns::message`, which takes the answer section's type-65 records and the negative TTL from the authority section's SOA (RFC 2308); dnssd's reply already carries RDATA, and so does `DnsQueryEx`'s flat record on Windows.
 
-The lookup of origin `host:port` queries `host` on port 443 and `_PORT._https.host` otherwise (RFC 9460, section 9.1), and none for an IP address. It follows AliasMode records up to four hops; where a name's records hold an AliasMode record, its ServiceMode records are ignored (section 2.4.1); a record that is malformed, or that makes a key mandatory which the parser does not know, is ignored (section 8). The result is `HttpsRecords::Services`, the ServiceMode records lowest priority first with the name they were found at, or `HttpsRecords::Unknown`.
+The lookup of origin `host:port` queries `host` on port 443 and `_PORT._https.host` otherwise (RFC 9460, section 9.1), and none for an IP address. It follows AliasMode records up to four hops; where a name's records hold an AliasMode record, its ServiceMode records are ignored (section 2.4.1); a record that is malformed, or that makes a key mandatory which the parser does not know, is ignored (section 8). The result is `HttpsRecords::Services`, the ServiceMode records lowest priority first with the name they were found at, `HttpsRecords::Alias`, or `HttpsRecords::Unknown`.
+
+`HttpsRecords::Alias` is the result where at least one AliasMode record was followed and no usable ServiceMode record was found at the end. It holds the last alias's target, which RFC 9460 (section 3) makes an endpoint of its own: the target's addresses, on the origin's port and with no parameters, tried before the origin's own addresses. That covers a target without HTTPS records, one whose records are all ignored, one that aliases itself, one whose query failed (the target is returned, and nothing is cached), and a chain longer than four hops (the last target named). An alias to `.` says that no service exists, so a chain that ends there is `Unknown`, as is a chain in which nothing was followed.
 
 ### Rationale
 
@@ -34,7 +36,7 @@ Option 1 puts the RFC's validation rules (strictly increasing keys, `mandatory`,
 
 ### Validated by
 
-`dns::https_rr::tests` (RFC 9460 appendix D vectors, every malformed shape, truncation at every byte), `dns::message::tests`, `dns::tests::aliases_are_followed_with_the_least_ttl`, `an_alias_overrides_service_records_in_its_set`, `alias_chains_are_bounded`, `records_are_published_at_the_port_prefixed_name`, and per platform below.
+`dns::https_rr::tests` (RFC 9460 appendix D vectors, every malformed shape, truncation at every byte), `dns::message::tests`, `dns::tests::aliases_are_followed_with_the_least_ttl`, `an_alias_overrides_service_records_in_its_set`, `alias_chains_are_bounded`, `an_alias_to_a_name_without_records_keeps_its_target`, `an_alias_whose_target_cannot_be_queried_is_kept_but_not_cached`, `records_are_published_at_the_port_prefixed_name`, and per platform below.
 
 ## Cache
 
@@ -55,7 +57,7 @@ A lookup costs a round trip to a resolver that is often across the access networ
 
 ### Choice
 
-1. `dns::cache::Cache` keys entries by the network the lookup ran under (where the platform names one) and the lowercase query name. An entry lives for the least TTL of the records along its alias chain, capped at a day (RFC 8767). The absence of records is kept for the negative TTL where the platform reports one (an SOA on Android and Linux, and on Windows where the list holds one) and 60 seconds where it does not (dnssd), capped at three hours (RFC 2308). A failed or timed-out query is not kept. A zero TTL keeps nothing. At 256 entries, expired entries are dropped, then the one closest to expiring.
+1. `dns::cache::Cache` keys entries by the network the lookup ran under (where the platform names one) and the lowercase query name. An entry lives for the least TTL of the records along its alias chain, and of the CNAME records the resolver followed to reach them, capped at a day (RFC 8767). A CNAME bounds the absence of records at its target the same way. On Linux hickory drops the TTL of a CNAME that leads to no records, so there the absence is kept for 60 seconds at most, whatever the SOA says: a known gap for a CNAME with a shorter TTL. The absence of records is kept for the negative TTL where the platform reports one (an SOA on Android and Linux, and on Windows where the list holds one) and 60 seconds where it does not (dnssd), capped at three hours (RFC 2308). A failed or timed-out query is not kept. A zero TTL keeps nothing. At 256 entries, expired entries are dropped, then the one closest to expiring.
 
 ### Rationale
 
@@ -63,7 +65,37 @@ The key holds only as far as the query went to the network the key names, and th
 
 ### Validated by
 
-`dns::cache::tests`, `dns::tests::answers_are_cached_per_network_for_their_ttl`, `no_records_are_cached_for_the_negative_ttl_and_failures_not_at_all`.
+`dns::cache::tests`, `dns::message::tests::a_cname_bounds_the_ttl_of_what_it_leads_to` and its counterpart in each of the other platforms' tests, `platform::linux::dns::tests::a_cname_to_no_records_is_kept_no_longer_than_the_default`, `dns::tests::cnames_bound_an_answer_from_above`, `answers_are_cached_per_network_for_their_ttl`, `no_records_are_cached_for_the_negative_ttl_and_failures_not_at_all`.
+
+## Concurrent lookups
+
+### Problem
+
+A client that opens several connections to one origin at once looks its records up several times before the first answer reaches the cache, and each lookup costs a query.
+
+### Constraints
+
+- A lookup can be dropped at any point (a connection attempt that lost its race), and the lookups that wait on it must still get an answer.
+- An answer from one network is not shared with another, as in "Cache".
+- No task outlives the lookups that want its result.
+
+### Alternatives
+
+1. The first lookup of a name on a network runs the query, and the others wait on a shared `tokio::sync::OnceCell`. Where the first is dropped, one of the waiting lookups runs the query itself.
+2. The query runs on a spawned task that every lookup waits on.
+3. No merging: the platform's resolver may merge or cache.
+
+### Choice
+
+1. `dns::Resolver` keeps the lookups in progress by `(Option<NetworkId>, name)`. The result is shared with every lookup that was waiting for it, a failure or a zero TTL included; one that starts after the result is in asks the cache, and otherwise queries again.
+
+### Rationale
+
+Option 1 needs no task and cancels with its callers: the platform query is dropped, and so cancelled, with the lookup that ran it. Its cost is a second query where that lookup is dropped while others wait, and that a lookup held without being polled holds up the ones waiting on it. Option 2 avoids both and needs its own cancellation once no lookup is left. Option 3 leaves the cost where the platform does not merge, as on Linux without a local stub.
+
+### Validated by
+
+`dns::tests::concurrent_lookups_of_a_name_share_one_query`, `a_failure_is_shared_with_the_lookups_that_waited_for_it_only`, `a_lookup_outlives_the_one_it_waited_for`.
 
 ## What the records decide
 
@@ -78,7 +110,7 @@ The records' uses are protocol selection (`alpn`), alternative endpoints (target
 
 ### Alternatives
 
-1. A three-way answer, `Http3::{Offered, NotOffered, Unknown}`: `NotOffered` only where ServiceMode records exist and none lists `h3`, `Unknown` where none exist or none could be read.
+1. A three-way answer, `Http3::{Offered, NotOffered, Unknown}`: `NotOffered` only where ServiceMode records exist and none lists `h3`, `Unknown` where none exist or none could be read, an alias to a name without them included.
 2. A boolean "HTTP/3 allowed", false without records.
 
 ### Choice
@@ -111,7 +143,7 @@ The scope names hickory over the system configuration. The answer must follow `/
 
 ### Choice
 
-1. `platform::linux::dns::query_https`, with `hickory-resolver` 0.26 (`system-config`, `tokio`; no DNSSEC, no encrypted transport of its own). A name with no records (`NoRecordsFound`) is `NoRecords` with hickory's negative TTL; any other error is no answer.
+1. `platform::linux::dns::query_https`, with `hickory-resolver` 0.26 (`system-config`, `tokio`; no DNSSEC, no encrypted transport of its own). A name with no records (`NoRecordsFound`) is `NoRecords` with hickory's negative TTL (see "Cache" for one behind a CNAME); any other error is no answer.
 
 ### Rationale
 
@@ -138,7 +170,7 @@ The scope names dnssd for HTTPS records. Issue #14 leaves open whether dnssd ret
 
 ### Choice
 
-1. `platform::apple::dnssd::query_https`. A reply that adds an HTTPS record in class `IN` is kept, and one that adds any other record, such as a CNAME on the way to it, is not; `kDNSServiceErr_NoSuchRecord` is no records (no negative TTL is reported, so it is kept for 60 seconds); any other error is no answer. The answer is taken once a reply arrives without `kDNSServiceFlagsMoreComing`. Dropping the lookup deallocates the query, after its socket is deregistered.
+1. `platform::apple::dnssd::query_https`. A reply that adds an HTTPS record in class `IN` is kept, and one that adds any other record is not, except that a CNAME on the way to it lends its TTL as a bound; `kDNSServiceErr_NoSuchRecord` is no records (no negative TTL is reported, so it is kept for 60 seconds); any other error is no answer. The answer is taken once a reply arrives without `kDNSServiceFlagsMoreComing`. Dropping the lookup deallocates the query, after its socket is deregistered.
 
 The open question is settled for this run as **no HTTPS record means `Unknown`**: if some iOS version withholds type 65 from apps, the lookup sees no records, the origin's records are `Unknown`, and connections fall back to A/AAAA exactly as without HTTPS records. Nothing is lost against a client without HTTPS records; the feature is absent on such a version. Device verification, per iOS version, is #58.
 
@@ -167,7 +199,7 @@ API 29 is the floor (#12), the level `android_res_nquery` arrived at.
 
 ### Choice
 
-1. `platform::android::dns::query_https`. It is sent only where the network the lookup names is still the one the callback reports, on that network's handle, and otherwise is not sent, which is no answer. The response is read by `dns::message`; `NXDOMAIN` and `NOERROR` without records are no records, with the SOA's negative TTL; any other response code, or an error from the platform, is no answer. Dropping the lookup calls `android_res_cancel`.
+1. `platform::android::dns::query_https`. It is sent only where the network the lookup names is still the one the callback reports, on that network's handle, and otherwise is not sent, which is no answer. The response is read by `dns::message`; `NXDOMAIN` and `NOERROR` without records are no records, with the SOA's negative TTL; any other response code, a message without the QR bit, a truncated response (the TC bit, whose missing records would otherwise read as none), or an error from the platform, is no answer. Dropping the lookup calls `android_res_cancel`.
 
 ### Rationale
 
