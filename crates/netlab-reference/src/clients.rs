@@ -97,10 +97,8 @@ impl Reference for Reqwest {
     type Request = reqwest::Request;
 
     fn request(request: http::Request<Bytes>) -> Self::Request {
-        // `Args` holds only absolute http and https URLs.
-        request
-            .try_into()
-            .expect("an absolute http or https URI is a URL")
+        // `Args::parse` rejects what the `url` crate does not parse.
+        request.try_into().expect("a URI `Args` accepted is a URL")
     }
 
     async fn exchange(

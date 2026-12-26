@@ -53,6 +53,9 @@ impl Args {
         if url.host().is_none() || !matches!(url.scheme_str(), Some("http" | "https")) {
             return Err("bad url: not an absolute http or https url".into());
         }
+        // reqwest takes the `url` crate's URLs, which are fewer than `Uri`
+        // holds: no port above 65535, for one.
+        reqwest::Url::parse(&url.to_string()).map_err(|error| format!("bad url: {error}"))?;
         let mut requests = if workload == Workload::Small { 100 } else { 1 };
         let mut concurrency = 1;
         let mut upload_bytes = 1 << 20;
@@ -130,6 +133,8 @@ mod tests {
             "small",
             "small /relative",
             "small ftp://x/",
+            "small http://127.0.0.1:99999/",
+            "small http://999.999.999.999/",
             "small http://x/ --requests",
             "small http://x/ --requests many",
             "small http://x/ --requests 0",
