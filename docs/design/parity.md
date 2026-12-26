@@ -192,3 +192,65 @@ Each decoder is pure Rust, so every target builds it with the toolchain it alrea
 ### Validated by
 
 `decompress::tests` (the `Accept-Encoding` each feature set sends; unknown and stacked codings left alone; each coding decoded fed one byte, seven bytes and 4 KiB at a time, and refused truncated or, for the checksummed codings, corrupted; zstd frame after frame across many blocks; 4 MiB of zeros, a few bytes in each coding, arriving as one piece and read out in chunks of at most 64 KiB); `tests/parity/decompress.rs`: each enabled coding arrives decoded with its headers removed after the client asked for it, a corrupt gzip body fails as `Decode`, a `HEAD` response, a `204` and a `304` with `Content-Encoding: gzip` are returned as sent, a caller's `Accept-Encoding` and a range request get the body as sent, and with no feature nothing is asked for. `mise run test` and `mise run lint` run with all features as well as the defaults, so CI reaches the feature-gated code.
+
+## Remaining reqwest gaps
+
+### Problem
+
+#8 closed the parity work with settings and helpers of reqwest's neither added nor ruled out (#102). A caller moving from reqwest could not tell a gap that will close from one that will not.
+
+### Constraints
+
+- The API is `http::Request` in and `http::Response` out ([api.md](api.md), "Requests, responses and bodies"), with no public traits and no platform type.
+- A setting that tunes behaviour needs evidence; one that reqwest offers needs a design section (Principle 3).
+- Every public item is kept: adding one later is a minor change, removing one is breaking.
+
+### Alternatives
+
+1. Add only what a caller cannot do from outside the client, or would get wrong by hand; exclude what the caller can already do or what the scope rules out; defer the rest, each with what would reopen it.
+2. Match reqwest's builder setter for setter.
+3. Add nothing until a user asks.
+
+### Choice
+
+1. **Add** has an issue, and its design section lands with its code. **Exclude** changes only with an argument this table does not answer. **Defer** has no issue: the reason names what reopens it. The gaps that already had issues when this was decided are custom roots and client certificates (#120), default headers and `User-Agent` (#121), the final URL and remote address (#122), name resolution overrides (#123) and per-request timeouts (#132).
+
+| Gap | Decision | Reason |
+|---|---|---|
+| `client.get(url)` and a request builder | Exclude | `http::Request::get(url)` is that builder, re-exported as `euripos::http`; a second one duplicates it |
+| Query helper | Exclude | The query is part of the URI the caller builds; `url` or `serde_urlencoded` encodes it in one line |
+| URL-encoded form body | Add (#159) | Logins and OAuth token requests need it, and a body carries its media type, as JSON and multipart bodies do |
+| Basic and bearer helpers | Exclude | Each is one `Authorization` header, on the request or in the default headers (#121), and there is no request builder to hold a helper |
+| URL user information as `Authorization` | Add (#160) | No protocol turns it into credentials today, so the request goes out unauthenticated: HTTP/1.1 drops it without a word, and HTTP/2 sends it in `:authority`, password included, until #115 removes it there. Only the caller's own URL counts, never a `Location` |
+| `error_for_status` | Exclude | A `4xx` or `5xx` is a complete response, not a failed exchange. `Response` is the `http` crate's type, so the method would need a public trait; `status().is_success()` does it |
+| URL on errors | Add (#161) | Only the client knows which hop of a redirect chain failed |
+| Default `Accept` | Exclude | A request without it already accepts any media type (RFC 9110 §12.5.1), so `*/*` adds bytes and no meaning; #121 sets one |
+| `Referer` on redirects | Exclude | It tells the next server where the caller came from, and an API client has no use for it; a caller can set the header |
+| Bypass list for a fixed proxy | Add (#162) | Reaching internal hosts directly takes a second client, and so a second pool |
+| Per-scheme or custom proxy | Defer | The platform's proxy already chooses by scheme, and by PAC script. Reopened by a caller whose routing neither that nor #162 can express |
+| Proxy headers | Defer | Basic credentials are covered ([proxy.md](proxy.md), "Proxy authentication"). Reopened by a proxy that needs a token or another header on `CONNECT`, which a caller cannot set |
+| SOCKS proxies, TLS to the proxy | Exclude | Confirms [proxy.md](proxy.md), "Proxy path": neither is in the scope. Each fails the request where it is the only route; a platform list that also names an `http` proxy or a direct route skips it for those. On Windows, a setting with only a `socks=` entry is ignored today and the request goes direct, which #127 fixes |
+| TLS version limits | Defer | rustls speaks only TLS 1.2 and 1.3, so there is no weak version to turn off. Reopened by a policy that requires 1.3 alone |
+| SNI control | Exclude | A server with several names chooses its certificate by it, so turning it off breaks connections, and the address and the DNS query still tell the network where they go |
+| Certificate revocation lists | Defer | Revocation is the platform verifier's concern. Reopened by a private CA (#120) that publishes a list |
+| TLS key log | Defer | It writes out the keys to every connection, so it needs a design that keeps it out of a shipped app. Reopened by a debugging need a proxy with its own root (#120) cannot meet |
+| Accept invalid certificates or host names | Exclude | It removes what TLS is for, and tends to ship by accident. A private or test CA is a custom root (#120) |
+| `upgrade()` for WebSocket | Defer | An upgraded connection outlives the total timeout and the pool, so what a network change (#6) and a suspend (#16) do to it comes first. Reopened when both have landed |
+| `https_only` | Add (#163) | The client follows redirects itself, so only it can refuse one that leaves `https` |
+| HTTP/1 only | Defer | ALPN already falls back to HTTP/1.1. Reopened by a server that offers HTTP/2 and serves it wrongly |
+| HTTP/2 without TLS | Exclude | It serves traffic inside a cluster, not an app on a changing network; `http` stays HTTP/1.1 ([baseline.md](../baseline.md), "Transport") |
+| Local address and interface | Exclude | Choosing the network is the client's job (`docs/scope.md`, "Why not reqwest"), and a fixed address or interface breaks at the first handover |
+| Unix socket | Exclude | It reaches a local daemon, with no network to adapt to |
+| Custom resolver trait | Defer | #123 pins a host to addresses. Reopened by a caller that must resolve names it does not know in advance; on Apple the platform connects by name, which a resolver would have to replace |
+| Tower connector layers | Exclude | They make the connector and its stream type public, and both differ per platform |
+| `deflate` | Exclude | Servers disagree on whether it means zlib or raw deflate (RFC 9110 §8.4.1.2), and gzip is the same compression without the doubt |
+| HTTP/1 parser leniency | Exclude | Accepting malformed heads is how two parsers come to disagree about where a message ends, which is request and response smuggling |
+| Manual HTTP/2 window and keepalive | Exclude | The right value changes with the path, so the client sizes them, with evidence (#22, #104); a constant is right on one network |
+
+### Rationale
+
+The five additions share a cause: the client hides something the caller needs. It follows the redirect, chooses the route or leaves the user information unused as credentials, and no code around `send` can put that back; a form body is the exception, added because its media type belongs with its encoding, as JSON's does. Option 2 brings back the request and response types api.md rejected, and settings that work against the reason euripos exists (a fixed interface, a fixed window). Option 3 leaves a caller who drops to `http` on a redirect to find out in production. A deferral is not a refusal: each is additive, so waiting costs no breaking change, and naming what reopens it keeps the question from being asked again without news.
+
+### Validated by
+
+Not testable by itself: each addition's tests come with its issue. The exclusions already in force are covered where they are designed: `http` as HTTP/1.1 in `crates/euripos/tests/timeouts.rs`, and a SOCKS proxy failing rather than being ignored in `src/platform/linux/proxy.rs`.

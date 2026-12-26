@@ -7,20 +7,31 @@ use super::{Answer, Record};
 
 /// The HTTPS record type (RFC 9460, section 14.1).
 pub(crate) const TYPE_HTTPS: u16 = 65;
+/// The CNAME record type.
+pub(crate) const TYPE_CNAME: u16 = 5;
 /// The SOA record type.
 const TYPE_SOA: u16 = 6;
 /// The Internet class.
 pub(crate) const CLASS_IN: u16 = 1;
+/// The QR bit of the header's third byte: the message is a response.
+const FLAG_RESPONSE: u8 = 0x80;
+/// The TC bit of the same byte: records were left out to fit the transport.
+const FLAG_TRUNCATED: u8 = 0x02;
 /// `NOERROR`.
 const RCODE_NOERROR: u8 = 0;
 /// `NXDOMAIN`.
 const RCODE_NXDOMAIN: u8 = 3;
 
 /// The answer `message` gives to a query for HTTPS records: `None` where it
-/// is not a well-formed response, or its response code is an error other
-/// than `NXDOMAIN`.
+/// is not a well-formed response, is truncated, or its response code is an
+/// error other than `NXDOMAIN`. A truncated response may lack the very records
+/// asked for, so what it holds does not say what the name has. The TTLs are
+/// bounded by those of the CNAME records in the answer section.
 pub(crate) fn answer(message: &[u8]) -> Option<Answer> {
     let header = message.get(..12)?;
+    if header[2] & FLAG_RESPONSE == 0 || header[2] & FLAG_TRUNCATED != 0 {
+        return None;
+    }
     let rcode = header[3] & 0x0f;
     let count = |at: usize| u16::from_be_bytes([header[at], header[at + 1]]);
     let (questions, answers, authorities) = (count(4), count(6), count(8));
@@ -30,18 +41,23 @@ pub(crate) fn answer(message: &[u8]) -> Option<Answer> {
         message.get(..at)?;
     }
     let mut records = Vec::new();
+    let mut cname_ttl: Option<u32> = None;
     for _ in 0..answers {
         let (record, next) = resource(message, at)?;
-        if record.kind == TYPE_HTTPS && record.class == CLASS_IN {
-            records.push(Record {
+        match (record.kind, record.class) {
+            (TYPE_HTTPS, CLASS_IN) => records.push(Record {
                 rdata: record.rdata.to_vec(),
                 ttl: record.ttl,
-            });
+            }),
+            (TYPE_CNAME, CLASS_IN) => {
+                cname_ttl = Some(cname_ttl.map_or(record.ttl, |ttl| ttl.min(record.ttl)));
+            }
+            _ => {}
         }
         at = next;
     }
-    match rcode {
-        RCODE_NOERROR if !records.is_empty() => Some(Answer::Records(records)),
+    let answer = match rcode {
+        RCODE_NOERROR if !records.is_empty() => Answer::Records(records),
         RCODE_NOERROR | RCODE_NXDOMAIN => {
             let mut negative_ttl = None;
             for _ in 0..authorities {
@@ -51,10 +67,11 @@ pub(crate) fn answer(message: &[u8]) -> Option<Answer> {
                 }
                 at = next;
             }
-            Some(Answer::NoRecords { negative_ttl })
+            Answer::NoRecords { negative_ttl }
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(answer.through_cnames(cname_ttl))
 }
 
 /// One resource record, borrowed from the message.
@@ -122,7 +139,7 @@ fn skip_name(message: &[u8], mut at: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CLASS_IN, TYPE_HTTPS, TYPE_SOA, answer};
+    use super::{CLASS_IN, TYPE_CNAME, TYPE_HTTPS, TYPE_SOA, answer};
     use crate::dns::{Answer, Record};
 
     /// A response to a query for `example.com`'s HTTPS records, with
@@ -165,7 +182,7 @@ mod tests {
         let cname = b"\x03cdn\xc0\x0c";
         let message = response(
             0,
-            &[(5, 60, cname), (TYPE_HTTPS, 300, b"\x00\x01\x00")],
+            &[(TYPE_CNAME, 600, cname), (TYPE_HTTPS, 300, b"\x00\x01\x00")],
             &[],
         );
         assert_eq!(
@@ -174,6 +191,35 @@ mod tests {
                 rdata: b"\x00\x01\x00".to_vec(),
                 ttl: 300
             }]))
+        );
+    }
+
+    #[test]
+    fn a_cname_bounds_the_ttl_of_what_it_leads_to() {
+        let cname = b"\x03cdn\xc0\x0c";
+        let message = response(
+            0,
+            &[
+                (TYPE_CNAME, 60, cname),
+                (TYPE_CNAME, 5, cname),
+                (TYPE_HTTPS, 300, b"\x00\x01\x00"),
+            ],
+            &[],
+        );
+        assert_eq!(
+            answer(&message),
+            Some(Answer::Records(vec![Record {
+                rdata: b"\x00\x01\x00".to_vec(),
+                ttl: 5
+            }]))
+        );
+        let soa = soa(120);
+        let message = response(0, &[(TYPE_CNAME, 5, cname)], &[(TYPE_SOA, 3600, &soa)]);
+        assert_eq!(
+            answer(&message),
+            Some(Answer::NoRecords {
+                negative_ttl: Some(5)
+            })
         );
     }
 
@@ -217,6 +263,23 @@ mod tests {
         for end in 0..message.len() {
             assert_eq!(answer(&message[..end]), None, "{end}");
         }
+    }
+
+    #[test]
+    fn a_reply_flagged_truncated_is_no_answer() {
+        for answers in [&[][..], &[(TYPE_HTTPS, 300, &b"\x00\x01\x00"[..])]] {
+            let mut message = response(0, answers, &[]);
+            assert!(answer(&message).is_some());
+            message[2] |= 0x02;
+            assert_eq!(answer(&message), None, "{answers:?}");
+        }
+    }
+
+    #[test]
+    fn a_query_is_no_answer() {
+        let mut message = response(0, &[], &[]);
+        message[2] &= !0x80;
+        assert_eq!(answer(&message), None);
     }
 
     #[test]

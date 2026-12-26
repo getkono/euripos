@@ -6,12 +6,12 @@ use hickory_resolver::TokioResolver;
 use hickory_resolver::config::{ResolverConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError};
-use hickory_resolver::proto::rr::{RData, RecordType};
+use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use hickory_resolver::proto::serialize::binary::BinEncodable;
 use hickory_resolver::system_conf::read_system_conf;
 
 use crate::NetworkId;
-use crate::dns::{Answer, Record};
+use crate::dns::{Answer, DEFAULT_NEGATIVE_TTL, Record};
 
 /// Query `name`'s HTTPS records through the configuration the system holds
 /// now. `None` where the system configuration cannot be read or the query
@@ -35,19 +35,33 @@ async fn query_with(
     // The caller caches per network; a second cache here would outlive a
     // network change. `/etc/hosts` holds no HTTPS records.
     options.cache_size = 0;
+    // The CNAMEs on the way to the records, whose TTLs bound theirs.
+    options.preserve_intermediates = true;
     let mut builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
     *builder.options_mut() = options;
     let resolver = builder.build().ok()?;
     // A fully qualified name: the search list does not apply.
-    let lookup = match resolver.lookup(format!("{name}."), RecordType::HTTPS).await {
+    let name = Name::from_ascii(format!("{name}.")).ok()?;
+    let lookup = match resolver.lookup(name.clone(), RecordType::HTTPS).await {
         Ok(lookup) => lookup,
         Err(NetError::Dns(DnsError::NoRecordsFound(no_records))) => {
-            return Some(Answer::NoRecords {
+            // The query that found nothing asks for another name where a
+            // CNAME led to it. hickory does not report that CNAME's TTL, so
+            // the default stands in for it.
+            let followed = *no_records.query.name() != name;
+            let answer = Answer::NoRecords {
                 negative_ttl: no_records.negative_ttl,
-            });
+            };
+            return Some(answer.through_cnames(followed.then_some(DEFAULT_NEGATIVE_TTL)));
         }
         Err(_) => return None,
     };
+    let cname_ttl = lookup
+        .answers()
+        .iter()
+        .filter(|record| record.record_type() == RecordType::CNAME)
+        .map(|record| record.ttl)
+        .min();
     let records: Vec<Record> = lookup
         .answers()
         .iter()
@@ -59,11 +73,12 @@ async fn query_with(
             _ => None,
         })
         .collect();
-    Some(if records.is_empty() {
+    let answer = if records.is_empty() {
         Answer::NoRecords { negative_ttl: None }
     } else {
         Answer::Records(records)
-    })
+    };
+    Some(answer.through_cnames(cname_ttl))
 }
 
 #[cfg(test)]
@@ -74,7 +89,7 @@ mod tests {
     use tokio::net::UdpSocket;
 
     use super::query_with;
-    use crate::dns::message::{CLASS_IN, TYPE_HTTPS};
+    use crate::dns::message::{CLASS_IN, TYPE_CNAME, TYPE_HTTPS};
     use crate::dns::{Answer, Record};
 
     /// RDATA of `svc.example.com` at priority 1, offering `h3` and `h2` on
@@ -85,46 +100,88 @@ mod tests {
         \x00\x04\x00\x04\xc0\x00\x02\x01\
         \x00\x05\x00\x04\x00\x02\xfe\x0d";
 
-    /// A name server on loopback that answers one query: with [`RDATA`]
-    /// where `answer` is set, otherwise with `rcode` and no records.
-    async fn server(answer: bool, rcode: u8) -> (IpAddr, u16, tokio::task::JoinHandle<()>) {
+    /// The SOA record type.
+    const TYPE_SOA: u16 = 6;
+
+    /// One reply of the test's name server.
+    #[derive(Default)]
+    struct Reply {
+        rcode: u8,
+        answers: Vec<Vec<u8>>,
+        authorities: Vec<Vec<u8>>,
+    }
+
+    /// `name` in wire format.
+    fn wire(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for label in name.split('.') {
+            out.push(u8::try_from(label.len()).unwrap());
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    /// A resource record in wire format.
+    fn resource(owner: &str, kind: u16, ttl: u32, rdata: &[u8]) -> Vec<u8> {
+        let mut out = wire(owner);
+        out.extend_from_slice(&kind.to_be_bytes());
+        out.extend_from_slice(&CLASS_IN.to_be_bytes());
+        out.extend_from_slice(&ttl.to_be_bytes());
+        out.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(rdata);
+        out
+    }
+
+    /// An SOA record of `example.com` with the given TTL and `MINIMUM`.
+    fn soa(ttl: u32) -> Vec<u8> {
+        let mut rdata = [wire("ns.example.com"), wire("root.example.com")].concat();
+        for field in [1_u32, 7200, 900, 1_209_600, ttl] {
+            rdata.extend_from_slice(&field.to_be_bytes());
+        }
+        resource("example.com", TYPE_SOA, ttl, &rdata)
+    }
+
+    /// A name server on loopback that answers one query with each of
+    /// `replies`, in order.
+    async fn server(replies: Vec<Reply>) -> (IpAddr, u16, tokio::task::JoinHandle<()>) {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = socket.local_addr().unwrap();
         let task = tokio::spawn(async move {
-            let mut query = [0; 512];
-            let (length, peer) = socket.recv_from(&mut query).await.unwrap();
-            let query = &query[..length];
-            // The question ends after its name and four bytes of type and class.
-            let mut end = 12;
-            while query[end] != 0 {
-                end += 1 + usize::from(query[end]);
+            for reply in replies {
+                let mut query = [0; 512];
+                let (length, peer) = socket.recv_from(&mut query).await.unwrap();
+                let query = &query[..length];
+                // The question ends after its name and four bytes of type and
+                // class.
+                let mut end = 12;
+                while query[end] != 0 {
+                    end += 1 + usize::from(query[end]);
+                }
+                end += 5;
+                let count = |records: &[Vec<u8>]| u8::try_from(records.len()).unwrap();
+                let mut response = query[..2].to_vec();
+                response.extend_from_slice(&[0x81, 0x80 | reply.rcode, 0, 1]);
+                response.extend_from_slice(&[0, count(&reply.answers)]);
+                response.extend_from_slice(&[0, count(&reply.authorities), 0, 0]);
+                response.extend_from_slice(&query[12..end]);
+                response.extend(reply.answers.concat());
+                response.extend(reply.authorities.concat());
+                socket.send_to(&response, peer).await.unwrap();
             }
-            end += 5;
-            let mut response = query[..2].to_vec();
-            response.extend_from_slice(&[
-                0x81,
-                0x80 | rcode,
-                0,
-                1,
-                0,
-                u8::from(answer),
-                0,
-                0,
-                0,
-                0,
-            ]);
-            response.extend_from_slice(&query[12..end]);
-            if answer {
-                response.extend_from_slice(&[0xc0, 0x0c]);
-                response.extend_from_slice(&TYPE_HTTPS.to_be_bytes());
-                response.extend_from_slice(&CLASS_IN.to_be_bytes());
-                response.extend_from_slice(&300_u32.to_be_bytes());
-                response.extend_from_slice(&u16::try_from(RDATA.len()).unwrap().to_be_bytes());
-                response.extend_from_slice(RDATA);
-            }
-            socket.send_to(&response, peer).await.unwrap();
         });
         (address.ip(), address.port(), task)
+    }
+
+    /// The answer to a query for `example.com` that the name server answers
+    /// with `replies`, all of which it sends.
+    async fn answered(replies: Vec<Reply>) -> Option<Answer> {
+        let (ip, port, server) = server(replies).await;
+        let mut options = ResolverOpts::default();
+        options.attempts = 1;
+        let answer = query_with(config(ip, port), options, "example.com").await;
+        server.await.unwrap();
+        answer
     }
 
     fn config(ip: IpAddr, port: u16) -> ResolverConfig {
@@ -135,9 +192,11 @@ mod tests {
 
     #[tokio::test]
     async fn records_come_back_as_their_wire_rdata() {
-        let (ip, port, server) = server(true, 0).await;
-        let answer = query_with(config(ip, port), ResolverOpts::default(), "example.com").await;
-        server.await.unwrap();
+        let answer = answered(vec![Reply {
+            answers: vec![resource("example.com", TYPE_HTTPS, 300, RDATA)],
+            ..Reply::default()
+        }])
+        .await;
         assert_eq!(
             answer,
             Some(Answer::Records(vec![Record {
@@ -150,23 +209,88 @@ mod tests {
     #[tokio::test]
     async fn no_records_and_nxdomain_are_no_records() {
         for rcode in [0, 3] {
-            let (ip, port, server) = server(false, rcode).await;
-            let answer = query_with(config(ip, port), ResolverOpts::default(), "example.com").await;
-            server.await.unwrap();
-            assert!(
-                matches!(answer, Some(Answer::NoRecords { .. })),
-                "{rcode}: {answer:?}"
+            let answer = answered(vec![Reply {
+                rcode,
+                authorities: vec![soa(900)],
+                ..Reply::default()
+            }])
+            .await;
+            assert_eq!(
+                answer,
+                Some(Answer::NoRecords {
+                    negative_ttl: Some(900)
+                }),
+                "{rcode}"
+            );
+        }
+    }
+
+    // The records may come in the CNAME's own reply, or need another query.
+    #[tokio::test]
+    async fn a_cname_bounds_the_ttl_of_the_records_it_leads_to() {
+        let cname = resource("example.com", TYPE_CNAME, 5, &wire("cdn.example.com"));
+        let https = resource("cdn.example.com", TYPE_HTTPS, 300, RDATA);
+        let together = vec![Reply {
+            answers: vec![cname.clone(), https.clone()],
+            ..Reply::default()
+        }];
+        let apart = vec![
+            Reply {
+                answers: vec![cname],
+                ..Reply::default()
+            },
+            Reply {
+                answers: vec![https],
+                ..Reply::default()
+            },
+        ];
+        for replies in [together, apart] {
+            assert_eq!(
+                answered(replies).await,
+                Some(Answer::Records(vec![Record {
+                    rdata: RDATA.to_vec(),
+                    ttl: 5
+                }]))
+            );
+        }
+    }
+
+    // hickory does not report the CNAME's TTL here.
+    #[tokio::test]
+    async fn a_cname_to_no_records_is_kept_no_longer_than_the_default() {
+        for (minimum, kept) in [(900, 60), (30, 30)] {
+            let answer = answered(vec![
+                Reply {
+                    answers: vec![resource(
+                        "example.com",
+                        TYPE_CNAME,
+                        5,
+                        &wire("cdn.example.com"),
+                    )],
+                    ..Reply::default()
+                },
+                Reply {
+                    authorities: vec![soa(minimum)],
+                    ..Reply::default()
+                },
+            ])
+            .await;
+            assert_eq!(
+                answer,
+                Some(Answer::NoRecords {
+                    negative_ttl: Some(kept)
+                })
             );
         }
     }
 
     #[tokio::test]
     async fn a_server_failure_is_no_answer() {
-        let (ip, port, server) = server(false, 2).await;
-        let mut options = ResolverOpts::default();
-        options.attempts = 1;
-        let answer = query_with(config(ip, port), options, "example.com").await;
-        server.await.unwrap();
+        let answer = answered(vec![Reply {
+            rcode: 2,
+            ..Reply::default()
+        }])
+        .await;
         assert_eq!(answer, None);
     }
 

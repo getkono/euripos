@@ -21,7 +21,7 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
 use crate::NetworkId;
-use crate::dns::message::{CLASS_IN, TYPE_HTTPS};
+use crate::dns::message::{CLASS_IN, TYPE_CNAME, TYPE_HTTPS};
 use crate::dns::{Answer, Record};
 
 /// `DNSServiceRef`.
@@ -101,6 +101,8 @@ enum Outcome {
 #[derive(Default)]
 struct Replies {
     records: Vec<Record>,
+    /// The least TTL of the CNAMEs on the way to them.
+    cname_ttl: Option<u32>,
     /// A reply said no record exists.
     none: bool,
     /// A reply carried an error.
@@ -117,17 +119,19 @@ impl Replies {
         } else if self.failed {
             Outcome::Failed
         } else if !self.records.is_empty() {
-            Outcome::Answered(Answer::Records(self.records.clone()))
+            let answer = Answer::Records(self.records.clone());
+            Outcome::Answered(answer.through_cnames(self.cname_ttl))
         } else if self.none {
-            Outcome::Answered(Answer::NoRecords { negative_ttl: None })
+            let answer = Answer::NoRecords { negative_ttl: None };
+            Outcome::Answered(answer.through_cnames(self.cname_ttl))
         } else {
             Outcome::Pending
         }
     }
 
-    /// Take in one reply, a record of type `kind` in `class`. A record that
-    /// is not an HTTPS record in `IN`, such as a CNAME on the way to one, is
-    /// not kept, as `dns::message::answer` keeps none.
+    /// Take in one reply, a record of type `kind` in `class`. Of a CNAME on
+    /// the way to the HTTPS records only the TTL is kept, and nothing of any
+    /// other record, as in `dns::message::answer`.
     fn take(&mut self, flags: u32, error: i32, (kind, class): (u16, u16), rdata: &[u8], ttl: u32) {
         self.more_coming = flags & FLAGS_MORE_COMING != 0;
         match error {
@@ -136,6 +140,9 @@ impl Replies {
                 rdata: rdata.to_vec(),
                 ttl,
             }),
+            NO_ERROR if kind == TYPE_CNAME && class == CLASS_IN => {
+                self.cname_ttl = Some(self.cname_ttl.map_or(ttl, |least| least.min(ttl)));
+            }
             NO_ERROR => {}
             NO_SUCH_RECORD => self.none = true,
             _ => self.failed = true,
@@ -257,7 +264,7 @@ mod tests {
     use super::{
         FLAGS_ADD, FLAGS_MORE_COMING, NO_ERROR, NO_SUCH_RECORD, Outcome, Replies, query_https,
     };
-    use crate::dns::message::{CLASS_IN, TYPE_HTTPS};
+    use crate::dns::message::{CLASS_IN, TYPE_CNAME, TYPE_HTTPS};
     use crate::dns::{Answer, Record};
 
     /// An HTTPS record in `IN`.
@@ -316,7 +323,7 @@ mod tests {
     fn only_https_records_in_in_are_kept() {
         let mut replies = Replies::default();
         // A CNAME on the way to the records, then one in another class.
-        let cname = (5, CLASS_IN);
+        let cname = (TYPE_CNAME, CLASS_IN);
         replies.take(
             FLAGS_ADD | FLAGS_MORE_COMING,
             NO_ERROR,
@@ -347,6 +354,34 @@ mod tests {
             replies.outcome(),
             Outcome::Pending,
             "a CNAME alone is no answer"
+        );
+    }
+
+    #[test]
+    fn a_cname_bounds_the_ttl_of_what_it_leads_to() {
+        let more = FLAGS_ADD | FLAGS_MORE_COMING;
+        let cname = (TYPE_CNAME, CLASS_IN);
+        let mut replies = Replies::default();
+        replies.take(more, NO_ERROR, cname, b"\x03cdn\x00", 60);
+        replies.take(more, NO_ERROR, cname, b"\x03svc\x00", 5);
+        replies.take(FLAGS_ADD, NO_ERROR, HTTPS, b"\x00\x01\x00", 300);
+        let records = vec![Record {
+            rdata: b"\x00\x01\x00".to_vec(),
+            ttl: 5,
+        }];
+        assert_eq!(
+            replies.outcome(),
+            Outcome::Answered(Answer::Records(records))
+        );
+
+        let mut replies = Replies::default();
+        replies.take(more, NO_ERROR, cname, b"\x03cdn\x00", 5);
+        replies.take(0, NO_SUCH_RECORD, HTTPS, &[], 0);
+        assert_eq!(
+            replies.outcome(),
+            Outcome::Answered(Answer::NoRecords {
+                negative_ttl: Some(5)
+            })
         );
     }
 
