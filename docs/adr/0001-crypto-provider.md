@@ -87,13 +87,13 @@ Until #108 the measured program had an empty `main`. It linked no client code, s
 | with `gzip` | 333272 | 5782520 |
 | `--no-default-features` (no `crypto-ring`) | not measured | 5047944 |
 
-A local build differs from the hosted runner's by its linker and libc, so the CI figures are the ones recorded. The figures were measured by the `size` CI jobs of the pull request for #108, except two: the `aarch64-apple-darwin` and `aarch64-apple-ios` rows are still the empty program's, so their jobs fail until the hosted macOS runners' measurements replace them.
+A local build differs from the hosted runner's by its linker and libc, so the CI figures are the ones recorded. The figures were measured by the `size` CI jobs of the pull request for #108, except one: the `aarch64-apple-ios` row is still the empty program's, so its job fails until a hosted macOS runner's measurement replaces it.
 
 | Target | Stripped bytes measured | Budget |
 |---|---|---|
 | `x86_64-unknown-linux-gnu` | 5771752 | 6348928 |
 | `aarch64-unknown-linux-gnu` | 5123952 | 5636348 |
-| `aarch64-apple-darwin` | 342096 | 376306 |
+| `aarch64-apple-darwin` | 3557520 | 3913272 |
 | `aarch64-apple-ios` | 322432 | 354676 |
 | `aarch64-apple-ios-sim` | 3506528 | 3857181 |
 | `x86_64-pc-windows-msvc` | 3843584 | 4227943 |
