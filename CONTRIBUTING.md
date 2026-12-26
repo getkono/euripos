@@ -28,6 +28,8 @@ mise is the task interface. CI runs these same tasks, so a green `mise run check
 | `mise run msrv` | `cargo check` on the declared `rust-version`, read from `Cargo.toml`, with the committed lockfile and with a fresh MSRV-aware resolution |
 | `mise run size [target]` | Stripped size of the minimal client for a target; CI holds it to a budget |
 | `mise run commits:check [base]` | Conventional Commits on the branch since `base` |
+| `mise run netlab [options]` | Compares two revisions, `v0.1.0` and `HEAD` by default, over emulated paths on a quiet Linux machine, and writes the results file an `evidence-gated` issue cites ([docs/design/netlab.md](docs/design/netlab.md), "Running a batch") |
+| `mise run netlab:smoke` | A short netlab batch on any Linux machine, to test the harness; its result is not citable |
 
 `test:ios-sim` and `test:android` run the test binaries on a simulator or an emulator; CI uses them, and they work locally with Xcode or with an Android NDK and a device on adb.
 
@@ -70,6 +72,7 @@ Design precedes code. A change that adds or alters a behaviour lands a design se
 
 - `crates/euripos` is the facade crate and the only published one. An internal crate is added only where a `docs/scope.md` principle needs it.
 - `crates/verify` (#131) is the shared device verification suite, unpublished and outside the facade's dependency graph. The Kotlin and Swift apps that run it (#133, #134) live in `apps/` and hold no test logic: a scenario is written once, in the crate.
+- `crates/netlab` is the A/B regression harness ([docs/design/netlab.md](docs/design/netlab.md)), unpublished and outside the facade's dependency graph. It runs on Linux and compiles everywhere.
 - Platform code lives in one internal module per platform behind `cfg(target_os = ...)`. Everything else branches on the capabilities that module reports, never on `cfg`.
 - No `cfg` on a public item. A platform fact is a typed value that may be `Unknown`.
 
