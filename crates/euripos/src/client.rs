@@ -441,6 +441,7 @@ mod tests {
         use hyper_util::rt::{TokioExecutor, TokioIo};
         use hyper_util::server::conn::auto;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use socket2::SockRef;
         use std::future::poll_fn;
         use std::net::SocketAddr;
         use std::pin::Pin;
@@ -754,8 +755,8 @@ mod tests {
         }
 
         /// An HTTP/2 connection the server closed with a `GOAWAY` while it
-        /// was idle, where the close and the request reach the connection task together: see
-        /// `tests/stale.rs` for how the order is fixed.
+        /// was idle, where the close and the request reach the connection task
+        /// together: see `tests/stale.rs` for how the order is fixed.
         #[test]
         fn a_request_that_finds_its_h2_connection_closed_moves_to_a_new_one() {
             let (acceptor, certificate) = acceptor(&[b"h2"]);
@@ -776,6 +777,7 @@ mod tests {
                     let mut closing = Some(closing);
                     while let Ok((tcp, _)) = listener.accept().await {
                         counter.fetch_add(1, Ordering::SeqCst);
+                        let socket = SockRef::from(&tcp).try_clone().expect("a second handle");
                         let tls = acceptor.accept(tcp).await.expect("a TLS client");
                         let mut connection = h2::server::handshake(tls).await.expect("HTTP/2");
                         let serve = async {
@@ -793,6 +795,14 @@ mod tests {
                                 connection.abrupt_shutdown(h2::Reason::NO_ERROR);
                                 let _ = poll_fn(|cx| connection.poll_closed(cx)).await;
                                 drop(connection);
+                                // The last handle's drop returns once the
+                                // client's kernel has acknowledged the close.
+                                // macOS and iOS wait only on a blocking socket.
+                                socket.set_nonblocking(false).expect("blocking");
+                                socket
+                                    .set_linger(Some(Duration::from_secs(10)))
+                                    .expect("linger");
+                                drop(socket);
                                 closed.send(()).expect("the test is waiting");
                             }
                             None => serve.await,
