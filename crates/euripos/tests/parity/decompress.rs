@@ -99,6 +99,27 @@ async fn a_corrupt_gzip_body_fails_as_decode() {
     assert_eq!(error.kind(), euripos::ErrorKind::Decode);
 }
 
+/// A `200` whose encoded body has no bytes, as servers send for an empty
+/// resource, arrives as an empty body rather than failing as cut short.
+#[cfg(any(feature = "gzip", feature = "brotli", feature = "zstd"))]
+#[tokio::test]
+async fn an_empty_encoded_body_is_an_empty_body() {
+    for (coding, enabled) in [
+        ("gzip", cfg!(feature = "gzip")),
+        ("br", cfg!(feature = "brotli")),
+        ("zstd", cfg!(feature = "zstd")),
+    ] {
+        if !enabled {
+            continue;
+        }
+        let address = serve(encoded(coding, b"")).await;
+        let response = get(url(address, "/"), &[]).await;
+        assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+        let body = response.into_body().bytes().await.expect(coding);
+        assert!(body.is_empty(), "{coding}");
+    }
+}
+
 /// A response that has no body (RFC 9110 §6.4.1) is returned as it is,
 /// `Content-Encoding` included, rather than failing to decode its empty
 /// body.
