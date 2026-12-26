@@ -291,9 +291,11 @@ unsafe extern "C" {
         label: *const c_char,
         attributes: *mut c_void,
     ) -> dispatch_queue_t;
+    pub(crate) fn dispatch_retain(object: *mut c_void);
     pub(crate) fn dispatch_release(object: *mut c_void);
-    /// With a null `destructor` (`DISPATCH_DATA_DESTRUCTOR_DEFAULT`) the
-    /// bytes are copied before it returns.
+    /// `DISPATCH_DATA_DESTRUCTOR_FREE`: the object owns the `malloc`ed
+    /// buffer it is created from, and frees it.
+    pub(crate) static _dispatch_data_destructor_free: *const c_void;
     pub(crate) fn dispatch_data_create(
         buffer: *const c_void,
         size: usize,
