@@ -1,6 +1,6 @@
 # Public API
 
-The public API of the `euripos` crate, and the static gates that keep it idiomatic and platform-agnostic. `docs/scope.md` Principle 1 (no `cfg` on a public item), Principle 3 (every knob names its evidence) and Principle 4 (Unknown is not a default) bind every section. The baseline client ([docs/baseline.md](../baseline.md)) implements it, and the snapshot in `crates/euripos/tests/public-api/euripos.txt` is the contract every later transport meets.
+The public API of the `euripos` crate, and the static gates that keep it idiomatic and platform-agnostic. `docs/scope.md` Principle 1 (no `cfg` on a public item), Principle 3 (every tuning knob names its evidence) and Principle 4 (Unknown is not a default) bind every section. The baseline client ([docs/baseline.md](../baseline.md)) implements it, and the snapshot in `crates/euripos/tests/public-api/euripos.txt` is the contract every later transport meets.
 
 ## Client and builder
 
@@ -12,7 +12,7 @@ Callers need one handle to send requests through, shared across tasks, and a way
 
 - tokio only (scope); the handle is spawned into tasks, so it is `Send + Sync + 'static` and cheap to clone.
 - No `cfg` and no platform type in any signature.
-- Defaults are the product; a setting exists only with the evidence that justifies it (see "Configuration").
+- Defaults are the product; a tuning setting exists only with the evidence that justifies it, and a parity setting only with a design section (see "Configuration").
 
 ### Alternatives
 
@@ -131,7 +131,7 @@ Mobile apps are suspended. A client that keeps pools and timers alive in the bac
 ### Constraints
 
 - No platform type: the app, not euripos, observes its own lifecycle (UIKit, Android `Lifecycle`) and tells the client.
-- Suspending pools is a departure from a plain hyper client, so it is evidence-gated (Principle 3).
+- Suspending pools is correctness, not an optimization, so it needs a deterministic test rather than a measurement (Principle 3).
 
 ### Alternatives
 
@@ -149,13 +149,13 @@ Two methods on the shared handle need no platform type and no callback registrat
 
 ### Validated by
 
-The design only, until #16; its pull request names the netlab metric.
+The design only, until #16; its pull request adds a deterministic loopback test: after `suspend` no pooled connection or timer stays active, and the first request after `resume` succeeds although the server closed the pooled connection in between.
 
 ## Configuration
 
 ### Problem
 
-Every knob is API surface to keep and a default a caller may get wrong. Scope Principle 3 requires each to name the evidence that justifies it.
+Every knob is API surface to keep and a default a caller may get wrong. Scope Principle 3 requires each that tunes behaviour to name the evidence that justifies it; one that reqwest offers is parity and needs a design section.
 
 ### Constraints
 
@@ -189,7 +189,7 @@ The reqwest-parity features (#8) add the knobs whose right value only the caller
 
 ### Rationale
 
-Each of the four timeouts bounds a distinct failure the scope names, and each has a remedy only the caller knows (a long upload needs a longer total). An unbounded request is the reqwest gap the scope lists, so disabling one (option 2) is not offered: a caller who needs a very long bound sets one. Every other knob waits for its evidence.
+Each of the four timeouts bounds a distinct failure the scope names, and each has a remedy only the caller knows (a long upload needs a longer total). An unbounded request is the reqwest gap the scope lists, so disabling one (option 2) is not offered: a caller who needs a very long bound sets one. Every other tuning knob waits for its evidence; a parity setting waits only for its design section.
 
 ### Validated by
 
@@ -205,7 +205,7 @@ API quality and platform-agnosticism are checked statically (Principle 1), or th
 
 - Every gate is a mise task that CI runs (CONTRIBUTING.md, "Tasks").
 - A gate that never fails proves nothing: each is shown to reject a violation.
-- `cargo public-api` reads rustdoc JSON, which needs a pinned nightly (`EURIPOS_API_NIGHTLY`).
+- `cargo public-api` reads rustdoc JSON, which needs a pinned nightly (`EURIPOS_API_NIGHTLY`). `cargo-semver-checks` reads it too, from a pinned stable release (`EURIPOS_SEMVER_TOOLCHAIN`).
 
 ### Alternatives
 

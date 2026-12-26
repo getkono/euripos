@@ -1,0 +1,39 @@
+# vibe-check configuration, mirroring what `ci.yml` and
+# `conventional-commits.yml` check today. Side-by-side trial of
+# vibe-check v0.2.0-rc.3; every key is documented by `vibe-check schema`.
+version = 1
+
+[rust]
+fmt = true      # lint:fmt
+clippy = true   # lint:clippy (pedantic comes from [workspace.lints])
+# CI runs `cargo test`, not nextest.
+test = "cargo"
+# CI runs default, --all-features and --no-default-features; vibe-check
+# offers one set, and "all" is the one that lints the feature-gated codecs.
+features = "all"
+docs = true     # docs:check
+deny = true     # lint:deny (bans, licenses, sources)
+advisories = true
+# Narrower than the msrv job: vibe-check builds only libraries and binaries
+# (`cargo hack check --rust-version`), while the job runs `cargo +1.97 check
+# --all-targets`, so only the job catches an MSRV break in tests or examples.
+msrv = true
+semver = true   # semver job (cargo-semver-checks against the base)
+powerset = false
+unused-deps = false
+
+[repo]
+commits = "conventional"  # conventional-commits.yml / commits
+# Not run by the existing CI: actionlint, zizmor, shellcheck, taplo, typos
+# and a dependency scan beyond cargo-deny's advisories.
+actions = []
+shell = []
+toml = "none"
+typos = false
+deps = "none"
+
+# api:check: the public API snapshot is regenerated and must match the
+# committed one.
+[[repo.freshness]]
+name = "public-api"
+command = ["mise", "run", "api:bless"]
