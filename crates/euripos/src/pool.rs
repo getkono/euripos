@@ -12,6 +12,7 @@
 //! and the proxy: an `http` one is sent to the proxy in absolute form, and an
 //! `https` one through a tunnel the connector opens with `CONNECT`.
 
+use std::collections::VecDeque;
 use std::error::Error as StdError;
 use std::fmt;
 use std::future::{Future, poll_fn};
@@ -20,6 +21,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::uri::{Authority, Scheme};
@@ -47,6 +49,10 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// How many times a request moves to another connection when the one it was
 /// given turns out to be closed before anything was sent on it.
 const STALE_RETRIES: usize = 3;
+
+/// How many times a request is sent again after the server or hyper said it
+/// was not processed.
+const UNPROCESSED_RETRIES: usize = 3;
 
 /// An origin and the proxy it is reached through: the pool key, and what
 /// the connector connects to.
@@ -157,81 +163,86 @@ impl Pool {
         let send = move |routes: Vec<Dst>, request: Request<Body>| -> BoxFuture<_> {
             let map = map.clone();
             Box::pin(async move {
-                let mut routes = routes.into_iter().peekable();
-                let (dst, mut lease) = loop {
-                    let Some(dst) = routes.next() else {
-                        return Err(Error::with_source(ErrorKind::Connect, "no route to try"));
-                    };
-                    let mut attempt = 0;
-                    let checkout = loop {
-                        let mut origin = {
-                            let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
-                            let origin = map.service(&dst);
-                            // `Shared` replaces a closed HTTP/2 connection
-                            // itself, under its lock.
-                            origin
-                                .fallback_mut()
-                                .retain(|http1: &mut Http1Sender| http1.is_reusable());
-                            origin.clone()
+                let mut routes = VecDeque::from(routes);
+                let mut request = request;
+                let mut resent = 0;
+                loop {
+                    let (dst, lease) = loop {
+                        let Some(dst) = routes.pop_front() else {
+                            return Err(Error::with_source(ErrorKind::Connect, "no route to try"));
                         };
-                        if let Err(error) = poll_fn(|cx| origin.poll_ready(cx)).await {
-                            break Err(into_error(error));
+                        let mut attempt = 0;
+                        let checkout = loop {
+                            let mut origin = {
+                                let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
+                                let origin = map.service(&dst);
+                                // `Shared` replaces a closed HTTP/2 connection
+                                // itself, under its lock.
+                                origin
+                                    .fallback_mut()
+                                    .retain(|http1: &mut Http1Sender| http1.is_reusable());
+                                origin.clone()
+                            };
+                            if let Err(error) = poll_fn(|cx| origin.poll_ready(cx)).await {
+                                break Err(into_error(error));
+                            }
+                            let mut connection = match origin.call(dst.clone()).await {
+                                Ok(connection) => connection,
+                                Err(error) => break Err(into_error(error)),
+                            };
+                            if let Err(error) = poll_fn(|cx| connection.poll_ready(cx)).await {
+                                // Nothing has been sent on it: another connection
+                                // may serve the request.
+                                if attempt < STALE_RETRIES {
+                                    attempt += 1;
+                                    continue;
+                                }
+                                break Err(into_error(error));
+                            }
+                            break Ok(connection);
+                        };
+                        match checkout {
+                            Ok(connection) => {
+                                let http1 = connection.fallback_ref().map(|http1| {
+                                    let http1 = http1.inner();
+                                    (http1.abandoned.clone(), http1.upload.clone())
+                                });
+                                let (abandoned, upload) = http1.unzip();
+                                let lease = Lease {
+                                    connection: Box::new(connection),
+                                    abandoned,
+                                    upload,
+                                    clean: false,
+                                };
+                                break (dst, lease);
+                            }
+                            // Nothing has been sent: the next route may connect.
+                            Err(error) if !routes.is_empty() && fails_over(&error) => {}
+                            Err(error) => return Err(error),
                         }
-                        let mut connection = match origin.call(dst.clone()).await {
-                            Ok(connection) => connection,
-                            Err(error) => break Err(into_error(error)),
-                        };
-                        if let Err(error) = poll_fn(|cx| connection.poll_ready(cx)).await {
-                            // Nothing has been sent on it: another connection
-                            // may serve the request.
-                            if attempt < STALE_RETRIES {
-                                attempt += 1;
+                    };
+                    let again = resent < UNPROCESSED_RETRIES;
+                    let (response, lease) =
+                        match exchange(lease, request, read_stall, again).await? {
+                            Exchanged::Answered(response, lease) => (response, lease),
+                            Exchanged::Unprocessed(unprocessed) => {
+                                resent += 1;
+                                request = unprocessed;
+                                routes.push_front(dst);
                                 continue;
                             }
-                            break Err(into_error(error));
-                        }
-                        break Ok(connection);
-                    };
-                    match checkout {
-                        Ok(connection) => {
-                            let http1 = connection.fallback_ref().map(|http1| {
-                                let http1 = http1.inner();
-                                (http1.abandoned.clone(), http1.upload.clone())
-                            });
-                            let (abandoned, upload) = http1.unzip();
-                            let lease = Lease {
-                                connection: Box::new(connection),
-                                abandoned,
-                                upload,
-                                clean: false,
-                            };
-                            break (dst, lease);
-                        }
-                        // Nothing has been sent: the next route may connect.
-                        Err(error) if routes.peek().is_some() && fails_over(&error) => {}
-                        Err(error) => return Err(error),
+                        };
+                    // A proxy that forwards the request answers for itself only
+                    // when it refuses it; no origin sends a `407` (RFC 9110
+                    // §15.5.8). The lease is dropped unreleased, so the
+                    // connection is closed.
+                    if dst.forwarded()
+                        && response.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED
+                    {
+                        return Err(Error::new(ErrorKind::ProxyAuthRequired));
                     }
-                };
-                // `connection` moved into the lease, which marks an HTTP/1.1
-                // connection unusable if this future is dropped before the
-                // response arrives. The stall deadline starts here, before
-                // the request body is written, as docs/baseline.md
-                // ("Default timeouts") specifies.
-                let response = until(
-                    deadline(read_stall),
-                    TimeoutKind::ReadStall,
-                    lease.call(request),
-                )
-                .await?;
-                // A proxy that forwards the request answers for itself only
-                // when it refuses it; no origin sends a `407` (RFC 9110
-                // §15.5.8). The lease is dropped unreleased, so the
-                // connection is closed.
-                if dst.forwarded() && response.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED
-                {
-                    return Err(Error::new(ErrorKind::ProxyAuthRequired));
+                    return Ok((response, lease));
                 }
-                Ok((response, lease))
             })
         };
         Self {
@@ -306,6 +317,126 @@ fn into_error(error: BoxError) -> Error {
     Error::with_source(kind, error)
 }
 
+/// What came of sending a request on a connection.
+enum Exchanged {
+    /// The response head, and the connection its body arrives on.
+    Answered(Response<Incoming>, Lease),
+    /// The request, which the server did not process: it can be sent again.
+    Unprocessed(Request<Body>),
+}
+
+/// Sends `request` on `lease`, waiting up to `read_stall` for the response
+/// head. A request the server did not process comes back when `again` holds,
+/// with the lease dropped, so a closed connection is not checked out again.
+///
+/// The lease marks an HTTP/1.1 connection unusable if this future is dropped
+/// before the response arrives. The stall deadline starts here, before the
+/// request body is written, as docs/baseline.md ("Default timeouts")
+/// specifies.
+async fn exchange(
+    mut lease: Lease,
+    request: Request<Body>,
+    read_stall: Duration,
+    again: bool,
+) -> Result<Exchanged, Error> {
+    // Only HTTP/2 lets the server refuse a request it was sent, so only
+    // there is a copy kept to send again.
+    let copy = if again && lease.is_http2() {
+        try_clone(&request)
+    } else {
+        None
+    };
+    let sent = until(deadline(read_stall), TimeoutKind::ReadStall, async {
+        Ok(lease.call(request).await)
+    })
+    .await?;
+    let error = match sent {
+        Ok(response) => return Ok(Exchanged::Answered(response, lease)),
+        Err(error) => error,
+    };
+    let (error, unsent) = unsent(error);
+    match unsent.or_else(|| copy.filter(|_| refused(&*error))) {
+        Some(request) if again => Ok(Exchanged::Unprocessed(request)),
+        _ => Err(into_error(error)),
+    }
+}
+
+/// A request hyper gave back because its connection closed before any of it
+/// was written, and why. It can be sent again whatever its method is.
+struct Unsent {
+    error: hyper::Error,
+    request: Request<Body>,
+}
+
+impl fmt::Debug for Unsent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Unsent").field(&self.error).finish()
+    }
+}
+
+impl fmt::Display for Unsent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the connection closed before the request was sent")
+    }
+}
+
+impl StdError for Unsent {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// The error of a failed send, and the request when none of it was sent.
+fn unsent(error: BoxError) -> (BoxError, Option<Request<Body>>) {
+    match error.downcast::<Unsent>() {
+        Ok(unsent) => (unsent.error.into(), Some(unsent.request)),
+        Err(error) => (error, None),
+    }
+}
+
+/// The error `error`, a failed send, is boxed as: with the request, prepared
+/// for another connection by `restore`, where hyper gave it back.
+fn send_error<B>(
+    mut error: hyper::client::conn::TrySendError<Request<B>>,
+    restore: impl FnOnce(Request<B>) -> Request<Body>,
+) -> BoxError {
+    match error.take_message() {
+        Some(request) => Box::new(Unsent {
+            error: error.into_error(),
+            request: restore(request),
+        }),
+        None => error.into_error().into(),
+    }
+}
+
+/// Whether the server said it did not process an HTTP/2 request: it reset
+/// the stream with `REFUSED_STREAM`, or it is closing the connection without
+/// an error and the stream came after the last one it will answer (RFC 9113
+/// §8.7).
+fn refused(error: &(dyn StdError + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(current) = cause {
+        if let Some(h2) = current.downcast_ref::<h2::Error>() {
+            return h2.is_remote()
+                && ((h2.is_reset() && h2.reason() == Some(h2::Reason::REFUSED_STREAM))
+                    || (h2.is_go_away() && h2.reason() == Some(h2::Reason::NO_ERROR)));
+        }
+        cause = current.source();
+    }
+    false
+}
+
+/// A copy of `request`, when its body can be sent again.
+fn try_clone(request: &Request<Body>) -> Option<Request<Body>> {
+    let mut copy = Request::new(request.body().try_clone()?);
+    *copy.method_mut() = request.method().clone();
+    *copy.uri_mut() = request.uri().clone();
+    *copy.version_mut() = request.version();
+    *copy.headers_mut() = request.headers().clone();
+    *copy.extensions_mut() = request.extensions().clone();
+    Some(copy)
+}
+
 /// A connection checked out of the pool for one exchange.
 ///
 /// It goes back to the pool when dropped. An HTTP/1.1 connection dropped
@@ -320,9 +451,14 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
-    fn call(&mut self, request: Request<Body>) -> BoxFuture<Result<Response<Incoming>, Error>> {
-        let future = self.connection.call(request);
-        Box::pin(async move { future.await.map_err(into_error) })
+    fn call(&mut self, request: Request<Body>) -> BoxFuture<Result<Response<Incoming>, BoxError>> {
+        self.connection.call(request)
+    }
+
+    /// Whether the connection speaks HTTP/2; only HTTP/1.1 ones carry the
+    /// abandoned mark.
+    fn is_http2(&self) -> bool {
+        self.abandoned.is_none()
     }
 
     /// The response ended: the connection may serve the next request, unless
@@ -915,13 +1051,33 @@ impl Service<Request<Body>> for Http1Sender {
     }
 
     fn call(&mut self, request: Request<Body>) -> Self::Future {
+        // What the request's form changes, to undo if it is not sent: the
+        // next connection may speak HTTP/2.
+        let uri = request.uri().clone();
+        let host = request.headers().contains_key(header::HOST);
+        let auth = request.headers().contains_key(header::PROXY_AUTHORIZATION);
         let request = match &self.form {
             Form::Absolute(auth) => absolute_form(request, auth.as_ref()),
             Form::Origin => origin_form(request),
         };
         let request = request.map(|body| self.upload.track(body));
-        let sending = self.sender.send_request(request);
-        Box::pin(async move { Ok(sending.await?) })
+        let sending = self.sender.try_send_request(request);
+        Box::pin(async move {
+            sending.await.map_err(|error| {
+                send_error(error, |request| {
+                    // The next connection tracks the body itself.
+                    let mut request = request.map(|uploading| uploading.body);
+                    *request.uri_mut() = uri;
+                    if !host {
+                        request.headers_mut().remove(header::HOST);
+                    }
+                    if !auth {
+                        request.headers_mut().remove(header::PROXY_AUTHORIZATION);
+                    }
+                    request
+                })
+            })
+        })
     }
 }
 
@@ -940,8 +1096,12 @@ impl Service<Request<Body>> for Http2Sender {
 
     fn call(&mut self, request: Request<Body>) -> Self::Future {
         // HTTP/2 takes the scheme and authority from the absolute URI.
-        let sending = self.0.send_request(request);
-        Box::pin(async move { Ok(sending.await?) })
+        let sending = self.0.try_send_request(request);
+        Box::pin(async move {
+            sending
+                .await
+                .map_err(|error| send_error(error, |request| request))
+        })
     }
 }
 
@@ -1014,8 +1174,8 @@ fn host_header(authority: &Authority, scheme: Option<&Scheme>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoxError, Dst, Hop, Http1Io, Io, Pool, Refused, Setting, absolute_form, fails_over,
-        origin_form, platform, shared,
+        BoxError, Dst, Form, Hop, Http1Io, Http1Sender, Io, Pool, Refused, Setting, TokioIo,
+        absolute_form, fails_over, http1, origin_form, platform, shared, unsent,
     };
     use crate::timeout::Timeouts;
     use crate::tls::Trust;
@@ -1269,7 +1429,7 @@ mod tests {
         let request = Request::get(format!("http://{origin}/"))
             .body(Body::empty())
             .expect("request");
-        let (response, _lease) = pool.send(routes, request).await.expect("a response");
+        let (response, lease) = pool.send(routes, request).await.expect("a response");
         let mut incoming = response.into_body();
         let mut bytes = Vec::new();
         while let Some(frame) =
@@ -1279,6 +1439,7 @@ mod tests {
                 bytes.extend_from_slice(&data);
             }
         }
+        lease.release();
         String::from_utf8(bytes).expect("utf-8")
     }
 
@@ -1303,6 +1464,127 @@ mod tests {
             body(&pool, routes(origin, &[Some(closed), None]), origin).await,
             "origin"
         );
+    }
+
+    /// The proxy closes its idle connection just before a request reaches it,
+    /// and can no longer be connected to: the unsent request goes to the
+    /// origin directly, in origin form and without the proxy's credentials.
+    /// The runtime's settings fix the order, as in `tests/stale.rs`.
+    #[test]
+    fn an_unsent_proxied_request_reaches_the_origin_without_the_proxy_credentials() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        const BOUND: Duration = Duration::from_secs(10);
+
+        /// Reads one request head from `stream` and answers it.
+        fn serve(stream: &mut TcpStream, body: &str) -> String {
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).expect("a request head");
+                head.push(byte[0]);
+            }
+            let length = body.len();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n{body}"
+            )
+            .expect("answer");
+            String::from_utf8(head).expect("utf-8")
+        }
+
+        let proxy = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let proxy_port = proxy.local_addr().expect("address").port();
+        let origin = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = origin.local_addr().expect("address");
+        let (close, closing) = channel();
+        let (closed, wait_closed) = channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().expect("the proxy's connection");
+            let proxied = serve(&mut stream, "proxy");
+            closing.recv_timeout(BOUND).expect("told to close");
+            drop(proxy);
+            // The drop returns once the client's kernel acknowledged the close.
+            socket2::SockRef::from(&stream)
+                .set_linger(Some(BOUND))
+                .expect("linger");
+            drop(stream);
+            closed.send(()).expect("the test is waiting");
+            let (mut stream, _) = origin.accept().expect("the origin's connection");
+            (proxied, serve(&mut stream, "origin"))
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .event_interval(1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let pool = Pool::new(Timeouts::default(), Trust::platform());
+            let mut routes = routes(address, &[Some(proxy_port), None]);
+            if let Some(hop) = &mut routes[0].proxy {
+                hop.auth = Some(HeaderValue::from_static("Basic dTpw"));
+            }
+            assert_eq!(body(&pool, routes.clone(), address).await, "proxy");
+            // Lets the connection task see the end of the exchange.
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+            close.send(()).expect("the server is waiting");
+            wait_closed.recv_timeout(BOUND).expect("the proxy closed");
+            crate::platform::block_until_close_is_delivered();
+            tokio::spawn(async {});
+            assert_eq!(body(&pool, routes, address).await, "origin");
+        });
+        let (proxied, direct) = server.join().expect("the server");
+        let proxied = proxied.to_ascii_lowercase();
+        assert!(
+            proxied.contains("\r\nproxy-authorization: basic dtpw\r\n"),
+            "{proxied}"
+        );
+        let direct = direct.to_ascii_lowercase();
+        assert!(direct.starts_with("get / http/1.1\r\n"), "{direct}");
+        assert!(
+            direct.contains(&format!("\r\nhost: {address}\r\n")),
+            "{direct}"
+        );
+        assert!(!direct.contains("proxy-authorization"), "{direct}");
+    }
+
+    /// An unsent request comes back as the caller made it, so a connection
+    /// of any kind can take it: HTTP/2 reads the scheme and authority from
+    /// the URI, and only a proxy may see its credentials.
+    #[tokio::test]
+    async fn an_unsent_http1_request_comes_back_as_it_was_given() {
+        let auth = HeaderValue::from_static("Basic dTpw");
+        let plain = Request::get("http://user:secret@example.com:8080/a?b");
+        let own_headers = Request::get("http://example.com/a?b")
+            .header(header::HOST, "other")
+            .header(header::PROXY_AUTHORIZATION, "Basic b3du");
+        for request in [plain, own_headers] {
+            let request = request.body(Body::empty()).expect("request");
+            for form in [Form::Origin, Form::Absolute(Some(auth.clone()))] {
+                let (io, _server) = tokio::io::duplex(1024);
+                let (sender, driver) = http1::handshake(TokioIo::new(io)).await.expect("handshake");
+                // The connection is gone before anything is written on it.
+                drop(driver);
+                let mut sender = Http1Sender {
+                    sender,
+                    form,
+                    abandoned: Arc::default(),
+                    upload: Arc::default(),
+                };
+                let given = super::try_clone(&request).expect("an empty body");
+                let error = sender.call(given).await.expect_err("nothing was sent");
+                let (_, back) = unsent(error);
+                let back = back.expect("the request comes back");
+                assert_eq!(back.uri(), request.uri());
+                assert_eq!(back.headers(), request.headers());
+            }
+        }
     }
 
     #[tokio::test]

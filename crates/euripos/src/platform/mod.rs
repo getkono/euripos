@@ -145,6 +145,28 @@ impl crate::monitor::Source for Unobservable {
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(crate) type Stream = tokio::net::TcpStream;
 
+/// Blocks a current-thread runtime's thread, from inside it, until a close the
+/// kernel has acknowledged has also reached the connection's task.
+///
+/// The runtime reads a socket itself once its thread is free, so there is
+/// nothing to wait for. Network.framework reports the close on a thread of
+/// its own some time after the kernel has it, and wakes the task from there:
+/// the wake waits in the runtime's global queue while its thread is blocked.
+#[cfg(test)]
+pub(crate) fn block_until_close_is_delivered() {
+    use std::time::{Duration, Instant};
+
+    if !cfg!(any(target_os = "macos", target_os = "ios")) {
+        return;
+    }
+    let runtime = tokio::runtime::Handle::current().metrics();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runtime.global_queue_depth() == 0 {
+        assert!(Instant::now() < deadline, "the close was not delivered");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Open a TCP connection to `host` (a name or an IP address) on `port`.
 ///
 /// With sockets, the host is resolved by the system resolver and each
