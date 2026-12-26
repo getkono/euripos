@@ -13,12 +13,16 @@ pub(crate) use dns::query_https;
 use std::ffi::c_int;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use rustls::client::danger::ServerCertVerifier;
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::CertificateDer;
 use tokio::net::TcpSocket;
 use tokio::sync::Notify;
 
+use super::ExtraRoots;
 use crate::monitor::Source;
 use crate::{Constraint, InterfaceKind, IpAvailability, Metering, NetworkFacts, NetworkId};
 
@@ -307,6 +311,23 @@ pub(crate) fn platform_verifier() -> Result<(), &'static str> {
         jvm.init_verifier()
             .map_err(|_| "the android platform verifier failed to initialise")
     })
+}
+
+/// The platform verifier, trusting the `extra` roots as well as the
+/// platform's.
+///
+/// rustls-platform-verifier takes no extra roots on Android, whose trust
+/// manager has no way to add one, so [`ExtraRoots`] verifies against them what
+/// the platform finds no issuer for.
+pub(crate) fn server_verifier(
+    extra: Vec<CertificateDer<'static>>,
+    provider: Arc<CryptoProvider>,
+) -> Result<Arc<dyn ServerCertVerifier>, rustls::Error> {
+    let platform = Arc::new(rustls_platform_verifier::Verifier::new(provider.clone())?);
+    if extra.is_empty() {
+        return Ok(platform);
+    }
+    Ok(Arc::new(ExtraRoots::new(platform, extra, provider)?))
 }
 
 #[cfg(test)]

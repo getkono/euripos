@@ -176,7 +176,7 @@ On the emulator: `platform::android::proxy::tests::settings_map_to_the_configura
 
 ### Problem
 
-rustls-platform-verifier on Android verifies through the platform's trust store over JNI, and panics while verifying when it was never given the JVM ([reqwest#2968](https://github.com/seanmonstar/reqwest/issues/2968)).
+rustls-platform-verifier on Android verifies through the platform's trust store over JNI, and panics while verifying when it was never given the JVM ([reqwest#2968](https://github.com/seanmonstar/reqwest/issues/2968)). It also takes no extra roots there, as it does on every other platform.
 
 ### Constraints
 
@@ -191,13 +191,15 @@ rustls-platform-verifier on Android verifies through the platform's trust store 
 
 Option 1, once per process, with `rustls_platform_verifier::android::init_with_env`. The `jni` dependency is the major version the verifier takes, so both share the one `JavaVM`.
 
+Roots added with `ClientBuilder::extra_root_certificates` are checked by the client itself, after the platform: a certificate the platform finds no trusted issuer for is verified by rustls's WebPKI verifier against the added roots alone. Any other verdict of the platform stands, so one it calls expired, revoked or wrong for a server stays rejected. The platform still goes first, so without a `Context` or the Kotlin component every `https` request fails, added roots or not. A client built with `ClientBuilder::only_root_certificates` never asks the platform, so it needs neither. The design is in [tls.md](tls.md), "Root certificates".
+
 ### Rationale
 
 `Client::new` cannot fail (api.md, "Client and builder"), and an app may build a client before it initialises `ndk-context`; platform work that can fail reports through the first request's error. Reporting the verifier unavailable without a JVM keeps the verifier from panicking.
 
 ### Validated by
 
-`platform::android::tests::without_an_android_context_nothing_is_observed_or_verified` and `tls::tests::an_unavailable_platform_verifier_fails_as_tls`. Verification against the device's trust store: #55.
+`platform::android::tests::without_an_android_context_nothing_is_observed_or_verified` and `tls::tests::an_unavailable_platform_verifier_fails_as_tls`. `platform::tests::an_extra_root_is_asked_only_where_the_platform_knows_no_issuer` and `an_extra_root_vouches_only_for_its_own_certificates_and_names` cover the added roots behind a stand-in for the platform's verifier, on every platform. Verification against the device's trust store, added roots included: #55.
 
 ## Resume after Doze
 

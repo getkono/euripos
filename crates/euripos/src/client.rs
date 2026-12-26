@@ -13,8 +13,8 @@ use crate::marker::NotUnwindSafe;
 use crate::monitor::NetworkMonitor;
 use crate::pool::{Dst, Pool};
 use crate::timeout::{Timeouts, deadline, until};
-use crate::tls::Trust;
-use crate::{Body, Error, ErrorKind, NetworkFacts, TimeoutKind};
+use crate::tls::{self, Trust};
+use crate::{Body, Certificate, Error, ErrorKind, Identity, NetworkFacts, TimeoutKind};
 use crate::{Proxy, proxy, redirect};
 
 /// An HTTP client.
@@ -223,11 +223,13 @@ impl Default for Client {
 /// Builds a [`Client`].
 ///
 /// The settings are the four timeouts, how many redirects to follow,
-/// whether to keep cookies, and the proxy. Each timeout is finite: it can be
+/// whether to keep cookies, the proxy, the root certificates to trust, and
+/// the certificate to present. Each timeout is finite: it can be
 /// changed but not turned off. The defaults are 10 seconds to connect, 10
 /// seconds for the TLS handshake, 30 seconds for the whole request, 30
 /// seconds for a read that receives nothing, 10 redirects, no cookie store,
-/// and the platform's proxy.
+/// the platform's proxy, the platform's root certificates, and no client
+/// certificate.
 #[derive(Debug)]
 #[must_use]
 pub struct ClientBuilder {
@@ -235,6 +237,7 @@ pub struct ClientBuilder {
     max_redirects: u32,
     cookie_store: bool,
     proxy: proxy::Setting,
+    tls: tls::Settings,
 }
 
 impl ClientBuilder {
@@ -245,7 +248,55 @@ impl ClientBuilder {
             max_redirects: redirect::DEFAULT_MAX_REDIRECTS,
             cookie_store: false,
             proxy: proxy::Setting::default(),
+            tls: tls::Settings::default(),
         }
+    }
+
+    /// Trust `roots` as well as the platform's root certificates.
+    ///
+    /// Use it to reach a server whose certificate a private CA issued. A
+    /// certificate one of `roots` issued is still checked for its name and
+    /// dates. This and
+    /// [`only_root_certificates`](Self::only_root_certificates) replace each
+    /// other and themselves: the last call wins.
+    ///
+    /// Android has no way to add a root to its own check. There, the client
+    /// itself checks against `roots` a certificate the platform finds no
+    /// trusted issuer for, and an app that has not given `ndk-context` its
+    /// `Context` fails every `https` request, as it does without this
+    /// setting.
+    pub fn extra_root_certificates(mut self, roots: impl IntoIterator<Item = Certificate>) -> Self {
+        self.tls.roots = tls::Roots::Platform(roots.into_iter().collect());
+        self
+    }
+
+    /// Trust `roots` and nothing else, in place of the platform's root
+    /// certificates.
+    ///
+    /// The platform takes no part in checking a server's certificate then,
+    /// so its other rules, such as revocation, do not apply. With no `roots`,
+    /// no server is trusted and every `https` request fails as
+    /// [`ErrorKind::Tls`](crate::ErrorKind::Tls).
+    pub fn only_root_certificates(mut self, roots: impl IntoIterator<Item = Certificate>) -> Self {
+        self.tls.roots = tls::Roots::Only(roots.into_iter().collect());
+        self
+    }
+
+    /// Present `identity` to a server that asks for a client certificate
+    /// (mutual TLS). Without it, such a server is told there is none.
+    ///
+    /// Any server the client connects to may ask, one a redirect leads to
+    /// included, and learns who the certificate names. Use a client of its
+    /// own for the servers that need it.
+    ///
+    /// A server that refuses the certificate, or the want of one, fails the
+    /// request. Over TLS 1.2 it does so within the handshake, as
+    /// [`ErrorKind::Tls`](crate::ErrorKind::Tls). Over TLS 1.3 the handshake
+    /// has ended for the client by then, so the connection breaks under the
+    /// request, as [`ErrorKind::Protocol`](crate::ErrorKind::Protocol).
+    pub fn identity(mut self, identity: Identity) -> Self {
+        self.tls.identity = Some(identity);
+        self
     }
 
     /// Send every request through `proxy`, in place of the platform's proxy.
@@ -344,8 +395,9 @@ impl ClientBuilder {
 
     /// The client these settings describe.
     #[must_use]
-    pub fn build(self) -> Client {
-        self.build_with(Trust::platform())
+    pub fn build(mut self) -> Client {
+        let trust = Trust::new(std::mem::take(&mut self.tls));
+        self.build_with(trust)
     }
 
     /// The client these settings describe, trusting servers as `trust` says.

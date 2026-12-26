@@ -3,6 +3,19 @@
 //! Platform code lives in one module per platform behind `cfg(target_os)`;
 //! the rest of the crate branches on the capabilities reported here.
 
+use std::sync::Arc;
+
+use rustls::client::danger::ServerCertVerifier;
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::CertificateDer;
+#[cfg(any(test, target_os = "android"))]
+use rustls::{
+    CertificateError, DigitallySignedStruct, SignatureScheme,
+    client::WebPkiServerVerifier,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified},
+    pki_types::{ServerName, UnixTime},
+};
+
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -14,7 +27,7 @@ mod windows;
 
 #[cfg(target_os = "android")]
 pub(crate) use android::{
-    bind_to_network, network_source, platform_verifier, proxy_routes, query_https,
+    bind_to_network, network_source, platform_verifier, proxy_routes, query_https, server_verifier,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) use apple::{Stream, connect, network_source, proxy_routes, query_https};
@@ -228,4 +241,249 @@ fn bind_to_network(_socket: &tokio::net::TcpSocket) -> std::io::Result<()> {
 )]
 pub(crate) fn platform_verifier() -> Result<(), &'static str> {
     Ok(())
+}
+
+/// The platform's certificate verifier, trusting the `extra` roots as well as
+/// the platform's. Called only where [`platform_verifier`] reports it can
+/// verify.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn server_verifier(
+    extra: Vec<CertificateDer<'static>>,
+    provider: Arc<CryptoProvider>,
+) -> Result<Arc<dyn ServerCertVerifier>, rustls::Error> {
+    let verifier = if extra.is_empty() {
+        rustls_platform_verifier::Verifier::new(provider)
+    } else {
+        rustls_platform_verifier::Verifier::new_with_extra_roots(extra, provider)
+    }?;
+    Ok(Arc::new(verifier))
+}
+
+/// Adds roots to a platform verifier that takes none, which is Android's: a
+/// certificate the platform finds no trusted issuer for is verified again
+/// against the extra roots alone. Anything else the platform says stands, so
+/// a certificate it rejects as expired or revoked stays rejected.
+///
+/// See docs/design/tls.md.
+#[cfg(any(test, target_os = "android"))]
+#[derive(Debug)]
+struct ExtraRoots {
+    platform: Arc<dyn ServerCertVerifier>,
+    extra: Arc<WebPkiServerVerifier>,
+}
+
+#[cfg(any(test, target_os = "android"))]
+impl ExtraRoots {
+    fn new(
+        platform: Arc<dyn ServerCertVerifier>,
+        extra: Vec<CertificateDer<'static>>,
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Self, rustls::Error> {
+        let mut roots = rustls::RootCertStore::empty();
+        for root in extra {
+            roots.add(root)?;
+        }
+        let extra = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|error| rustls::Error::Other(rustls::OtherError(Arc::new(error))))?;
+        Ok(Self { platform, extra })
+    }
+}
+
+#[cfg(any(test, target_os = "android"))]
+impl ServerCertVerifier for ExtraRoots {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let platform = self.platform.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        );
+        match platform {
+            Err(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)) => self
+                .extra
+                .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now),
+            verdict => verdict,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.platform.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.platform.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.platform.supported_verify_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rustls::client::WebPkiServerVerifier;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::ring::default_provider;
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
+
+    use super::ExtraRoots;
+
+    /// A platform verifier that gives every certificate the same verdict.
+    #[derive(Debug)]
+    struct Verdict(Result<(), CertificateError>);
+
+    impl ServerCertVerifier for Verdict {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, Error> {
+            self.0
+                .clone()
+                .map(|()| ServerCertVerified::assertion())
+                .map_err(Error::InvalidCertificate)
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            unreachable!("no test signs a handshake")
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            unreachable!("no test signs a handshake")
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            Vec::new()
+        }
+    }
+
+    /// A self-signed certificate for `localhost`, whose subject is `subject`.
+    fn certificate(subject: &str) -> CertificateDer<'static> {
+        let mut params =
+            rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("a valid name");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, subject);
+        let key = rcgen::KeyPair::generate().expect("a key");
+        params
+            .self_signed(&key)
+            .expect("a self-signed certificate")
+            .der()
+            .clone()
+    }
+
+    /// What a client whose platform says `platform`, with `root` added, makes
+    /// of `certificate` presented for `name`.
+    fn verify(
+        platform: Result<(), CertificateError>,
+        root: CertificateDer<'static>,
+        certificate: &CertificateDer<'_>,
+        name: &'static str,
+    ) -> Result<(), Error> {
+        let provider = Arc::new(default_provider());
+        ExtraRoots::new(Arc::new(Verdict(platform)), vec![root], provider)
+            .expect("a verifier")
+            .verify_server_cert(
+                certificate,
+                &[],
+                &ServerName::try_from(name).expect("a name"),
+                &[],
+                UnixTime::now(),
+            )
+            .map(|_| ())
+    }
+
+    #[test]
+    fn an_extra_root_is_asked_only_where_the_platform_knows_no_issuer() {
+        let root = certificate("root");
+        let unknown = || Err(CertificateError::UnknownIssuer);
+        assert_eq!(verify(unknown(), root.clone(), &root, "localhost"), Ok(()));
+        assert_eq!(
+            verify(
+                Err(CertificateError::Revoked),
+                root.clone(),
+                &root,
+                "localhost"
+            ),
+            Err(Error::InvalidCertificate(CertificateError::Revoked))
+        );
+        // The platform's own roots still count.
+        assert_eq!(
+            verify(Ok(()), certificate("other"), &root, "localhost"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_extra_root_vouches_only_for_its_own_certificates_and_names() {
+        let root = certificate("root");
+        let unknown = || Err(CertificateError::UnknownIssuer);
+        assert_eq!(
+            verify(unknown(), certificate("other"), &root, "localhost"),
+            Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
+        );
+        assert!(matches!(
+            verify(unknown(), root.clone(), &root, "example.com"),
+            Err(Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn signature_schemes_are_the_platforms() {
+        let platform = WebPkiServerVerifier::builder_with_provider(
+            Arc::new({
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(certificate("other")).expect("a root");
+                roots
+            }),
+            Arc::new(default_provider()),
+        )
+        .build()
+        .expect("a verifier");
+        let schemes = platform.supported_verify_schemes();
+        let extra = ExtraRoots::new(
+            platform,
+            vec![certificate("other")],
+            Arc::new(default_provider()),
+        )
+        .expect("a verifier");
+        assert_eq!(extra.supported_verify_schemes(), schemes);
+    }
 }
