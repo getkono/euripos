@@ -95,6 +95,11 @@ pub(crate) enum HttpsRecords {
         owner: Arc<str>,
         records: Arc<[ServiceRecord]>,
     },
+    /// The origin's records alias it to `target`, and no `ServiceMode`
+    /// record was found there: the endpoint is `target` itself, on the
+    /// origin's port and with no parameters, tried before the origin's own
+    /// addresses (RFC 9460, section 3).
+    Alias { target: Arc<str> },
     /// Nothing usable is known: the origin publishes no records, the
     /// platform cannot query them, or the query failed. A connection falls
     /// back to the origin's addresses, as without HTTPS records.
@@ -109,7 +114,7 @@ pub(crate) enum Http3 {
     /// Records exist and none lists `h3`, so HTTP/3 is not attempted
     /// (Happy Eyeballs v3).
     NotOffered,
-    /// No records are known; `Alt-Svc` decides.
+    /// No `ServiceMode` records are known; `Alt-Svc` decides.
     Unknown,
 }
 
@@ -121,7 +126,7 @@ impl HttpsRecords {
                 Http3::Offered
             }
             Self::Services { .. } => Http3::NotOffered,
-            Self::Unknown => Http3::Unknown,
+            Self::Alias { .. } | Self::Unknown => Http3::Unknown,
         }
     }
 }
@@ -196,6 +201,10 @@ async fn resolve(
     mut name: String,
     query: &impl AsyncFn(&str) -> Option<Answer>,
 ) -> (HttpsRecords, Option<Duration>) {
+    // What the lookup says where it ends without a service: the name the
+    // aliases reached, whether or not the last query succeeded (RFC 9460,
+    // section 3).
+    let mut end = HttpsRecords::Unknown;
     let mut ttl = Duration::MAX;
     for _ in 0..=MAX_ALIASES {
         let answer = tokio::time::timeout(QUERY_TIMEOUT, query(&name))
@@ -203,11 +212,11 @@ async fn resolve(
             .ok()
             .flatten();
         let records = match answer {
-            None => return (HttpsRecords::Unknown, None),
+            None => return (end, None),
             Some(Answer::NoRecords { negative_ttl }) => {
                 let negative = negative_ttl.unwrap_or(DEFAULT_NEGATIVE_TTL);
                 let negative = Duration::from_secs(u64::from(negative)).min(MAX_NEGATIVE_TTL);
-                return (HttpsRecords::Unknown, Some(ttl.min(negative)));
+                return (end, Some(ttl.min(negative)));
             }
             Some(Answer::Records(records)) => records,
         };
@@ -215,8 +224,7 @@ async fn resolve(
             ttl = ttl.min(Duration::from_secs(u64::from(least)));
         }
         // A record that is malformed or makes an unknown key mandatory is
-        // ignored; with none left, the origin is as if it published none
-        // (RFC 9460, section 8).
+        // ignored; with none left, the name is as if it published none (RFC 9460, section 8).
         let (aliases, mut services): (Vec<ServiceRecord>, Vec<ServiceRecord>) = records
             .iter()
             .filter_map(|record| https_rr::parse(&record.rdata).ok())
@@ -231,14 +239,20 @@ async fn resolve(
             };
             return (records, Some(ttl));
         }
-        // An alias to `.`, to itself, or nothing usable: no service is
-        // published (section 2.5.1).
+        // An alias to `.`: no service is published (section 2.5.1).
+        if !aliases.is_empty() && aliases.iter().all(|alias| alias.target.is_none()) {
+            return (HttpsRecords::Unknown, Some(ttl));
+        }
         match aliases.into_iter().find_map(|alias| alias.target) {
             Some(target) if target != name => name = target,
-            _ => return (HttpsRecords::Unknown, Some(ttl)),
+            // An alias to itself, or nothing usable.
+            _ => return (end, Some(ttl)),
         }
+        end = HttpsRecords::Alias {
+            target: name.as_str().into(),
+        };
     }
-    (HttpsRecords::Unknown, Some(ttl))
+    (end, Some(ttl))
 }
 
 #[cfg(test)]
@@ -280,6 +294,13 @@ mod tests {
         }
         out.push(0);
         out
+    }
+
+    /// What a lookup says of an origin whose aliases end at `target`.
+    fn alias_to(target: &str) -> HttpsRecords {
+        HttpsRecords::Alias {
+            target: target.into(),
+        }
     }
 
     #[expect(
@@ -525,7 +546,8 @@ mod tests {
         let resolver = Resolver::default();
         assert_eq!(
             zone.lookup(&resolver, 1, "a.example", 443).await,
-            HttpsRecords::Unknown
+            alias_to("b.example"),
+            "the last target of a chain that is too long"
         );
         assert_eq!(zone.queries().len(), MAX_ALIASES + 1);
         assert_eq!(
@@ -537,6 +559,58 @@ mod tests {
             HttpsRecords::Unknown
         );
         assert_eq!(zone.queries().len(), MAX_ALIASES + 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_alias_to_a_name_without_records_keeps_its_target() {
+        let none = |negative_ttl| Some(Answer::NoRecords { negative_ttl });
+        let zone = Zone::new([
+            ("example.com", records(&[alias("cdn.example")], 300)),
+            ("cdn.example", none(Some(30))),
+            ("long.example", records(&[alias("mid.example")], 300)),
+            ("mid.example", records(&[alias("broken.example")], 300)),
+            ("broken.example", records(&[b"\x00".to_vec()], 300)),
+            ("loop.example", records(&[alias("self.example")], 300)),
+            ("self.example", records(&[alias("self.example")], 300)),
+            ("closed.example", records(&[alias("root.example")], 300)),
+            ("root.example", records(&[vec![0, 0, 0]], 300)),
+        ]);
+        let resolver = Resolver::default();
+        for (host, expected) in [
+            ("example.com", alias_to("cdn.example")),
+            ("long.example", alias_to("broken.example")),
+            ("loop.example", alias_to("self.example")),
+            // An alias to `.` says there is no service.
+            ("closed.example", HttpsRecords::Unknown),
+        ] {
+            let found = zone.lookup(&resolver, 1, host, 443).await;
+            assert_eq!(found, expected, "{host}");
+            assert_eq!(found.http3(), Http3::Unknown, "{host}");
+        }
+
+        let queries = zone.queries().len();
+        zone.lookup(&resolver, 1, "example.com", 443).await;
+        assert_eq!(zone.queries().len(), queries, "the target is cached");
+        tokio::time::advance(Duration::from_secs(30)).await;
+        zone.lookup(&resolver, 1, "example.com", 443).await;
+        assert_eq!(
+            zone.queries().len(),
+            queries + 2,
+            "for no longer than the absence of its records"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_alias_whose_target_cannot_be_queried_is_kept_but_not_cached() {
+        let zone = Zone::new([("example.com", records(&[alias("cdn.example")], 300))]);
+        let resolver = Resolver::default();
+        for _ in 0..2 {
+            assert_eq!(
+                zone.lookup(&resolver, 1, "example.com", 443).await,
+                alias_to("cdn.example")
+            );
+        }
+        assert_eq!(zone.queries().len(), 4);
     }
 
     // A lookup through the platform's resolver can run on a spawned task.

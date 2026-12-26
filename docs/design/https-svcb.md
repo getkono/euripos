@@ -26,7 +26,9 @@ The scope lists "what the server announces (ALPN, `Alt-Svc`, HTTPS/SVCB records)
 
 1. Every platform hands back RDATA. Linux re-encodes the `SVCB` hickory decoded (with hickory's own cache off, so the only cache is the per-network one); Android reads the whole response `android_res_nresult` returns with `dns::message`, which takes the answer section's type-65 records and the negative TTL from the authority section's SOA (RFC 2308); dnssd's reply already carries RDATA, and so does `DnsQueryEx`'s flat record on Windows.
 
-The lookup of origin `host:port` queries `host` on port 443 and `_PORT._https.host` otherwise (RFC 9460, section 9.1), and none for an IP address. It follows AliasMode records up to four hops; where a name's records hold an AliasMode record, its ServiceMode records are ignored (section 2.4.1); a record that is malformed, or that makes a key mandatory which the parser does not know, is ignored (section 8). The result is `HttpsRecords::Services`, the ServiceMode records lowest priority first with the name they were found at, or `HttpsRecords::Unknown`.
+The lookup of origin `host:port` queries `host` on port 443 and `_PORT._https.host` otherwise (RFC 9460, section 9.1), and none for an IP address. It follows AliasMode records up to four hops; where a name's records hold an AliasMode record, its ServiceMode records are ignored (section 2.4.1); a record that is malformed, or that makes a key mandatory which the parser does not know, is ignored (section 8). The result is `HttpsRecords::Services`, the ServiceMode records lowest priority first with the name they were found at, `HttpsRecords::Alias`, or `HttpsRecords::Unknown`.
+
+`HttpsRecords::Alias` is the result where at least one AliasMode record was followed and no usable ServiceMode record was found at the end. It holds the last alias's target, which RFC 9460 (section 3) makes an endpoint of its own: the target's addresses, on the origin's port and with no parameters, tried before the origin's own addresses. That covers a target without HTTPS records, one whose records are all ignored, one that aliases itself, one whose query failed (the target is returned, and nothing is cached), and a chain longer than four hops (the last target named). An alias to `.` says that no service exists, so a chain that ends there is `Unknown`, as is a chain in which nothing was followed.
 
 ### Rationale
 
@@ -34,7 +36,7 @@ Option 1 puts the RFC's validation rules (strictly increasing keys, `mandatory`,
 
 ### Validated by
 
-`dns::https_rr::tests` (RFC 9460 appendix D vectors, every malformed shape, truncation at every byte), `dns::message::tests`, `dns::tests::aliases_are_followed_with_the_least_ttl`, `an_alias_overrides_service_records_in_its_set`, `alias_chains_are_bounded`, `records_are_published_at_the_port_prefixed_name`, and per platform below.
+`dns::https_rr::tests` (RFC 9460 appendix D vectors, every malformed shape, truncation at every byte), `dns::message::tests`, `dns::tests::aliases_are_followed_with_the_least_ttl`, `an_alias_overrides_service_records_in_its_set`, `alias_chains_are_bounded`, `an_alias_to_a_name_without_records_keeps_its_target`, `an_alias_whose_target_cannot_be_queried_is_kept_but_not_cached`, `records_are_published_at_the_port_prefixed_name`, and per platform below.
 
 ## Cache
 
@@ -78,7 +80,7 @@ The records' uses are protocol selection (`alpn`), alternative endpoints (target
 
 ### Alternatives
 
-1. A three-way answer, `Http3::{Offered, NotOffered, Unknown}`: `NotOffered` only where ServiceMode records exist and none lists `h3`, `Unknown` where none exist or none could be read.
+1. A three-way answer, `Http3::{Offered, NotOffered, Unknown}`: `NotOffered` only where ServiceMode records exist and none lists `h3`, `Unknown` where none exist or none could be read, an alias to a name without them included.
 2. A boolean "HTTP/3 allowed", false without records.
 
 ### Choice
