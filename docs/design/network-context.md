@@ -42,7 +42,7 @@ IPv4 names the network because a router advertisement may land well after DHCPv4
 
 ### Validated by
 
-`facts::tests::a_network_id_is_equal_for_equal_keys_and_differs_otherwise`, `a_network_id_is_not_the_fixed_key_hash`, `a_network_id_debug_names_no_address`; `a_rotated_ipv6_temporary_address_keeps_the_network`, `a_new_ipv4_address_or_gateway_is_a_new_network` and `ipv6_names_the_network_only_where_ipv4_has_no_route` in `platform::linux::tests` and `platform::windows::tests`; `platform::linux::tests::ipv6_coming_and_going_beside_ipv4_is_not_a_new_network`, the monitor against a real kernel in a network namespace (it skips where unprivileged namespaces are not permitted, except under CI, where it fails; CI's Linux test jobs permit them). Windows has no such test: its hosted runners' routes are not the tests' to change.
+`facts::tests::a_network_id_is_equal_for_equal_keys_and_differs_otherwise`, `a_network_id_is_not_the_fixed_key_hash`, `a_network_id_debug_names_no_address`; `a_rotated_ipv6_temporary_address_keeps_the_network`, `a_new_ipv4_address_or_gateway_is_a_new_network` and `ipv6_names_the_network_only_where_ipv4_has_no_route` in `platform::linux::tests` and `platform::windows::tests`; `platform::linux::namespace_tests::ipv6_coming_and_going_beside_ipv4_is_not_a_new_network`, the monitor against a real kernel in a network namespace ("Linux monitor", "Validated by"). Windows has no such test: its hosted runners' routes are not the tests' to change.
 
 ## Network facts
 
@@ -122,8 +122,8 @@ The Linux kernel knows the route to the internet and the link it leaves through;
 
 ### Constraints
 
-- One implementation on Linux (Principle 2); scope names rtnetlink link, route and address groups, and NetworkManager `Metered` over D-Bus, absent meaning `Unknown`.
-- Policy routing (WireGuard and Tailscale use rule tables) and split default routes (`0.0.0.0/1` with `128.0.0.0/1`, as OpenVPN installs) must resolve as a real connection would.
+- One implementation on Linux (Principle 2); scope names rtnetlink link, route, address and rule groups, and NetworkManager `Metered` over D-Bus, absent meaning `Unknown`.
+- Policy routing (WireGuard and Tailscale use rule tables, and may add or remove only the rule that selects one) and split default routes (`0.0.0.0/1` with `128.0.0.0/1`, as OpenVPN installs) must resolve as a real connection would.
 - The facts are read on a thread that also runs the D-Bus client.
 
 ### Alternatives
@@ -142,13 +142,13 @@ For D-Bus:
 
 ### Choice
 
-Option 1 in each. The monitor subscribes to `RTMGRP_LINK`, `RTMGRP_IPV4_IFADDR`, `RTMGRP_IPV6_IFADDR`, `RTMGRP_IPV4_ROUTE` and `RTMGRP_IPV6_ROUTE`. A notification is a signal unless it is a wireless event on a link (scan results, which arrive in floods), a host- or link-scoped address, a cloned (cached) route, or a local, broadcast, anycast or multicast route or one in the local table; a lost notification (`ENOBUFS`) is a signal. A reading asks the kernel for its route to `8.8.8.8` and to `2001:4860:4860::8888`; no packet is sent. The interface kind comes from the link the route leaves through: sysfs `DEVTYPE` `wlan` (or a `wireless` directory) is Wi-Fi, `wwan` is cellular, Ethernet framing on a physical device is Ethernet, and anything else (loopback, tunnels, bridges, veth) is other.
+Option 1 in each. The monitor subscribes to `RTMGRP_LINK`, `RTMGRP_IPV4_IFADDR`, `RTMGRP_IPV6_IFADDR`, `RTMGRP_IPV4_ROUTE`, `RTMGRP_IPV6_ROUTE`, `RTMGRP_IPV4_RULE` and `RTNLGRP_IPV6_RULE`. A notification is a signal unless it is a wireless event on a link (scan results, which arrive in floods), a host- or link-scoped address, a cloned (cached) route, or a local, broadcast, anycast or multicast route or one in the local table; a lost notification (`ENOBUFS`) is a signal. A reading asks the kernel for its route to `8.8.8.8` and to `2001:4860:4860::8888`; no packet is sent. The interface kind comes from the link the route leaves through: sysfs `DEVTYPE` `wlan` (or a `wireless` directory) is Wi-Fi, `wwan` is cellular, Ethernet framing on a physical device is Ethernet, and anything else (loopback, tunnels, bridges, veth) is other.
 
 NetworkManager's `Metered` property on `/org/freedesktop/NetworkManager` maps `NM_METERED_YES` (1) and `NM_METERED_GUESS_YES` (3) to metered, `NM_METERED_NO` (2) and `NM_METERED_GUESS_NO` (4) to unmetered, and `NM_METERED_UNKNOWN` (0), an absent NetworkManager and an absent system bus to `Unknown`. The source follows the owner of NetworkManager's bus name: when the name loses its owner (NetworkManager exits or restarts) metering becomes `Unknown`, and each new owner is read through a fresh proxy, because a zbus proxy keeps its cached `Metered` after the owner leaves and its property stream never ends. Opening the source waits up to 250 ms for the first answer (NetworkManager's value, or `Unknown` at once where its name has no owner or there is no system bus), so the first reading, the one the 500 ms startup wait returns, carries metering; an answer slower than that arrives as a change.
 
 ### Rationale
 
-Asking for the route applies policy rules and the longest-prefix match the way a connection will, which a table dump (option 2) re-implements and gets wrong for rule-based VPNs and split defaults. With the route asked for, every route change outside the filtered kinds may move it, so the filter drops only kinds that never carry traffic to the internet, and the monitor's comparison absorbs the rest. Cloned routes and local-table routes are the Linux shape of a route-miss flood.
+Asking for the route applies policy rules and the longest-prefix match the way a connection will, which a table dump (option 2) re-implements and gets wrong for rule-based VPNs and split defaults. With the route asked for, every route change outside the filtered kinds may move it, so the filter drops only kinds that never carry traffic to the internet, and the monitor's comparison absorbs the rest. Every rule change is a signal, unfiltered: rules change rarely, and deciding which of them select the client's traffic would re-implement the lookup the kernel is asked for. Cloned routes and local-table routes are the Linux shape of a route-miss flood.
 
 Two request types and four reply fields do not justify `netlink-packet-route`, which models the whole protocol; `netlink-sys` keeps the sockets free of `unsafe` here. `zbus` is pure Rust on the tokio runtime the monitor already runs; `dbus` needs libdbus and its headers on every Linux build host and cross target.
 
@@ -158,7 +158,9 @@ Coverage gaps, tracked in #45: the hosted CI runners do not run NetworkManager, 
 
 ### Validated by
 
-`platform::linux::netlink::tests` (`cloned_local_and_multicast_routes_are_not_signals`, `a_flood_of_cloned_routes_in_one_datagram_is_not_a_signal`, `wireless_link_events_are_not_signals_and_other_link_events_are`, `only_global_address_changes_are_signals`, parsing of route and link replies, and `the_kernel_routes_loopback_through_lo` against the host kernel); `platform::linux::networkmanager::tests::networkmanager_metered_values_map_as_documented`, and `metering_is_answered_with_no_owner_and_unknown_once_the_owner_leaves` against a name the test owns on the session bus (it skips where there is no session bus, except under CI, where it fails; CI runs every Linux test job under `dbus-run-session`); `platform::linux::tests::the_host_network_is_named_exactly_when_a_route_exists` and `the_source_opens_with_the_first_metering_answer_and_reads` on the Linux CI runners.
+`platform::linux::netlink::tests` (`cloned_local_and_multicast_routes_are_not_signals`, `a_flood_of_cloned_routes_in_one_datagram_is_not_a_signal`, `wireless_link_events_are_not_signals_and_other_link_events_are`, `only_global_address_changes_are_signals`, `a_rule_change_is_a_signal`, parsing of route and link replies, and `the_kernel_routes_loopback_through_lo` against the host kernel); `platform::linux::networkmanager::tests::networkmanager_metered_values_map_as_documented`, and `metering_is_answered_with_no_owner_and_unknown_once_the_owner_leaves` against a name the test owns on the session bus (it skips where there is no session bus, except under CI, where it fails; CI runs every Linux test job under `dbus-run-session`); `platform::linux::tests::the_host_network_is_named_exactly_when_a_route_exists` and `the_source_opens_with_the_first_metering_answer_and_reads` on the Linux CI runners.
+
+`platform::linux::namespace_tests` runs the monitor against a real kernel, each test in a network namespace of its own: `a_route_change_is_followed`, `an_address_change_alone_is_followed`, `a_link_change_alone_is_followed`, `an_ipv4_rule_change_alone_is_followed`, `an_ipv6_rule_change_alone_is_followed`, `split_default_routes_are_followed`, `ipv6_coming_and_going_beside_ipv4_is_not_a_new_network`, and `a_lost_notification_is_a_signal`, which overflows the socket's buffer and loses a route change. They skip, and say so in the test output, where unprivileged namespaces are not permitted, except under CI, where they fail; CI's Linux test jobs permit them.
 
 ## Windows monitor
 
