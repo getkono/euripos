@@ -31,7 +31,7 @@ mod stats;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use batch::Options;
+use batch::{Options, REPETITIONS};
 use machine::Cores;
 use results::{BASELINE, CANDIDATE, Results, compare_sides, verdict_line};
 
@@ -77,7 +77,7 @@ fn parse(args: &[&str]) -> Result<Options> {
     let mut options = Options {
         baseline: "v0.1.0".into(),
         candidate: Some("HEAD".into()),
-        repetitions: 10,
+        repetitions: REPETITIONS,
         profiles: Vec::new(),
         workloads: Vec::new(),
         cores: None,

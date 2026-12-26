@@ -222,12 +222,12 @@ A batch needs network namespaces, pinned cores and CPU settings that only root m
 
 1. `crates/netlab`, which does not depend on `euripos`: it exports each revision with `git archive` and builds the baseline program there, with that revision's lockfile and this checkout's toolchain.
 
-- **Namespaces.** Client, path and server are network namespaces inside a user namespace, held open by processes that end with the harness. Nothing is left behind, and no root is needed.
+- **Namespaces.** Client, path and server are network namespaces inside a user namespace, held open by processes that end with the harness, as the client and the server do. Nothing is left behind however it ends, and no root is needed.
 - **The root helper** sets the governor and turbo, and has each interface's packets processed on the core of the role that receives them (RPS), so the path's work is not done on the client's core. It restores the CPU settings when its standard input closes, which happens however the harness ends. It ignores the signals Ctrl-C and a closed terminal send.
 - **Cores.** One physical core per role, the fastest there are, leaving out the one holding CPU 0 where there are more than three. `--cores` overrides it. The client therefore runs on one core.
 - **Interrupts.** The default IRQ affinity is recorded and not changed. The lab's packets cross no hardware interface.
 - **A/A in the same batch.** The baseline runs twice, as `a` and as `control`, interleaved with the candidate `b` (a, control, b, a, control, b, …). A batch whose control differs from its baseline is not citable. This costs half as much again as the A/B runs alone, where a separate A/A batch costs as much again and checks a different hour.
-- **Smoke runs** (`--smoke`) go ahead on a machine the preflight refuses, list its refusals, and are never citable.
+- **Smoke runs** (`--smoke`) go ahead on a machine the preflight refuses, list its refusals, and are never citable. They use the root helper only where `sudo` needs no password. A batch with fewer than 10 runs per cell is not citable either.
 
 ### Rationale
 
@@ -235,7 +235,7 @@ Option 2 runs two revisions of a client as root for no gain, and leaves root-own
 
 ### Validated by
 
-Unit tests of the preflight, the restore and the refusals, over made-up `/sys` and `/proc` files. The checks on an idle machine (the preflight accepts it, and refuses it under `stress-ng`; the A/A check agrees) need the lab machine.
+Unit tests of the preflight, the restore and the refusals, over made-up `/sys` and `/proc` files. On the virtual machine it was built on, whose CPUs offer no governor or turbo, a batch was refused with and without `stress-ng`, and a smoke run ended by SIGINT, SIGTERM or SIGKILL left no process behind. The checks on an idle machine (the preflight accepts it, and refuses it under `stress-ng`; the A/A check agrees) need the lab machine.
 
 ## Results file
 

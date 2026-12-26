@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use crate::Result;
 
 /// The programs a batch needs, and where Fedora packages them.
-const TOOLS: [(&str, &str); 11] = [
+const TOOLS: [(&str, &str); 13] = [
     ("cargo", "rustup"),
     ("rustc", "rustup"),
     ("git", "git"),
@@ -15,7 +15,9 @@ const TOOLS: [(&str, &str); 11] = [
     ("ethtool", "ethtool"),
     ("unshare", "util-linux"),
     ("nsenter", "util-linux"),
+    ("setpriv", "util-linux"),
     ("taskset", "util-linux"),
+    ("timeout", "coreutils"),
     ("sha256sum", "coreutils"),
 ];
 

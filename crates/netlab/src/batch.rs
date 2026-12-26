@@ -14,6 +14,10 @@ use crate::profile::{Profile, Workload, profiles};
 use crate::results::{BASELINE, CANDIDATE, CONTROL, Cell, Results, Run};
 use crate::revision::{Side, build};
 
+/// Runs per cell and side, the fewest a citable batch may have
+/// (docs/design/netlab.md, "Comparison and the regression rule").
+pub(crate) const REPETITIONS: u32 = 10;
+
 /// The time a run takes beyond its requests: replacing the path, starting the
 /// client, and letting the last packets drain.
 const RUN_OVERHEAD: Duration = Duration::from_millis(300);
@@ -148,6 +152,9 @@ pub(crate) fn run(options: &Options) -> Result<(Results, PathBuf)> {
     let mut results = Results::new(started_at, environment()?, sides);
     results.notes = notes;
     results.not_citable_because = refusals;
+    results
+        .not_citable_because
+        .extend(too_few_runs(options.repetitions));
     results.cells = measure_all(&lab, &cells, &programs, options.repetitions)?;
     let after = environment()?;
     results.discard_if_changed(&after);
@@ -166,6 +173,11 @@ pub(crate) fn run(options: &Options) -> Result<(Results, PathBuf)> {
         .unwrap_or_else(|| dir.join("results").join(format!("{started_at}.json")));
     fs::write(&out, serde_json::to_string_pretty(&results)?)?;
     Ok((results, out))
+}
+
+fn too_few_runs(repetitions: u32) -> Option<String> {
+    (repetitions < REPETITIONS)
+        .then(|| format!("{repetitions} runs per cell are fewer than {REPETITIONS}"))
 }
 
 /// Each side by its name in the results, with the program it runs.
@@ -242,7 +254,7 @@ fn measure(
 
 #[cfg(test)]
 mod tests {
-    use super::{duration_of, select};
+    use super::{duration_of, select, too_few_runs};
     use crate::profile::{Workload, profiles};
 
     #[test]
@@ -261,6 +273,15 @@ mod tests {
         assert_eq!(pick(&["lte", "lan"]).expect("two"), 2);
         let error = pick(&["lte", "moon"]).expect_err("refused").to_string();
         assert!(error.contains("no profile `moon`"), "{error}");
+    }
+
+    #[test]
+    fn a_batch_of_too_few_runs_is_not_citable() {
+        assert_eq!(
+            too_few_runs(9).as_deref(),
+            Some("9 runs per cell are fewer than 10")
+        );
+        assert_eq!(too_few_runs(10), None);
     }
 
     #[test]

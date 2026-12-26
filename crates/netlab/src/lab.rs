@@ -182,7 +182,9 @@ impl Lab {
         // An environment of its own: this shell's proxy settings would send
         // the requests elsewhere, and the system bus would tell the client
         // about the host's network rather than the lab's.
-        let printed = run(enter(&self.path, &self.client, "timeout")
+        // `setpriv` ends the client when this process dies, however it dies.
+        let printed = run(enter(&self.path, &self.client, "setpriv")
+            .args(["--pdeathsig", "TERM", "timeout"])
             .args(["--kill-after=5", &limit.as_secs().to_string()])
             .args(["taskset", "-c", &self.cores.client.to_string(), "env", "-i"])
             .arg(format!("SSL_CERT_FILE={}", self.ca.display()))
