@@ -158,17 +158,26 @@ reqwest has no timeout by default and no stall timeout ([discussion #1776](https
 | connect | 10 s | name resolution and the TCP connection, for each new connection | `TimeoutKind::Connect` |
 | TLS | 10 s | the TLS handshake, for each new `https` connection | `TimeoutKind::Tls` |
 | total | 30 s | the whole request, from `send` to the end of the response body | `TimeoutKind::Total` |
-| read stall | 30 s | the wait for the response head once a connection is ready (writing the request body included), and for each later body frame | `TimeoutKind::ReadStall` |
+| read stall | 30 s | a wait for the response with no progress: for its head once a connection is ready, and for each later body frame. Request body bytes the connection takes restart it; it does not run between the caller's reads | `TimeoutKind::ReadStall` |
+
+The read stall measures lack of progress, in both directions (`timeout::Stall`):
+
+- The clock starts when something waits: the request, for the head, or the caller, for a body frame that has not arrived. The time a caller spends on the frame before is its own.
+- Each piece of the request body the connection takes restarts it, before the head and after it. Over HTTP/1.1 that is a write to the connection, which carries one request at a time; over HTTP/2 it is the request's own bytes leaving h2, which the stream's flow control paces.
+- An upload whose source yields nothing makes no progress and fails as a stall, like one whose server stops reading.
+- Bytes the system's send buffer takes count as sent, so the clock for the response starts while the last of them may still be on their way.
 
 The total deadline also bounds connecting: when it falls before the connect or TLS timeout would, the request fails as `Total`. A duration too large to add to the clock is treated as about thirty years.
 
 ### Rationale
 
-These are the defaults #3 asks for. Ten seconds is far beyond a healthy connect or handshake on any path in scope, including satellite, so it fires only on a dead or blocked path; thirty seconds of total time and of silence bound a hung request without cutting off ordinary pages and API calls. Option 2 is the gap the scope names. Option 3 is an optimization, so it waits for netlab evidence; a caller with a long transfer raises `total_timeout`. The read stall is measured between body frames, not socket reads, so another stream's bytes on a shared HTTP/2 connection do not keep a stalled request alive.
+These are the defaults #3 asks for. Ten seconds is far beyond a healthy connect or handshake on any path in scope, including satellite, so it fires only on a dead or blocked path; thirty seconds of total time and of silence bound a hung request without cutting off ordinary pages and API calls. Option 2 is the gap the scope names. Option 3 is an optimization, so it waits for netlab evidence; a caller with a long transfer raises `total_timeout`. The read stall is measured on the request's own body bytes and frames, not on the socket, so another stream's bytes on a shared HTTP/2 connection do not keep a stalled request alive.
+
+The first version counted sending the body as waiting for the head, and started the clock at each frame's arrival. An upload that took longer than the timeout then failed while its bytes flowed, and raising the timeout for it gave up stall detection for every request of the client; a caller slow to come back for the next frame got a stall the server never had (#114). A source that yields nothing still counts, because the client cannot tell a slow source from one that waits for a server that is gone.
 
 ### Validated by
 
-`timeout::tests::defaults_are_the_documented_values`, and `crates/euripos/tests/timeouts.rs`: one loopback test per timeout at the point it bounds (connect against a listener whose accept queue is full, TLS against a server that never answers the ClientHello, read stall before the head and mid-body, total before the head and on a body that trickles without end), each with a 300 ms timeout and a 10 s bound on its own runtime.
+`timeout::tests::defaults_are_the_documented_values`, and `crates/euripos/tests/timeouts.rs`: one loopback test per timeout at the point it bounds (connect against a listener whose accept queue is full, TLS against a server that never answers the ClientHello, read stall before the head, mid-body and on an upload the server stops reading, total before the head and on a body that trickles without end), each with a 300 ms timeout and a 10 s bound on its own runtime. That progress is not a stall: `an_upload_that_progresses_outlives_the_read_stall_timeout`, `an_upload_that_progresses_keeps_the_wait_for_the_body_alive` and `a_caller_that_pauses_past_the_read_stall_timeout_gets_the_next_bytes` there, `client::tests::tls::an_h2_upload_stalls_only_when_its_own_stream_stops`, and `timeout::tests::*` for the clock itself.
 
 ## Baseline program
 

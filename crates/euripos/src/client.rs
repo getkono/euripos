@@ -382,15 +382,18 @@ impl ClientBuilder {
         self
     }
 
-    /// How long reading the response may wait while no bytes arrive: for
-    /// its head once a connection is ready, and for each later piece of its
-    /// body. Defaults to 30 seconds.
+    /// How long a request may go without progress while it waits for the
+    /// response: for its head once a connection is ready, and for each later
+    /// piece of its body. Defaults to 30 seconds.
     ///
-    /// The wait for the head includes writing the request body, so a request
-    /// whose body takes longer than this to send fails as
-    /// [`TimeoutKind::ReadStall`](crate::TimeoutKind::ReadStall) even when
-    /// [`total_timeout`](Self::total_timeout) allows more; a slow upload
-    /// raises both.
+    /// Sending the request body is progress: each piece of it the connection
+    /// takes starts the time again, so an upload may take longer than this
+    /// while it keeps moving. One that stops, because the server takes no
+    /// more or the body's source yields nothing, fails as
+    /// [`TimeoutKind::ReadStall`](crate::TimeoutKind::ReadStall). The time
+    /// the caller spends between reads of the response body is not counted.
+    /// [`total_timeout`](Self::total_timeout) bounds both, so a long upload
+    /// raises that one.
     pub fn read_stall_timeout(mut self, timeout: Duration) -> Self {
         self.timeouts.read_stall = timeout;
         self
@@ -794,6 +797,84 @@ mod tests {
                 .expect_err("every attempt is refused");
             assert_eq!(error.kind(), ErrorKind::Protocol);
             assert_eq!(requests.load(Ordering::SeqCst), 4);
+        }
+
+        /// Each upload on a shared HTTP/2 connection has its own stall
+        /// clock: one the server keeps reading completes however long it
+        /// takes, and does not keep one it stopped reading alive.
+        #[tokio::test]
+        async fn an_h2_upload_stalls_only_when_its_own_stream_stops() {
+            const STALL: Duration = Duration::from_millis(300);
+            let (acceptor, certificate) = acceptor(&[b"h2"]);
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let address = listener.local_addr().expect("address");
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let counter = accepted.clone();
+            tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let tls = acceptor.accept(tcp).await.expect("a TLS client");
+                    // Room on the connection for what the stopped stream
+                    // leaves unread, so only its own window is full.
+                    let mut connection = h2::server::Builder::new()
+                        .initial_connection_window_size(1 << 20)
+                        .handshake::<_, bytes::Bytes>(tls)
+                        .await
+                        .expect("HTTP/2");
+                    while let Some(Ok((request, mut respond))) = connection.accept().await {
+                        tokio::spawn(async move {
+                            let stops = request.uri().path() == "/stops";
+                            let mut body = request.into_body();
+                            while let Some(Ok(piece)) = body.data().await {
+                                if stops {
+                                    std::future::pending::<()>().await;
+                                }
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                                let _ = body.flow_control().release_capacity(piece.len());
+                            }
+                            respond
+                                .send_response(Response::new(()), false)
+                                .and_then(|mut body| body.send_data("hello".into(), true))
+                                .expect("answer");
+                        });
+                    }
+                }
+            });
+            let server = Server {
+                address,
+                certificate,
+                accepted,
+            };
+            let client = client_with(
+                &server,
+                Client::builder().no_proxy().read_stall_timeout(STALL),
+            );
+            // The connection both uploads then share.
+            assert_eq!(
+                get(&client, &server).await,
+                (Version::HTTP_2, "hello".into())
+            );
+            let upload = |path: &str| {
+                let request = Request::post(format!("https://localhost:{}{path}", address.port()))
+                    .body(vec![0; 768 << 10])
+                    .expect("request");
+                let sent = client.send(request);
+                let start = std::time::Instant::now();
+                async move { (sent.await, start.elapsed()) }
+            };
+            let ((progressing, took), (stopped, stalled_after)) =
+                tokio::join!(upload("/progresses"), upload("/stops"));
+            let response = progressing.expect("the upload completes");
+            assert_eq!(text(response.into_body()).await, "hello");
+            assert_eq!(
+                stopped.expect_err("the upload stalls").kind(),
+                ErrorKind::Timeout(crate::TimeoutKind::ReadStall)
+            );
+            assert!(
+                STALL <= stalled_after && stalled_after < took,
+                "stalled after {stalled_after:?}, the other took {took:?}"
+            );
+            assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
         }
 
         /// A body that streams may be partly consumed, so a refused request

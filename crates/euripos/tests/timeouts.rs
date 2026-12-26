@@ -192,6 +192,125 @@ async fn read_stall_timeout_fires_while_the_body_stops_arriving() {
     assert_timed_out(result, elapsed, TimeoutKind::ReadStall);
 }
 
+/// An in-memory upload far larger than the sockets' buffers, so that sending
+/// it waits for the server to read.
+const UPLOAD: usize = 32 << 20;
+
+/// Reads `count` bytes of an upload from `tcp` at a pace that makes the whole
+/// [`UPLOAD`] take over twice [`SHORT`], each pause far shorter than it.
+async fn read_slowly(tcp: &mut TcpStream, count: usize) {
+    let mut buf = vec![0; UPLOAD / 64];
+    let mut left = count;
+    while left > 0 {
+        let piece = left.min(buf.len());
+        tcp.read_exact(&mut buf[..piece]).await.expect("the upload");
+        left -= piece;
+        tokio::time::sleep(Duration::from_millis(12)).await;
+    }
+}
+
+/// Reads one request head from `tcp` and nothing after it.
+async fn read_only_head(tcp: &mut TcpStream) {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(tcp.read_u8().await.expect("read the request"));
+    }
+}
+
+async fn upload(client: &Client, address: SocketAddr) -> Result<Vec<u8>, Error> {
+    let request = Request::post(format!("http://{address}/"))
+        .body(Body::from(vec![0; UPLOAD]))
+        .expect("request");
+    read_to_end(client.send(request).await?.into_body()).await
+}
+
+#[tokio::test]
+async fn an_upload_that_progresses_outlives_the_read_stall_timeout() {
+    let address = server(|mut tcp| async move {
+        read_only_head(&mut tcp).await;
+        read_slowly(&mut tcp, UPLOAD).await;
+        let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello";
+        tcp.write_all(answer).await.expect("write");
+        hold(tcp).await;
+    })
+    .await;
+    let client = client(|builder| builder.read_stall_timeout(SHORT));
+    let (body, elapsed) = bounded(upload(&client, address)).await;
+    assert_eq!(body.expect("the upload completes"), b"hello");
+    assert!(elapsed > SHORT, "too quick to show anything: {elapsed:?}");
+}
+
+/// The head may come before the upload ends: the wait for the body after it
+/// is not a stall either while the upload progresses.
+#[tokio::test]
+async fn an_upload_that_progresses_keeps_the_wait_for_the_body_alive() {
+    let address = server(|mut tcp| async move {
+        read_only_head(&mut tcp).await;
+        let head = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n";
+        tcp.write_all(head).await.expect("write");
+        read_slowly(&mut tcp, UPLOAD).await;
+        tcp.write_all(b"hello").await.expect("write");
+        hold(tcp).await;
+    })
+    .await;
+    let client = client(|builder| builder.read_stall_timeout(SHORT));
+    let (body, elapsed) = bounded(upload(&client, address)).await;
+    assert_eq!(body.expect("the upload completes"), b"hello");
+    assert!(elapsed > SHORT, "too quick to show anything: {elapsed:?}");
+}
+
+#[tokio::test]
+async fn read_stall_timeout_fires_when_an_upload_stops_progressing() {
+    let address = server(|mut tcp| async move {
+        read_only_head(&mut tcp).await;
+        read_slowly(&mut tcp, UPLOAD / 4).await;
+        // Open, and never read again.
+        std::future::pending::<()>().await;
+        drop(tcp);
+    })
+    .await;
+    let client = client(|builder| builder.read_stall_timeout(SHORT));
+    let (result, elapsed) = bounded(upload(&client, address)).await;
+    assert_timed_out(result, elapsed, TimeoutKind::ReadStall);
+}
+
+/// The clock runs while the caller waits for a piece, not while it works on
+/// the one before.
+#[tokio::test]
+async fn a_caller_that_pauses_past_the_read_stall_timeout_gets_the_next_bytes() {
+    let resumed = std::sync::Arc::new(tokio::sync::Notify::new());
+    let reading = resumed.clone();
+    let address = server(move |mut tcp| {
+        let reading = reading.clone();
+        async move {
+            read_head(&mut tcp).await;
+            let partial = b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nfirst";
+            tcp.write_all(partial).await.expect("write");
+            reading.notified().await;
+            // Long enough for the caller to be waiting when it arrives.
+            tokio::time::sleep(SHORT / 6).await;
+            tcp.write_all(b"after").await.expect("write");
+            hold(tcp).await;
+        }
+    })
+    .await;
+    let client = client(|builder| builder.read_stall_timeout(SHORT));
+    let (rest, _) = bounded(async {
+        let mut body = get(&client, format!("http://{address}/"))
+            .await
+            .expect("the head arrives")
+            .into_body();
+        assert_eq!(body.chunk().await.expect("a piece").expect("data"), "first");
+        tokio::time::pause();
+        tokio::time::advance(SHORT * 3).await;
+        tokio::time::resume();
+        resumed.notify_one();
+        body.chunk().await
+    })
+    .await;
+    assert_eq!(rest.expect("no stall").expect("data"), "after");
+}
+
 #[tokio::test]
 async fn a_connection_whose_request_timed_out_before_its_head_is_not_reused() {
     let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
