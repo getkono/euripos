@@ -71,6 +71,7 @@ mod tests {
     use std::ptr;
 
     use super::{euripos_verify_free, euripos_verify_run};
+    use crate::server::serve_ok;
 
     unsafe extern "C" fn record(context: *mut c_void, instruction: *const c_char) {
         // SAFETY: `context` is the test's vector, and `instruction` a C
@@ -87,12 +88,18 @@ mod tests {
     #[test]
     fn a_scenario_runs_through_the_c_entry_point() {
         let mut told: Vec<CString> = Vec::new();
-        // SAFETY: C string literals, a callback that takes the vector, and
+        let settings = serde_json::json!({
+            "device": "a phone",
+            "origin": serve_ok(),
+            "step_timeout_secs": 0,
+        });
+        let settings = CString::new(settings.to_string()).expect("no NUL");
+        // SAFETY: C strings that outlive the call, a callback that takes the vector, and
         // the report freed once after its last use.
         let report: serde_json::Value = unsafe {
             let report = euripos_verify_run(
                 c"suspend-resume".as_ptr(),
-                cr#"{"step_timeout_secs":0,"device":"a phone"}"#.as_ptr(),
+                settings.as_ptr(),
                 Some(record),
                 ptr::from_mut(&mut told).cast(),
             );
@@ -104,6 +111,6 @@ mod tests {
         assert_eq!(report["scenario"], "suspend-resume");
         assert_eq!(report["device"], "a phone");
         assert_eq!(report["outcome"], "failed");
-        assert_eq!(told.len(), 1);
+        assert!(told[0].to_bytes().starts_with(b"Suspend"), "{told:?}");
     }
 }

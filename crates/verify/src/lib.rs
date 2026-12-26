@@ -123,7 +123,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeSet;
 
-    use super::{ALL, Outcome, Settings, run, run_json, scenario_names, scenarios};
+    use super::{ALL, Outcome, Settings, run, run_json, scenario_names, scenarios, server};
 
     #[test]
     fn check_names_are_unique_and_scenarios_contiguous() {
@@ -221,6 +221,7 @@ mod tests {
     #[test]
     fn an_instruction_nobody_follows_fails_its_check() {
         let settings = Settings {
+            origin: Some(server::serve_ok()),
             step_timeout_secs: 0,
             ..Settings::default()
         };
@@ -228,8 +229,11 @@ mod tests {
         let announce = |instruction: &str| told.borrow_mut().push(instruction.to_owned());
         let report = run("suspend-resume", &settings, Some(&announce));
         assert_eq!(report.outcome, Outcome::Failed, "{}", report.to_json());
+        let failed = report.checks.iter();
+        let failed = failed.filter(|check| check.outcome == Outcome::Failed);
         let told = told.into_inner();
-        assert_eq!(told.len(), 1);
+        // One, or two on Android, where the check of Doze runs too.
+        assert_eq!(told.len(), failed.count());
         assert!(told[0].contains("Suspend"), "{told:?}");
     }
 
