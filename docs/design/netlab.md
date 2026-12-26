@@ -147,7 +147,7 @@ Option 2 would make an optimization's merge depend on a stack euripos does not c
 
 ### Validated by
 
-#84 and #85: each reference produces a results file in #83's format, and #9's comparison table cites them. The Rust programs exist ("Rust reference programs"); `netlab run` does not take them as sides yet, so they have produced no results file.
+#84 and #85: each reference produces a results file in #83's format, and #9's comparison table cites them. The Rust programs exist ("Rust reference programs"); `netlab run` does not take them as sides yet (#152), so they have produced no results file.
 
 ## Rust reference programs
 
