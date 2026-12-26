@@ -703,6 +703,12 @@ mod tests {
         })
         .await
         .unwrap();
+        // The loop ends when either fails, so each is asked on its own.
+        stream.flush().await.unwrap_err();
+        tokio::time::timeout(BOUND, stream.shutdown())
+            .await
+            .unwrap()
+            .unwrap_err();
     }
 
     #[tokio::test]
