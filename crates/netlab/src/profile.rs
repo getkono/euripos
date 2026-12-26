@@ -65,11 +65,10 @@ impl Profile {
     /// The `tc` arguments of the qdisc that limits the rate in one direction,
     /// with a buffer of 100 ms at that rate.
     pub(crate) fn tbf(kbit: u32) -> String {
-        let bytes_per_ms = kbit / 8;
         format!(
             "rate {kbit}kbit burst {} limit {}",
-            bytes_per_ms.max(5_000),
-            (bytes_per_ms * 100).max(15_000)
+            (kbit / 8).max(5_000),
+            kbit * 100 / 8
         )
     }
 }
@@ -172,7 +171,7 @@ mod tests {
             Profile::tbf(20_000),
             "rate 20000kbit burst 5000 limit 250000"
         );
-        assert_eq!(Profile::tbf(750), "rate 750kbit burst 5000 limit 15000");
+        assert_eq!(Profile::tbf(750), "rate 750kbit burst 5000 limit 9375");
     }
 
     #[test]
