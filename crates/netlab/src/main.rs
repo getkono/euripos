@@ -1,0 +1,206 @@
+//! netlab: compares two revisions of the baseline client over fixed emulated
+//! paths, by the methodology of docs/design/netlab.md.
+//!
+//! ```text
+//! netlab run [--baseline REV] [--candidate REV | --aa] [--repetitions N]
+//!            [--profiles NAME,...] [--workloads NAME,...]
+//!            [--cores CLIENT,PATH,SERVER] [--out FILE] [--smoke]
+//! netlab compare BASELINE.json[:SIDE] CANDIDATE.json[:SIDE]
+//! ```
+//!
+//! It exits 0 when it produced what was asked, 1 when it refused, failed, or
+//! measured a batch that may not be cited, and 2 on a usage error. A smoke run
+//! is never citable, and exits 0 once it has run.
+
+#![expect(
+    clippy::format_push_string,
+    reason = "building a script or a report is not a hot path, and `+=` cannot fail"
+)]
+
+mod batch;
+mod command;
+mod guard;
+mod lab;
+mod machine;
+mod profile;
+mod results;
+mod revision;
+mod server;
+mod stats;
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use batch::Options;
+use machine::Cores;
+use results::{BASELINE, CANDIDATE, Results, compare_sides, verdict_line};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const USAGE: &str = "usage: netlab run [--baseline REV] [--candidate REV | --aa] [--repetitions N] \
+    [--profiles NAME,...] [--workloads NAME,...] [--cores CLIENT,PATH,SERVER] [--out FILE] [--smoke]\n\
+    \x20      netlab compare BASELINE.json[:SIDE] CANDIDATE.json[:SIDE]";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let done = match args[..] {
+        ["run", ref options @ ..] => match parse(options) {
+            Ok(options) => run(&options),
+            Err(error) => return usage(&error.to_string()),
+        },
+        ["compare", baseline, candidate] => compare(baseline, candidate),
+        // The two processes a batch starts for itself.
+        ["guard"] => guard::serve().map(|()| true),
+        ["server", address, ca] => match address.parse() {
+            Ok(address) => server::run(address, Path::new(ca)).map(|()| true),
+            Err(error) => return usage(&format!("{address}: {error}")),
+        },
+        _ => return usage("unknown command"),
+    };
+    match done {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("netlab: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn usage(error: &str) -> ExitCode {
+    eprintln!("netlab: {error}\n{USAGE}");
+    ExitCode::from(2)
+}
+
+fn parse(args: &[&str]) -> Result<Options> {
+    let mut options = Options {
+        baseline: "v0.1.0".into(),
+        candidate: Some("HEAD".into()),
+        repetitions: 10,
+        profiles: Vec::new(),
+        workloads: Vec::new(),
+        cores: None,
+        smoke: false,
+        out: None,
+    };
+    let list = |value: &str| value.split(',').map(str::to_owned).collect();
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        match *flag {
+            "--smoke" => options.smoke = true,
+            "--aa" => options.candidate = None,
+            _ => {
+                let value = *args.next().ok_or(format!("{flag} needs a value"))?;
+                match *flag {
+                    "--baseline" => options.baseline = value.into(),
+                    "--candidate" => options.candidate = Some(value.into()),
+                    "--repetitions" => options.repetitions = value.parse()?,
+                    "--profiles" => options.profiles = list(value),
+                    "--workloads" => options.workloads = list(value),
+                    "--cores" => options.cores = Some(Cores::parse(value)?),
+                    "--out" => options.out = Some(value.into()),
+                    _ => return Err(format!("unknown option `{flag}`").into()),
+                }
+            }
+        }
+    }
+    if options.repetitions == 0 {
+        return Err("--repetitions must be at least 1".into());
+    }
+    Ok(options)
+}
+
+/// Whether the batch did what was asked: it is citable, or is a smoke run.
+fn run(options: &Options) -> Result<bool> {
+    let (results, path) = batch::run(options)?;
+    println!("{}\nResults: {}", results.report(), path.display());
+    Ok(results.citable || options.smoke)
+}
+
+fn compare(baseline: &str, candidate: &str) -> Result<bool> {
+    let (baseline_path, baseline_side) = split_side(baseline, BASELINE);
+    let (candidate_path, candidate_side) = split_side(candidate, CANDIDATE);
+    let baseline = Results::load(&baseline_path)?;
+    let candidate = Results::load(&candidate_path)?;
+    let comparison = compare_sides((&baseline, baseline_side), (&candidate, candidate_side))?;
+    let mut reasons = Vec::new();
+    for (path, results) in [(&baseline_path, &baseline), (&candidate_path, &candidate)] {
+        for reason in &results.not_citable_because {
+            let reason = format!("{}: {reason}", path.display());
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+    }
+    if baseline.started_at != candidate.started_at {
+        reasons.push(
+            "the two sides are from different batches, so their runs were not interleaved".into(),
+        );
+    }
+    println!(
+        "{}\n{}",
+        verdict_line(reasons.is_empty(), &reasons),
+        comparison.report(
+            &baseline.sides[baseline_side],
+            &candidate.sides[candidate_side]
+        )
+    );
+    Ok(true)
+}
+
+/// Splits `FILE:SIDE`; `side` where none is named.
+fn split_side<'a>(argument: &'a str, side: &'a str) -> (PathBuf, &'a str) {
+    match argument.rsplit_once(".json:") {
+        Some((file, side)) => (format!("{file}.json").into(), side),
+        None => (argument.into(), side),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{parse, split_side};
+
+    #[test]
+    fn defaults_compare_the_baseline_with_head() {
+        let options = parse(&[]).expect("defaults");
+        assert_eq!(
+            (options.baseline.as_str(), options.candidate.as_deref()),
+            ("v0.1.0", Some("HEAD"))
+        );
+        assert_eq!((options.repetitions, options.smoke), (10, false));
+    }
+
+    #[test]
+    fn options_are_read_and_bad_ones_refused() {
+        let line = "--aa --baseline x --repetitions 3 --profiles lan,lte --cores 1,2,3 --smoke";
+        let options = parse(&line.split(' ').collect::<Vec<_>>()).expect("options");
+        assert_eq!(
+            (options.candidate, options.repetitions, options.smoke),
+            (None, 3, true)
+        );
+        assert_eq!(options.profiles, ["lan", "lte"]);
+        for bad in [
+            &["--repetitions", "0"][..],
+            &["--cores", "1"],
+            &["--profiles"],
+            &["--fast", "1"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_side_may_follow_the_file() {
+        assert_eq!(
+            split_side("d/x.json:control", "a"),
+            (Path::new("d/x.json").into(), "control")
+        );
+        assert_eq!(
+            split_side("d/x.json", "a"),
+            (Path::new("d/x.json").into(), "a")
+        );
+    }
+}
