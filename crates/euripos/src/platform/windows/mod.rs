@@ -96,10 +96,8 @@ impl Source for WindowsSource {
             .map_or(InterfaceKind::Unknown, |route| {
                 interface_kind(route.interface)
             });
-        let network = (v4.is_some() || v6.is_some())
-            .then(|| NetworkId::from_key(&(v4.as_ref().map(key), v6.as_ref().map(key))));
         NetworkFacts {
-            network,
+            network: identify(v4.as_ref(), v6.as_ref()),
             interface,
             metering,
             constraint,
@@ -195,6 +193,16 @@ fn from_sockaddr(address: &SOCKADDR_INET) -> Option<IpAddr> {
     }
 }
 
+/// The identity of the network the routes to the internet leave through:
+/// that of the IPv4 route, or of the IPv6 route where IPv4 has none.
+///
+/// IPv6 that arrives, goes or is renumbered beside an unchanged IPv4 route
+/// is therefore the same network (docs/design/network-context.md, "Network
+/// identity").
+fn identify(v4: Option<&Route>, v6: Option<&Route>) -> Option<NetworkId> {
+    v4.or(v6).map(|route| NetworkId::from_key(&key(route)))
+}
+
 /// What identifies the network a route leaves through, as on Linux: the
 /// interface, the next hop and the source address, an IPv6 source by its
 /// /64 prefix only, so a rotated temporary address keeps the network.
@@ -283,7 +291,7 @@ mod tests {
     };
 
     use super::{
-        Cost, PROBE_V4, PROBE_V6, Route, best_route, classify, cost, from_sockaddr, key,
+        Cost, PROBE_V4, PROBE_V6, Route, best_route, classify, cost, from_sockaddr, identify, key,
         network_source, to_sockaddr,
     };
     use crate::monitor::Source;
@@ -365,6 +373,35 @@ mod tests {
         let home = key(&route([192, 0, 2, 1], [192, 0, 2, 7]));
         assert_ne!(home, key(&route([192, 0, 2, 1], [192, 0, 2, 8])));
         assert_ne!(home, key(&route([192, 0, 2, 254], [192, 0, 2, 7])));
+    }
+
+    #[test]
+    fn ipv6_names_the_network_only_where_ipv4_has_no_route() {
+        let v4 = |gateway: [u8; 4]| Route {
+            interface: 2,
+            gateway: Some(IpAddr::V4(Ipv4Addr::from(gateway))),
+            source: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
+        };
+        let v6 = |source: &str| Route {
+            interface: 2,
+            gateway: Some("fe80::1".parse().unwrap()),
+            source: Some(source.parse().unwrap()),
+        };
+        let (home, moved) = (v4([192, 0, 2, 1]), v4([192, 0, 2, 254]));
+        let (first, renumbered) = (v6("2001:db8:1:2::1"), v6("2001:db8:1:3::1"));
+
+        let network = identify(Some(&home), None);
+        assert!(network.is_some());
+        assert_eq!(identify(Some(&home), Some(&first)), network);
+        assert_eq!(identify(Some(&home), Some(&renumbered)), network);
+        assert_ne!(identify(Some(&moved), Some(&first)), network);
+
+        assert_ne!(identify(None, Some(&first)), network);
+        assert_ne!(
+            identify(None, Some(&first)),
+            identify(None, Some(&renumbered))
+        );
+        assert_eq!(identify(None, None), None);
     }
 
     #[test]

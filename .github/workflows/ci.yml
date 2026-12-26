@@ -39,6 +39,9 @@ jobs:
           install_args: cargo-binstall cargo-deny cargo:cargo-public-api cargo:cargo-ndk
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Ubuntu denies unprivileged user namespaces, which the network
+      # namespace tests run in; they fail without one under CI.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # A session bus for the D-Bus tests, which fail without one under CI.
       - run: dbus-run-session -- mise run check
 
@@ -161,6 +164,10 @@ jobs:
           install: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Ubuntu denies unprivileged user namespaces, which the network
+      # namespace tests run in; they fail without one under CI.
+      - if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: ${{ matrix.session }} mise run test
 
   # Device build, and the unit tests run on a booted simulator.
