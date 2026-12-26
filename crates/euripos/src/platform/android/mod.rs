@@ -318,7 +318,7 @@ pub(crate) fn platform_verifier() -> Result<(), &'static str> {
 ///
 /// rustls-platform-verifier takes no extra roots on Android, whose trust
 /// manager has no way to add one, so [`ExtraRoots`] verifies against them what
-/// the platform finds no issuer for.
+/// the platform reports as `UnknownIssuer`.
 pub(crate) fn server_verifier(
     extra: Vec<CertificateDer<'static>>,
     provider: Arc<CryptoProvider>,

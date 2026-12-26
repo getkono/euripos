@@ -260,9 +260,13 @@ pub(crate) fn server_verifier(
 }
 
 /// Adds roots to a platform verifier that takes none, which is Android's: a
-/// certificate the platform finds no trusted issuer for is verified again
-/// against the extra roots alone. Anything else the platform says stands, so
-/// a certificate it rejects as expired or revoked stays rejected.
+/// certificate the platform reports as `UnknownIssuer` is verified again
+/// against the extra roots alone. Any other error of the platform stands.
+///
+/// On Android `UnknownIssuer` is every refusal of the platform's trust
+/// manager, not only a missing issuer: a pin mismatch and a Certificate
+/// Transparency failure arrive as the same error, so neither binds a chain an
+/// extra root vouches for.
 ///
 /// See docs/design/tls.md.
 #[cfg(any(test, target_os = "android"))]

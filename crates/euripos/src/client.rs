@@ -261,8 +261,11 @@ impl ClientBuilder {
     /// other and themselves: the last call wins.
     ///
     /// Android has no way to add a root to its own check. There, the client
-    /// itself checks against `roots` a certificate the platform finds no
-    /// trusted issuer for, and an app that has not given `ndk-context` its
+    /// itself checks against `roots` a certificate the platform does not
+    /// trust. The platform does not say why it does not, so the certificate
+    /// pins of the app's network security configuration and Android's
+    /// Certificate Transparency rules do not bind a certificate one of
+    /// `roots` vouches for. An app that has not given `ndk-context` its
     /// `Context` fails every `https` request, as it does without this
     /// setting.
     pub fn extra_root_certificates(mut self, roots: impl IntoIterator<Item = Certificate>) -> Self {

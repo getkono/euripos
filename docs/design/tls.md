@@ -11,9 +11,10 @@ A server inside a company, or a test environment, has a certificate from a priva
 ### Constraints
 
 - Platform-agnostic API: no `cfg` on a public item, and no rustls type in a signature, since rustls's major version would become part of the API.
-- rustls with the platform verifier on every platform (scope, "Platform integration").
+- rustls with the platform verifier on every platform (scope, "Platform integration"), and one implementation of a concern per platform (Principle 2).
 - `ClientBuilder::build` cannot fail (api.md, "Client and builder").
-- rustls-platform-verifier takes extra roots (`Verifier::new_with_extra_roots`) everywhere except on Android, whose platform verifier has no way to add one.
+- rustls-platform-verifier takes extra roots (`Verifier::new_with_extra_roots`) everywhere except on Android, whose platform verifier has no way to add one. On no platform can it leave the platform's roots out.
+- On Android it reports every refusal of the platform's trust manager as `UnknownIssuer`, whatever the reason ([android.md](android.md), "Platform verifier").
 
 ### Alternatives
 
@@ -25,7 +26,7 @@ For the API:
 
 For added roots on Android:
 
-- (a) Ask the platform first, and verify against the added roots alone what the platform finds no trusted issuer for.
+- (a) Ask the platform first, and verify against the added roots alone what the platform reports as `UnknownIssuer`.
 - (b) Fail as `ErrorKind::Tls`, and send the app to its network security configuration.
 - (c) Ignore the added roots.
 
@@ -46,13 +47,15 @@ With only the given roots, rustls's WebPKI verifier checks the chain on every pl
 
 An opaque type leaves rustls free to change version under the API, which options 2 and 3 do not; option 3 also lets a caller drop the ALPN and provider the client depends on. Two named methods say at the call site whether the platform still counts, which a flag beside one method would not. Checking the certificate when it is read keeps `build` infallible and reports a bad file where it was opened.
 
-On Android, (c) would accept a setting and not honour it, and (b) would make one public method fail on one platform. (a) gives the caller the same answer as elsewhere. It adds trust only where the platform had no opinion of the issuer, and it is what rustls-platform-verifier itself does on Windows, where a second chain engine holds the extra roots. (e) would be one path for all, but it relies on the platform saying "unknown issuer" exactly; Apple's and Windows's verifiers report some untrusted chains as other errors, and theirs take extra roots directly.
+On Android, (c) would accept a setting and not honour it, and (b) would make one public method fail on one platform. (a) makes it work there, and it is what rustls-platform-verifier itself does on Windows, where a second chain engine holds the extra roots. Its cost is that an added root also overrides the trust manager's other refusals, pins and Certificate Transparency among them, for the chains that root vouches for: the verifier does not pass on the reason, so the client cannot tell them apart. The caller named that root as trusted, no other chain is affected, and `extra_root_certificates` documents it. (e) would be one path for all, but it relies on the platform reporting every untrusted chain as `UnknownIssuer`; Apple's and Windows's verifiers report some as other errors, and theirs take extra roots directly.
+
+Checking against roots the caller gave is not a second implementation of platform trust, so Principle 2 asks for no ADR. The platform verifier stays the only thing that answers whether the platform trusts a server, on every platform and in every client that does not replace the roots. The WebPKI verifier answers another question, whether a root the caller named vouches for the server, and runs only where the platform verifier cannot be asked it: for added roots on Android, and for replaced roots everywhere. Each question has one implementation per platform. Nor is it a departure from scope: a client with no root settings verifies as scope's table says, the settings are reqwest parity, which Principle 3 admits with a design section, and #120 asks for roots that replace the platform's.
 
 A certificate that only an added root vouches for is not checked for revocation by the client on Android or Linux; a private CA that needs revocation has to use short-lived certificates there. The same holds for `only_root_certificates` on every platform.
 
 ### Validated by
 
-`crates/euripos/tests/tls.rs`: `a_private_ca_is_trusted_only_once_its_root_is_given`, `an_extra_root_is_trusted_beside_the_platforms`, `the_last_choice_of_roots_wins`, and on Linux `extra_roots_keep_the_platforms_and_only_roots_drop_them`, where the platform's roots are set for the test. `an_https_request_goes_through_a_tunnel_opened_with_the_credentials` in `crates/euripos/tests/proxy/connect.rs` covers a private root through a proxy. `platform::tests::an_extra_root_*` cover the Android composition with a stand-in for the platform; against a device's own trust store it is unverified until #55.
+`crates/euripos/tests/tls.rs`: `a_private_ca_is_trusted_only_once_its_root_is_given`, `an_extra_root_is_trusted_beside_the_platforms`, `the_last_choice_of_roots_wins`, and on Linux `extra_roots_keep_the_platforms_and_only_roots_drop_them`, where the platform's roots are set for the test. `an_https_request_goes_through_a_tunnel_opened_with_the_credentials` in `crates/euripos/tests/proxy/connect.rs` covers a private root through a proxy. `platform::tests::an_extra_root_*` cover the Android composition with a stand-in for the platform, handshakes over TLS 1.2 and 1.3 included; against Android's own trust store it is unverified until #166, which adds the scenarios to the app of #133.
 
 ## Client certificate
 
