@@ -41,9 +41,11 @@ A difference between two results means something only if the two runs differed i
 | Workload | `download`, `small`, `upload`, and a long poll as a late-answering download ([baseline.md](../baseline.md)) |
 | Network facts | interface kind, metering, constraint, set through the platform's own source (NetworkManager on Linux), never through a test-only hook |
 
-**Controlled variables**, held fixed within a comparison and written to the environment record: CPU model and core count; frequency governor; turbo and SMT state; the cores the client, server and path namespaces are pinned to, and IRQ affinity; kernel version; NIC offloads (GSO, GRO, TSO) inside the namespaces; the qdisc layout, with delay and jitter in a different qdisc from rate (#5, Notes); rustc version; the `Cargo.lock` hash of each client built; build profile (`--release`); the test server's implementation, version, certificate and TLS session-ticket setting; the workload arguments (`--requests`, `--concurrency`, `--upload-bytes`).
+**Controlled variables**, held fixed within a comparison and written to the environment record: CPU model and core count; frequency governor; turbo and SMT state; the cores the client, server and path namespaces are pinned to, and IRQ affinity; kernel version; NIC offloads (GSO, GRO, TSO) inside the namespaces; the qdisc layout, with delay and jitter in a different qdisc from rate (#5, Notes); the TCP congestion control; rustc version; build profile (`--release`); the test server's implementation, version, certificate and TLS session-ticket setting; the workload arguments (`--requests`, `--concurrency`, `--upload-bytes`).
 
-**Measured variables**: the fields `examples/baseline.rs` prints (`completed`, `failed`, `errors`, `bytes_sent`, `bytes_received`, `elapsed_ms`, and the `p50`, `p90`, `p99` and `max` of `head_ms` and `complete_ms`), plus timer wakeups and bytes on the wire measured outside the client. Every reference client prints the same schema (#84, #85).
+The `Cargo.lock` hash of each client built is recorded with its side and is not a controlled variable: a client is built with the lockfile of its own revision, which is part of what the revision pair varies. The report says when the two differ.
+
+**Measured variables**: the fields `examples/baseline.rs` prints (`completed`, `failed`, `errors`, `bytes_sent`, `bytes_received`, `elapsed_ms`, and the `p50`, `p90`, `p99` and `max` of `head_ms` and `complete_ms`), plus timer wakeups and bytes on the wire measured outside the client. #83's harness reads bytes on the wire from the client interface's counters; it does not measure timer wakeups, which #5 lists. Every reference client prints the same schema (#84, #85).
 
 ### Rationale
 
@@ -99,11 +101,11 @@ Other load on the lab machine (a build, a browser, a cron job, thermal throttlin
 
 ### Choice
 
-1. *Initial values:* the preflight requires the `performance` governor on the pinned cores, turbo off, and at least 95% idle CPU over a 10-second sample with the lab's own processes stopped. A batch is discarded if any thermal-throttle counter of the pinned cores rises during it. A discarded batch is reported, never silently rerun.
+1. *Initial values:* the preflight requires the `performance` governor on the pinned cores, turbo off, at least 95% idle CPU on every core over a 10-second sample with the lab's own processes stopped, and no more than half a core of work on the whole machine in that sample. It refuses a virtual machine, whose host cannot be seen. A batch is discarded if any thermal-throttle counter of the pinned cores rises during it. A discarded batch is reported, never silently rerun. Where the kernel exposes no throttle counter (AMD), the results say that throttling is unknown.
 
 ### Rationale
 
-An unattended check makes the condition reproducible and records why a batch was thrown away. Option 2 cannot be verified after the fact.
+An unattended check makes the condition reproducible and records why a batch was thrown away. Option 2 cannot be verified after the fact. The idle share is per core because a share over the whole machine does not see one busy core among many: a loaded core of 32 leaves the machine 97% idle. The limit on the total catches the same load when the scheduler moves it between cores.
 
 ### Validated by
 
@@ -146,3 +148,140 @@ Option 2 would make an optimization's merge depend on a stack euripos does not c
 ### Validated by
 
 #84 and #85: each reference produces a results file in #83's format, and #9's comparison table cites them.
+
+## Fixed profiles and workloads
+
+### Problem
+
+A comparison needs paths that are the same in every batch, and workloads long enough to time on the fastest path and short enough to repeat on the slowest.
+
+### Constraints
+
+- Delay and jitter in a different qdisc from the rate (#5, Notes).
+- The workloads and arguments of `examples/baseline.rs`, which `v0.1.0` already fixes.
+- Both sides of a comparison meet the same path.
+
+### Alternatives
+
+1. netem for delay, loss and jitter, with jitter as delivery slots (`slot`), and a `tbf` child for the rate.
+2. The same, with jitter as netem's `delay TIME JITTER`.
+3. One netem qdisc for everything.
+
+### Choice
+
+1. Each direction of the path has that qdisc tree, with a buffer of 100 ms at the profile's rate. A packet waits up to the jitter for its slot, in each direction, so the round trip is the RTT plus zero to two jitters.
+
+| Profile | RTT | Jitter | Loss, each direction | Down | Up | Requests of `download` and `upload` |
+|---|---|---|---|---|---|---|
+| `lan` | 1 ms | none | none | 1 Gbit/s | 1 Gbit/s | 50 |
+| `broadband` | 20 ms | none | none | 100 Mbit/s | 20 Mbit/s | 10 |
+| `wifi` | 30 ms | 4 ms | 0.5% | 50 Mbit/s | 20 Mbit/s | 5 |
+| `lte` | 60 ms | 10 ms | 0.1% | 20 Mbit/s | 8 Mbit/s | 5 |
+| `weak-cellular` | 200 ms | 30 ms | 2% | 1.5 Mbit/s | 750 kbit/s | 2 |
+
+| Workload | What it runs |
+|---|---|
+| `download` | GETs of 1 MiB, one after another |
+| `small` | 100 GETs of 4 KiB, 8 at a time |
+| `upload` | POSTs of 256 KiB, one after another |
+| `long-poll` | 2 GETs answered after 1 s |
+
+All are HTTPS; the server offers HTTP/2 and HTTP/1.1, and the client picks HTTP/2. HTTP/1.1 is not measured yet.
+
+The queues are emptied before each run, and netem's loss is seeded with the number of the repetition, so both sides of one repetition draw from the same loss sequence. Slots are not seeded. The kernel's per-destination TCP metrics are off, so a run inherits nothing from the one before it. Offloads are off, so netem delays and drops packets and not batches of them.
+
+### Rationale
+
+On a 60 ms, 20 Mbit/s path, a 2 MB TCP download over option 2 with 5 ms of jitter was reordered 448 times by the kernel's `TCPSACKReorder` counter, and over option 1 with 10 ms slots twice. Wi-Fi and cellular links deliver in order, so option 2 would measure loss recovery that no phone runs. Option 3 is what #5 rules out.
+
+The profiles are round figures for a kind of path, not measurements of one; #5's replayed traces are.
+
+### Validated by
+
+`crates/netlab`'s unit tests hold the `tc` arguments; `mise run netlab:smoke` runs two profiles end to end.
+
+## Harness
+
+### Problem
+
+A batch needs network namespaces, pinned cores and CPU settings that only root may change, and has to leave the machine as it found it.
+
+### Constraints
+
+- One command does everything (#83): it checks the tools, sets the governor and turbo and restores them on exit, runs the A/A check and the batch, and writes the results file.
+- The harness is built and tested in a virtual machine, where it must not produce a result anyone can cite.
+- No CI job: hosted runners are not quiet machines.
+
+### Alternatives
+
+1. An unpublished workspace crate that runs unprivileged, with one helper process under `sudo`.
+2. The same crate, run whole as root.
+3. Shell scripts over `ip netns`.
+
+### Choice
+
+1. `crates/netlab`, which does not depend on `euripos`: it exports each revision with `git archive` and builds the baseline program there, with that revision's lockfile and this checkout's toolchain.
+
+- **Namespaces.** Client, path and server are network namespaces inside a user namespace, held open by processes that end with the harness, as the client and the server do. Nothing is left behind however it ends, and no root is needed.
+- **The root helper** sets the governor and turbo, and has each interface's packets processed on the core of the role that receives them (RPS), so the path's work is not done on the client's core. It restores the CPU settings when its standard input closes, which happens however the harness ends. It ignores the signals Ctrl-C and a closed terminal send.
+- **Cores.** One physical core per role, the fastest there are, leaving out the one holding CPU 0 where there are more than three. `--cores` overrides it. The client therefore runs on one core.
+- **Interrupts.** The default IRQ affinity is recorded and not changed. The lab's packets cross no hardware interface.
+- **A/A in the same batch.** The baseline runs twice, as `a` and as `control`, interleaved with the candidate `b` (a, control, b, a, control, b, …). A batch whose control differs from its baseline is not citable. This costs half as much again as the A/B runs alone, where a separate A/A batch costs as much again and checks a different hour.
+- **Smoke runs** (`--smoke`) go ahead on a machine the preflight refuses, list its refusals, and are never citable. They use the root helper only where `sudo` needs no password. A batch with fewer than 10 runs per cell is not citable either.
+
+### Rationale
+
+Option 2 runs two revisions of a client as root for no gain, and leaves root-owned files in the checkout. Option 3 leaves namespaces and a changed governor behind when it is killed, and puts the statistic in a second language. A restore through a second `sudo` at the end of a batch could need a password nobody is there to type.
+
+### Validated by
+
+Unit tests of the preflight, the restore and the refusals, over made-up `/sys` and `/proc` files. On the virtual machine it was built on, whose CPUs offer no governor or turbo, a batch was refused with and without `stress-ng`, and a smoke run ended by SIGINT, SIGTERM or SIGKILL left no process behind. The checks on an idle machine (the preflight accepts it, and refuses it under `stress-ng`; the A/A check agrees) need the lab machine.
+
+## Results file
+
+### Problem
+
+An `evidence-gated` issue cites a result, and a reader has to be able to check what was measured and under what conditions.
+
+### Constraints
+
+- The environment record and the refusal rule of "Variables".
+- The reference clients (#84, #85) produce the same file.
+
+### Alternatives
+
+1. One JSON file per batch, with every run as the client printed it and the comparisons made from them.
+2. The comparisons alone.
+
+### Choice
+
+1. `target/netlab/results/<start time>.json`:
+
+| Field | Holds |
+|---|---|
+| `format` | `1`; another version is refused |
+| `started_at` | Unix time in seconds |
+| `citable`, `not_citable_because` | whether it may be cited, and each reason it may not |
+| `notes` | facts that do not disqualify it |
+| `environment` | the controlled variables, by name |
+| `sides` | for `a`, `control` and `b`: the revision, its commit and its `Cargo.lock` hash |
+| `cells` | per profile and workload: the profile, the client's arguments, and each side's runs, the client's object beside its bytes on the wire |
+| `comparisons` | `control` and `b` against `a`: per cell and metric, the medians, their difference, its interval and the verdict |
+
+`netlab compare FILE[:SIDE] FILE[:SIDE]` compares two sides, of one file or of two. It refuses sides whose environments or cells differ and names what differs. Sides of two batches were not interleaved, so their comparison is not citable. A metric some run did not measure (no request completed) is reported as not measured.
+
+### Rationale
+
+With the runs in the file, a comparison can be made again when the rule changes. The bootstrap is seeded, so the same file always gives the same report.
+
+### Validated by
+
+`crates/netlab`'s unit tests of the comparison and its refusals.
+
+## Running a batch
+
+On the lab machine, after a reboot, with nothing else running:
+
+1. `mise run netlab` compares `v0.1.0` with `HEAD` on every profile and workload. It says how long that takes before it starts, and what is missing if a tool is. `sudo` asks for a password once.
+2. Options go after the task name: `--baseline REV`, `--candidate REV`, `--aa` (no candidate), `--repetitions N`, `--profiles` and `--workloads` with comma-separated names, `--cores CLIENT,PATH,SERVER`, `--out FILE`.
+3. It prints the report as Markdown and exits 0 only when the batch is citable. Attach the results file to the issue that cites it.

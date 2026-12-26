@@ -223,6 +223,16 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 fi
 '''
 
+# Not a CI job: hosted runners are not quiet machines (docs/design/netlab.md).
+# Arguments after the task name go to `netlab run`.
+[tasks.netlab]
+description = "Compare two revisions over emulated paths on a quiet Linux machine (default: v0.1.0 and HEAD)"
+run = "cargo run --release --locked -p netlab -- run"
+
+[tasks."netlab:smoke"]
+description = "Run netlab briefly on any Linux machine; the result is not citable"
+run = "cargo run --release --locked -p netlab -- run --smoke --repetitions 2 --profiles lan,lte"
+
 [tasks."test:ios-sim"]
 description = "Run the test binaries on a booted iOS simulator (macOS only)"
 shell = "bash -c"

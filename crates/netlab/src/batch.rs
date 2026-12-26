@@ -1,0 +1,346 @@
+//! One batch: preflight, the interleaved runs, and the results file.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::Result;
+use crate::command::{check_tools, output};
+use crate::guard::Guard;
+use crate::lab::{Lab, ORIGIN};
+use crate::machine::{Cores, IDLE_SAMPLE, Machine};
+use crate::profile::{Profile, Workload, profiles};
+use crate::results::{BASELINE, CANDIDATE, CONTROL, Cell, Results, Run};
+use crate::revision::{Side, build};
+
+/// Runs per cell and side, the fewest a citable batch may have
+/// (docs/design/netlab.md, "Comparison and the regression rule").
+pub(crate) const REPETITIONS: u32 = 10;
+
+/// The time a run takes beyond its requests: replacing the path, starting the
+/// client, and letting the last packets drain.
+const RUN_OVERHEAD: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Options {
+    pub(crate) baseline: String,
+    /// The revision under test; none for an A/A check alone.
+    pub(crate) candidate: Option<String>,
+    /// Runs per cell and side after the discarded warm-up.
+    pub(crate) repetitions: u32,
+    pub(crate) profiles: Vec<String>,
+    pub(crate) workloads: Vec<String>,
+    pub(crate) cores: Option<Cores>,
+    /// Run on a machine the preflight refuses, for a result nobody may cite.
+    pub(crate) smoke: bool,
+    pub(crate) out: Option<PathBuf>,
+}
+
+/// The entries of `all` whose names are in `names`, or all of them when there
+/// are no names.
+fn select<T>(
+    what: &str,
+    all: Vec<T>,
+    name: impl Fn(&T) -> String,
+    names: &[String],
+) -> Result<Vec<T>> {
+    let known: Vec<String> = all.iter().map(&name).collect();
+    if let Some(unknown) = names.iter().find(|name| !known.contains(name)) {
+        return Err(format!("no {what} `{unknown}`; there are {}", known.join(", ")).into());
+    }
+    Ok(all
+        .into_iter()
+        .filter(|entry| names.is_empty() || names.contains(&name(entry)))
+        .collect())
+}
+
+fn duration_of(cells: &[(Profile, Workload)], runs: u32) -> Duration {
+    let once: Duration = cells
+        .iter()
+        .map(|(profile, workload)| workload.expected(profile) + drain(profile) + RUN_OVERHEAD)
+        .sum();
+    once * runs
+}
+
+/// Long enough for the last packets of a run to cross, so they do not count
+/// towards the next.
+fn drain(profile: &Profile) -> Duration {
+    Duration::from_millis(u64::from(2 * (profile.rtt_ms + profile.jitter_ms) + 20))
+}
+
+/// Runs a batch and returns its results and where they were written.
+pub(crate) fn run(options: &Options) -> Result<(Results, PathBuf)> {
+    let profiles = select(
+        "profile",
+        profiles(),
+        |profile| profile.name.clone(),
+        &options.profiles,
+    )?;
+    let workloads = select(
+        "workload",
+        Workload::ALL.to_vec(),
+        |workload| workload.name().into(),
+        &options.workloads,
+    )?;
+    check_tools(options.smoke)?;
+    if let Some(out) = &options.out {
+        check_writable(out)?;
+    }
+    let machine = Machine::host();
+    let cores = match options.cores {
+        Some(cores) => cores,
+        None => machine.choose_cores()?,
+    };
+    let root = PathBuf::from(output("git", &["rev-parse", "--show-toplevel"])?);
+    let dir = root.join("target/netlab");
+    fs::create_dir_all(dir.join("results"))?;
+
+    let (sides, programs) = build_sides(options, &root, &dir)?;
+
+    let mut notes = Vec::new();
+    // Declared before the lab, so the CPU settings outlast it.
+    let mut guard = match Guard::start(!options.smoke) {
+        Ok(guard) => Some(guard),
+        Err(error) if options.smoke => {
+            notes.push(format!(
+                "the CPU settings and packet steering were left alone: {error}"
+            ));
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    let cells: Vec<(Profile, Workload)> = profiles
+        .iter()
+        .flat_map(|profile| {
+            workloads
+                .iter()
+                .map(|workload| (profile.clone(), *workload))
+        })
+        .collect();
+    let sides_count = u32::try_from(programs.len())?;
+    let expected = duration_of(&cells, (options.repetitions + 1) * sides_count) + IDLE_SAMPLE;
+    eprintln!(
+        "netlab: {} cells, {} runs each of {} clients: about {} minutes",
+        cells.len(),
+        options.repetitions,
+        programs.len(),
+        expected.as_secs().div_ceil(60),
+    );
+
+    eprintln!("netlab: checking that the machine is quiet");
+    let mut refusals = machine.preflight(cores);
+    if options.smoke {
+        refusals.insert(0, "this is a smoke run".into());
+    } else if !refusals.is_empty() {
+        return Err(format!(
+            "refused: the machine is not quiet\n- {}",
+            refusals.join("\n- ")
+        )
+        .into());
+    }
+    let throttled = machine.throttle_count(cores);
+    if throttled.is_none() {
+        notes.push(
+            "the kernel exposes no thermal-throttle counter, so throttling is unknown".into(),
+        );
+    }
+
+    let lab = Lab::build(&dir, cores, guard.as_mut())?;
+    let environment = || -> Result<_> {
+        let mut environment = machine.environment(cores)?;
+        environment.extend(lab.environment()?);
+        Ok(environment)
+    };
+    let started_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let mut results = Results::new(started_at, environment()?, sides);
+    results.notes = notes;
+    results.not_citable_because = refusals;
+    results
+        .not_citable_because
+        .extend(too_few_runs(options.repetitions));
+    results.cells = measure_all(&lab, &cells, &programs, options.repetitions)?;
+    let after = environment()?;
+    results.discard_if_changed(&after);
+    results
+        .not_citable_because
+        .extend(throttling(throttled, machine.throttle_count(cores)));
+    drop(lab);
+    drop(guard);
+
+    results.finish()?;
+    let out = options
+        .out
+        .clone()
+        .unwrap_or_else(|| dir.join("results").join(format!("{started_at}.json")));
+    fs::write(&out, serde_json::to_string_pretty(&results)?)?;
+    Ok((results, out))
+}
+
+fn too_few_runs(repetitions: u32) -> Option<String> {
+    (repetitions < REPETITIONS)
+        .then(|| format!("{repetitions} runs per cell are fewer than {REPETITIONS}"))
+}
+
+/// Why a batch whose throttle counters read `before` and `after` is not
+/// citable, if it is not.
+fn throttling(before: Option<u64>, after: Option<u64>) -> Option<String> {
+    (before != after).then(|| "a lab core was throttled during the batch".into())
+}
+
+/// Fails where the results could not be written to `path`, so that a batch
+/// does not find out at its end. A file already there keeps its content.
+fn check_writable(path: &Path) -> Result<()> {
+    let existed = path.exists();
+    fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .map_err(|error| format!("--out {}: {error}", path.display()))?;
+    if !existed {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Each side by its name in the results, with the program it runs.
+type Programs = Vec<(&'static str, PathBuf)>;
+
+fn build_sides(
+    options: &Options,
+    root: &Path,
+    dir: &Path,
+) -> Result<(BTreeMap<String, Side>, Programs)> {
+    let (baseline, program) = build(&options.baseline, root, dir)?;
+    let mut sides = BTreeMap::from([
+        (BASELINE.to_owned(), baseline.clone()),
+        (CONTROL.to_owned(), baseline),
+    ]);
+    let mut programs = vec![(BASELINE, program.clone()), (CONTROL, program)];
+    if let Some(candidate) = &options.candidate {
+        let (side, program) = build(candidate, root, dir)?;
+        sides.insert(CANDIDATE.into(), side);
+        programs.push((CANDIDATE, program));
+    }
+    Ok((sides, programs))
+}
+
+fn measure_all(
+    lab: &Lab,
+    cells: &[(Profile, Workload)],
+    programs: &Programs,
+    repetitions: u32,
+) -> Result<Vec<Cell>> {
+    let mut measured = Vec::new();
+    for (index, (profile, workload)) in cells.iter().enumerate() {
+        eprintln!(
+            "netlab: {}/{} {} {}",
+            index + 1,
+            cells.len(),
+            profile.name,
+            workload.name()
+        );
+        measured.push(measure(lab, profile, *workload, programs, repetitions)?);
+    }
+    Ok(measured)
+}
+
+/// Runs every side of one cell in turn, `repetitions` times after a warm-up.
+fn measure(
+    lab: &Lab,
+    profile: &Profile,
+    workload: Workload,
+    programs: &Programs,
+    repetitions: u32,
+) -> Result<Cell> {
+    let args = workload.args(profile, ORIGIN);
+    let limit = workload.expected(profile) * 10 + Duration::from_secs(60);
+    let mut runs = BTreeMap::<String, Vec<Run>>::new();
+    for repetition in 0..=repetitions {
+        for (side, program) in programs {
+            // The sides of one repetition draw the same losses.
+            lab.shape(profile, repetition.into())?;
+            let (printed, [sent, received]) = lab.run_client(program, &args, limit)?;
+            std::thread::sleep(drain(profile));
+            if repetition > 0 {
+                runs.entry((*side).into()).or_default().push(Run {
+                    client: serde_json::from_str(&printed)?,
+                    wire_bytes_sent: sent,
+                    wire_bytes_received: received,
+                });
+            }
+        }
+    }
+    Ok(Cell {
+        profile: profile.clone(),
+        workload: workload.name().into(),
+        args,
+        runs,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_writable, duration_of, select, throttling, too_few_runs};
+    use crate::profile::{Workload, profiles};
+
+    #[test]
+    fn names_select_and_unknown_ones_are_refused() {
+        let pick = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+            select(
+                "profile",
+                profiles(),
+                |profile| profile.name.clone(),
+                &names,
+            )
+            .map(|found| found.len())
+        };
+        assert_eq!(pick(&[]).expect("all"), profiles().len());
+        assert_eq!(pick(&["lte", "lan"]).expect("two"), 2);
+        let error = pick(&["lte", "moon"]).expect_err("refused").to_string();
+        assert!(error.contains("no profile `moon`"), "{error}");
+    }
+
+    #[test]
+    fn a_batch_of_too_few_runs_is_not_citable() {
+        assert_eq!(
+            too_few_runs(9).as_deref(),
+            Some("9 runs per cell are fewer than 10")
+        );
+        assert_eq!(too_few_runs(10), None);
+    }
+
+    #[test]
+    fn a_batch_during_which_a_core_was_throttled_is_not_citable() {
+        assert_eq!(
+            throttling(Some(4), Some(5)).as_deref(),
+            Some("a lab core was throttled during the batch")
+        );
+        assert_eq!(throttling(Some(4), Some(4)), None);
+        assert_eq!(throttling(None, None), None);
+    }
+
+    #[test]
+    fn an_unwritable_destination_is_refused_and_a_writable_one_left_alone() {
+        let dir = std::env::temp_dir().join(format!("netlab-out-{}", std::process::id()));
+        let out = dir.join("out.json");
+        let error = check_writable(&out).expect_err("no directory").to_string();
+        assert!(error.contains("out.json"), "{error}");
+        std::fs::create_dir(&dir).expect("create");
+        check_writable(&out).expect("writable");
+        assert!(!out.exists());
+        std::fs::write(&out, "earlier").expect("write");
+        check_writable(&out).expect("writable");
+        let kept = std::fs::read_to_string(&out).expect("read");
+        std::fs::remove_dir_all(&dir).expect("remove");
+        assert_eq!(kept, "earlier");
+    }
+
+    #[test]
+    fn the_stated_duration_grows_with_the_runs() {
+        let cells = [(profiles().remove(3), Workload::LongPoll)];
+        assert_eq!(duration_of(&cells, 22), duration_of(&cells, 1) * 22);
+        assert!(duration_of(&cells, 1).as_secs() >= 2);
+    }
+}
