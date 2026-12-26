@@ -167,7 +167,7 @@ API 29 is the floor (#12), the level `android_res_nquery` arrived at.
 
 ### Choice
 
-1. `platform::android::dns::query_https`. It is sent only where the network the lookup names is still the one the callback reports, on that network's handle, and otherwise is not sent, which is no answer. The response is read by `dns::message`; `NXDOMAIN` and `NOERROR` without records are no records, with the SOA's negative TTL; any other response code, or an error from the platform, is no answer. Dropping the lookup calls `android_res_cancel`.
+1. `platform::android::dns::query_https`. It is sent only where the network the lookup names is still the one the callback reports, on that network's handle, and otherwise is not sent, which is no answer. The response is read by `dns::message`; `NXDOMAIN` and `NOERROR` without records are no records, with the SOA's negative TTL; any other response code, a message without the QR bit, a truncated response (the TC bit, whose missing records would otherwise read as none), or an error from the platform, is no answer. Dropping the lookup calls `android_res_cancel`.
 
 ### Rationale
 

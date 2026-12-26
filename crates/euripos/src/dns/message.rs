@@ -11,16 +11,24 @@ pub(crate) const TYPE_HTTPS: u16 = 65;
 const TYPE_SOA: u16 = 6;
 /// The Internet class.
 pub(crate) const CLASS_IN: u16 = 1;
+/// The QR bit of the header's third byte: the message is a response.
+const FLAG_RESPONSE: u8 = 0x80;
+/// The TC bit of the same byte: records were left out to fit the transport.
+const FLAG_TRUNCATED: u8 = 0x02;
 /// `NOERROR`.
 const RCODE_NOERROR: u8 = 0;
 /// `NXDOMAIN`.
 const RCODE_NXDOMAIN: u8 = 3;
 
 /// The answer `message` gives to a query for HTTPS records: `None` where it
-/// is not a well-formed response, or its response code is an error other
-/// than `NXDOMAIN`.
+/// is not a well-formed response, is truncated, or its response code is an
+/// error other than `NXDOMAIN`. A truncated response may lack the very records
+/// asked for, so what it holds does not say what the name has.
 pub(crate) fn answer(message: &[u8]) -> Option<Answer> {
     let header = message.get(..12)?;
+    if header[2] & FLAG_RESPONSE == 0 || header[2] & FLAG_TRUNCATED != 0 {
+        return None;
+    }
     let rcode = header[3] & 0x0f;
     let count = |at: usize| u16::from_be_bytes([header[at], header[at + 1]]);
     let (questions, answers, authorities) = (count(4), count(6), count(8));
@@ -217,6 +225,23 @@ mod tests {
         for end in 0..message.len() {
             assert_eq!(answer(&message[..end]), None, "{end}");
         }
+    }
+
+    #[test]
+    fn a_reply_flagged_truncated_is_no_answer() {
+        for answers in [&[][..], &[(TYPE_HTTPS, 300, &b"\x00\x01\x00"[..])]] {
+            let mut message = response(0, answers, &[]);
+            assert!(answer(&message).is_some());
+            message[2] |= 0x02;
+            assert_eq!(answer(&message), None, "{answers:?}");
+        }
+    }
+
+    #[test]
+    fn a_query_is_no_answer() {
+        let mut message = response(0, &[], &[]);
+        message[2] &= !0x80;
+        assert_eq!(answer(&message), None);
     }
 
     #[test]
