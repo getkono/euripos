@@ -1998,6 +1998,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "verify"
+version = "0.0.0"
+dependencies = [
+ "euripos",
+ "jni",
+ "ndk-context",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

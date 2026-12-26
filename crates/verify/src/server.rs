@@ -1,0 +1,268 @@
+//! The local fault server: HTTP/1.1 on loopback, written on the socket
+//! because its faults are the connection's (a close while idle, a reset, a
+//! response that stops), which an HTTP server library does not let through.
+//!
+//! In origin form:
+//! - `/ok` answers `ok` and keeps the connection.
+//! - `/then-close` answers `ok` and closes the connection once it is idle.
+//! - `/then-reset` answers `ok` and resets the connection once it is idle.
+//! - `/reset` resets the connection in place of an answer.
+//! - `/stall` sends half of a response and no more.
+//! - `/proxy.pac` answers a PAC script that names this server as the proxy.
+//!
+//! In absolute form it is a proxy that answers [`VIA_PROXY`] itself, once
+//! the request carries the credentials it was started with, if any.
+
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use rustls::ServerConfig;
+use rustls::pki_types::PrivatePkcs8KeyDer;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+use tokio::task::AbortHandle;
+use tokio_rustls::TlsAcceptor;
+
+/// What the proxy answers.
+pub(crate) const VIA_PROXY: &str = "via proxy";
+
+/// How long a connection stays open after an answer it closes behind, so
+/// that the client has put it back in its pool.
+const IDLE: Duration = Duration::from_millis(200);
+
+/// The longest request head read.
+const MAX_HEAD: u64 = 16 * 1024;
+
+/// A running server; dropping it stops it from accepting.
+pub(crate) struct FaultServer {
+    pub(crate) address: SocketAddr,
+    events: Arc<Events>,
+    accepting: AbortHandle,
+}
+
+/// What has happened to the server's connections.
+#[derive(Default)]
+struct Events {
+    connections: AtomicUsize,
+    /// A connection was closed or reset on purpose.
+    ended: Notify,
+    /// A client refused the certificate with a TLS alert.
+    refused: Notify,
+}
+
+impl Drop for FaultServer {
+    fn drop(&mut self) {
+        self.accepting.abort();
+    }
+}
+
+/// How the server ends a connection.
+enum End {
+    Close,
+    Reset,
+}
+
+impl FaultServer {
+    /// Starts a server on any free port.
+    pub(crate) async fn start() -> io::Result<Self> {
+        Self::start_on(0, None).await
+    }
+
+    /// Starts a server on `port`, any free one for 0, whose proxy wants the
+    /// `Proxy-Authorization` value `credentials`.
+    pub(crate) async fn start_on(port: u16, credentials: Option<&'static str>) -> io::Result<Self> {
+        Self::accept(port, move |address, mut tcp, events| async move {
+            if let Ok(end) = serve(&mut tcp, address, credentials).await {
+                if matches!(end, End::Reset) {
+                    let _ = tcp.set_zero_linger();
+                }
+                drop(tcp);
+                events.ended.notify_one();
+            }
+        })
+        .await
+    }
+
+    /// Starts a server over TLS, with a certificate nobody has reason to
+    /// trust.
+    pub(crate) async fn start_untrusted() -> io::Result<Self> {
+        let issued = rcgen::generate_simple_self_signed([Ipv4Addr::LOCALHOST.to_string()])
+            .map_err(io::Error::other)?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![issued.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der()).into(),
+            )
+            .map_err(io::Error::other)?;
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        Self::accept(0, move |address, tcp, events| {
+            let acceptor = acceptor.clone();
+            async move {
+                match acceptor.accept(tcp).await {
+                    Ok(mut tls) => {
+                        let _ = serve(&mut tls, address, None).await;
+                    }
+                    Err(error) if is_alert(&error) => events.refused.notify_one(),
+                    Err(_) => {}
+                }
+            }
+        })
+        .await
+    }
+
+    async fn accept<F, Fut>(port: u16, connection: F) -> io::Result<Self>
+    where
+        F: Fn(SocketAddr, TcpStream, Arc<Events>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+        let address = listener.local_addr()?;
+        let events = Arc::<Events>::default();
+        let counted = events.clone();
+        let accepting = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                counted.connections.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(connection(address, tcp, counted.clone()));
+            }
+        })
+        .abort_handle();
+        Ok(Self {
+            address,
+            events,
+            accepting,
+        })
+    }
+
+    /// `http://ADDRESS/PATH`.
+    pub(crate) fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+
+    /// How many connections the server has accepted.
+    pub(crate) fn connections(&self) -> usize {
+        self.events.connections.load(Ordering::Relaxed)
+    }
+
+    /// Waits until the server has closed or reset a connection; `false`
+    /// when it does not within `bound`.
+    pub(crate) async fn ended(&self, bound: Duration) -> bool {
+        tokio::time::timeout(bound, self.events.ended.notified())
+            .await
+            .is_ok()
+    }
+
+    /// Waits until a client has refused the certificate; `false` when none
+    /// does within `bound`.
+    pub(crate) async fn refused(&self, bound: Duration) -> bool {
+        tokio::time::timeout(bound, self.events.refused.notified())
+            .await
+            .is_ok()
+    }
+}
+
+fn is_alert(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<rustls::Error>())
+        .is_some_and(|error| matches!(error, rustls::Error::AlertReceived(_)))
+}
+
+/// A request's target and `Proxy-Authorization`; `None` once the client has
+/// closed the connection.
+async fn read_head(
+    stream: &mut (impl AsyncBufReadExt + Unpin),
+) -> io::Result<Option<(String, Option<String>)>> {
+    let mut head = stream.take(MAX_HEAD);
+    let mut line = String::new();
+    if head.read_line(&mut line).await? == 0 {
+        return Ok(None);
+    }
+    let target = line.split(' ').nth(1).unwrap_or_default().to_owned();
+    let mut credentials = None;
+    loop {
+        line.clear();
+        if head.read_line(&mut line).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let header = line.trim_end();
+        if header.is_empty() {
+            return Ok(Some((target, credentials)));
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("proxy-authorization")
+        {
+            credentials = Some(value.trim().to_owned());
+        }
+    }
+}
+
+/// Answers `GET`s on `stream` until the client closes it, which is an error,
+/// or a request asks for it to end.
+async fn serve(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    address: SocketAddr,
+    credentials: Option<&str>,
+) -> io::Result<End> {
+    let mut stream = BufReader::new(stream);
+    loop {
+        let Some((target, presented)) = read_head(&mut stream).await? else {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        };
+        let (status, body) = match target.as_str() {
+            "/ok" | "/then-close" | "/then-reset" => ("200 OK", "ok".into()),
+            "/reset" => return Ok(End::Reset),
+            "/stall" => {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nok")
+                    .await?;
+                stream.flush().await?;
+                // Until the client gives up.
+                stream.read_u8().await?;
+                continue;
+            }
+            "/proxy.pac" => (
+                "200 OK",
+                format!("function FindProxyForURL(url, host) {{ return \"PROXY {address}\"; }}"),
+            ),
+            target if target.starts_with("http://") => {
+                if credentials.is_some() && presented.as_deref() != credentials {
+                    ("407 Proxy Authentication Required", String::new())
+                } else {
+                    ("200 OK", VIA_PROXY.into())
+                }
+            }
+            _ => ("404 Not Found", String::new()),
+        };
+        let kind = if target == "/proxy.pac" {
+            "application/x-ns-proxy-autoconfig"
+        } else {
+            "text/plain"
+        };
+        let mut head = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n",
+            body.len()
+        );
+        if status.starts_with("407") {
+            head.push_str("proxy-authenticate: Basic realm=\"verify\"\r\n");
+        }
+        let answer = format!("{head}\r\n{body}");
+        stream.write_all(answer.as_bytes()).await?;
+        stream.flush().await?;
+        if target == "/then-close" || target == "/then-reset" {
+            tokio::time::sleep(IDLE).await;
+            return Ok(if target == "/then-close" {
+                End::Close
+            } else {
+                End::Reset
+            });
+        }
+    }
+}

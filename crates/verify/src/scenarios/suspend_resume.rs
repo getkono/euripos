@@ -1,0 +1,82 @@
+//! The device sleeps, or the system freezes the app, and comes back.
+
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::check::{Context, Verdict, app_client, facts, failed, get, loopback_client, passed};
+use crate::server::FaultServer;
+
+/// How often the wall clock is read while waiting for a suspend.
+const TICK: Duration = Duration::from_secs(1);
+
+/// The least time away that counts as a suspend.
+const AWAY: Duration = Duration::from_secs(5);
+
+/// A request on a connection from before the suspend succeeds after it.
+pub(crate) async fn request_after(context: &Context<'_>) -> Verdict {
+    let announce = context.someone()?;
+    let server = FaultServer::start().await?;
+    let local = server.url("/ok");
+    // Without an origin, only the client's own state is checked: loopback
+    // connections survive a suspend.
+    let (url, client) = match &context.settings.origin {
+        Some(origin) => (origin.as_str(), app_client()),
+        None => (local.as_str(), loopback_client()),
+    };
+    get(&client, url).await?;
+    announce(
+        "Suspend the device, or put the app in the background until the system freezes it, for \
+         at least 15 seconds; then bring it back",
+    );
+    let start = Instant::now();
+    let away = loop {
+        let before = SystemTime::now();
+        tokio::time::sleep(TICK).await;
+        if let Some(away) = away(before, SystemTime::now()) {
+            break away;
+        }
+        if start.elapsed() >= context.settings.step_timeout() {
+            return failed(format!(
+                "no suspend was seen within {} s of the instruction",
+                context.settings.step_timeout_secs
+            ));
+        }
+    };
+    if context.settings.origin.is_some() {
+        // The radio takes a while to come back, which is not the client's.
+        context
+            .wait_until("a network after the resume", async || {
+                facts().network().is_some()
+            })
+            .await?;
+    }
+    let start = Instant::now();
+    let (status, _) = get(&client, url).await?;
+    Ok(passed(format!("{url} answered {status}"))
+        .timing("away", away)
+        .timing("recovery", start.elapsed()))
+}
+
+/// How long the process was not running between two readings of the wall
+/// clock [`TICK`] apart, if it was long enough for a suspend. The monotonic
+/// clock does not tell: on some platforms it stops too.
+fn away(before: SystemTime, after: SystemTime) -> Option<Duration> {
+    let away = after.duration_since(before).ok()?.checked_sub(TICK)?;
+    (away >= AWAY).then_some(away)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use super::{AWAY, TICK, away};
+
+    #[test]
+    fn only_a_long_gap_is_a_suspend() {
+        let start = SystemTime::now();
+        assert_eq!(away(start, start + TICK), None);
+        assert_eq!(away(start, start + TICK + Duration::from_secs(2)), None);
+        assert_eq!(away(start, start + TICK + AWAY), Some(AWAY));
+        // The wall clock was set back.
+        assert_eq!(away(start, start - TICK), None);
+    }
+}
