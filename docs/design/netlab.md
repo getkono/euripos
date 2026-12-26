@@ -184,8 +184,15 @@ Both clients keep their defaults, so what they do differently from the baseline 
 |---|---|---|
 | Built with | `client::legacy::Client::builder`, over hyper-rustls's connector | `Client::builder`, with the default features except the crypto provider |
 | `TCP_NODELAY` | off | on |
+| TCP keepalive | off | after 15 s idle, then every 15 s, 3 probes |
+| `TCP_USER_TIMEOUT` (Linux and Android) | the system's | 30 s |
+| Happy eyeballs, on a host with IPv6 and IPv4 addresses | the other family is tried too after 300 ms | the same |
 | Request timeout | none | none |
+| Retries | a request a reused connection closed on before sending it | that, and up to 2 more of a request the server refused unprocessed over HTTP/2 (`REFUSED_STREAM`, or a `GOAWAY` with `NO_ERROR`) |
+| Redirects | not followed | followed, up to 10 |
 | System proxy | not read | used |
+
+The defaults are those of hyper-util 0.1.21 and reqwest 0.13.5. The baseline has no keepalive and no happy-eyeballs race where it opens the socket itself, which is everywhere but on macOS and iOS ([baseline.md](../baseline.md), "Transport").
 
 TLS is the baseline's in both: rustls on ring, with the platform verifier, offering HTTP/2 and HTTP/1.1.
 
@@ -197,7 +204,7 @@ The loop and the statistics repeat `examples/baseline.rs`, which the last constr
 
 ### Validated by
 
-`crates/netlab-reference`'s unit tests (argument parsing, percentiles, the locked version) and `tests/loopback.rs`, which runs each client against a loopback server and checks the object, its counts and its error kinds. CI builds and runs them on every platform with the rest of the workspace. The tests use plain HTTP. Every workload over HTTPS against netlab's own server, and that both clients choose HTTP/2 when it is offered, were checked by hand.
+`crates/netlab-reference`'s unit tests (argument parsing, percentiles, the locked version) and `tests/loopback.rs`, which runs each client against a loopback server and checks the object, its counts and its error kinds. It also starts both programs and checks the object on stdout and the exit codes; exit code 1, a client that could not be built, is checked on Linux only. CI builds and runs the tests on every platform with the rest of the workspace, except that the iOS and Android jobs do not start the programs. The tests use plain HTTP. Every workload over HTTPS against netlab's own server, and that both clients choose HTTP/2 when it is offered, were checked by hand.
 
 ## Fixed profiles and workloads
 
