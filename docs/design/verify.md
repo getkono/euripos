@@ -42,9 +42,11 @@ A run takes a scenario name (or `all`), settings, and optionally a way to announ
 | `metering` | Metering and constraint are the expected ones, or follow the device's settings | `expect` or a person |
 | `stale-connection` | A request after the server closed or reset the idle connection succeeds on a new one; a reset in place of an answer and a stalled response fail as what they are | Nothing |
 | `tls` | A self-signed certificate is refused; the origin's is accepted | An `https` `origin` for the second |
+| `late-context` | On Android, facts stay `Unknown` and `https` stays refused as TLS where the app gives euripos its `Context` only after first use; plain `http` works | The app running it by name, in a new process |
 | `https-records` | Skipped: nothing in the public API shows whether the records were read ([https-svcb.md](https-svcb.md)) | #15 |
 | `network-change` | The facts name the new network; a request to the origin the client was connected to succeeds, and how long it took | A person; `origin` for the second |
 | `suspend-resume` | A request on a connection from before a suspend succeeds after it, and how long it took | A person; `origin` for a connection that leaves the device, and always on iOS |
+| | On Android, the origin is unreachable in Doze, and a request on a connection from before it succeeds after it | A person, and `origin` |
 | `proxy` | A proxy wanting credentials gets them; a request goes through the device's manual proxy, and through its PAC script | A person, or a device configured beforehand and `proxy_port` |
 
 The settings are one JSON object, every field optional and an unknown one an error: `origin`, `proxy_port`, `expect` (fact name to value, such as `{"metering": "Metered"}`), `step_timeout_secs` (120), `break`, `os_version` and `device`. The runner has an option for each of the first five.
@@ -52,6 +54,8 @@ The settings are one JSON object, every field optional and an unknown one an err
 The proxy checks ask for a host under `.invalid`, which only the proxy answers for, so an answer proves the route. Once it is proven, the `proxy` fact fails a check only by contradicting it: Apple platforms report `Unknown`, and Windows reports `Automatic` for a manual proxy while automatic detection is on. A person who set the proxy is then asked to take it out, and the check waits until requests bypass it. The scenario runs last, so that a device left on the suite's proxy, which stops with its check, fails nothing after it. `proxy_port` says that the device is configured beforehand: the checks that use `origin` then go direct. On Linux the proxy is the process's environment: start the runner with `http_proxy=http://127.0.0.1:PORT` and `--proxy-port PORT`.
 
 The origin has answered when its status is a success (2xx), so an error from something in front of it fails the check. A captive portal that answers 200 in place of an `http` origin passes; an `https` origin rules that out.
+
+`late-context` must be the first use of euripos in its process, as the `Context` is looked for once ([android.md](android.md), "Embedding"). `all` skips it, and an app runs it by name.
 
 iOS may close a suspended app's sockets, the fault server's among them, so `suspend-resume` is skipped there without `origin` rather than blame the client for it.
 

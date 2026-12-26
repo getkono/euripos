@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rustls::ServerConfig;
-use rustls::pki_types::PrivatePkcs8KeyDer;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -92,14 +92,22 @@ impl FaultServer {
     pub(crate) async fn start_untrusted() -> io::Result<Self> {
         let issued = rcgen::generate_simple_self_signed([Ipv4Addr::LOCALHOST.to_string()])
             .map_err(io::Error::other)?;
+        Self::start_tls(issued.cert.der().clone(), &issued.signing_key).await
+    }
+
+    /// Starts a server over TLS with this certificate.
+    pub(crate) async fn start_tls(
+        certificate: CertificateDer<'static>,
+        key: &rcgen::KeyPair,
+    ) -> io::Result<Self> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?
             .with_no_client_auth()
             .with_single_cert(
-                vec![issued.cert.der().clone()],
-                PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der()).into(),
+                vec![certificate],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
             )
             .map_err(io::Error::other)?;
         let acceptor = TlsAcceptor::from(Arc::new(config));

@@ -2,6 +2,7 @@
 
 pub(crate) mod facts;
 mod https_records;
+pub(crate) mod late_context;
 mod metering;
 mod network_change;
 mod proxy;
@@ -13,7 +14,7 @@ use crate::check::Check;
 
 /// `Check` of `$function`, which takes the [`Context`](crate::check::Context).
 macro_rules! check {
-    ($scenario:literal, $name:literal, $function:path) => {
+    ($scenario:expr, $name:literal, $function:path) => {
         Check {
             scenario: $scenario,
             name: $name,
@@ -50,6 +51,11 @@ pub(crate) static CHECKS: &[Check] = &[
     ),
     check!("tls", "untrusted-certificate", tls::untrusted_certificate),
     check!("tls", "trusted-certificate", tls::trusted_certificate),
+    check!(
+        late_context::SCENARIO,
+        "late-context",
+        late_context::stays_unavailable
+    ),
     check!("https-records", "https-records", https_records::observed),
     check!(
         "network-change",
@@ -65,6 +71,11 @@ pub(crate) static CHECKS: &[Check] = &[
         "suspend-resume",
         "request-after-a-resume",
         suspend_resume::request_after
+    ),
+    check!(
+        "suspend-resume",
+        "request-after-doze",
+        suspend_resume::request_after_doze
     ),
     // Last: a device left on the suite's proxy, which is gone once its check
     // ends, would fail every request after it.

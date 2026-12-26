@@ -25,6 +25,8 @@ const POLL: Duration = Duration::from_millis(100);
 pub(crate) struct Context<'a> {
     pub(crate) settings: &'a Settings,
     pub(crate) announce: Option<&'a dyn Fn(&str)>,
+    /// Gives euripos the Android `Context`, where the app has yet to.
+    pub(crate) hand_over: Option<&'a dyn Fn() -> Result<(), String>>,
 }
 
 /// A check that held, and what it saw.
@@ -150,7 +152,12 @@ impl Context<'_> {
     /// device's proxy is the suite's, which runs only during the proxy
     /// checks, so it goes direct.
     pub(crate) fn app_client(&self) -> Client {
-        let builder = Client::builder().total_timeout(BOUND);
+        self.app_client_within(BOUND)
+    }
+
+    /// [`Self::app_client`], whose requests may take `bound`.
+    pub(crate) fn app_client_within(&self, bound: Duration) -> Client {
+        let builder = Client::builder().total_timeout(bound);
         match self.settings.proxy_port {
             Some(_) => builder.no_proxy().build(),
             None => builder.build(),
@@ -229,6 +236,7 @@ mod tests {
         let context = Context {
             settings: &Settings::default(),
             announce: None,
+            hand_over: None,
         };
         assert_eq!(check.run(&context).await.outcome, Outcome::Failed);
     }
@@ -256,6 +264,7 @@ mod tests {
         let context = Context {
             settings: &Settings::default(),
             announce: None,
+            hand_over: None,
         };
         assert_eq!(check.run(&context).await.timings_ms["taken"], 7);
     }

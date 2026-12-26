@@ -25,6 +25,7 @@ use jni::errors::{Error, LogErrorAndDefault};
 use jni::objects::{JClass, JObject, JString};
 use jni::{Env, EnvUnowned, JValue, jni_sig, jni_str};
 
+use crate::scenarios::late_context;
 use crate::{ALL, run_json};
 
 /// `Verify.run`. Returns `null` only when a JNI call fails, which is logged.
@@ -38,8 +39,11 @@ pub(crate) extern "system" fn Java_org_getkono_euripos_verify_Verify_run<'local>
     announce: JObject<'local>,
 ) -> JString<'local> {
     env.with_env(|env| -> Result<_, Error> {
-        initialize(env, &context)?;
         let scenario = string(env, &scenario, ALL)?;
+        let late = scenario == late_context::SCENARIO;
+        if !late {
+            initialize(env, &context)?;
+        }
         let settings = string(env, &settings, "{}")?;
         let report = {
             let env = RefCell::new(&mut *env);
@@ -51,10 +55,13 @@ pub(crate) extern "system" fn Java_org_getkono_euripos_verify_Verify_run<'local>
                     env.exception_clear();
                 }
             };
+            let hand_over =
+                || initialize(&mut env.borrow_mut(), &context).map_err(|error| error.to_string());
             run_json(
                 &scenario,
                 &settings,
                 (!announce.is_null()).then_some(&tell as &dyn Fn(&str)),
+                late.then_some(&hand_over as &dyn Fn() -> Result<(), String>),
             )
         };
         env.new_string(report)

@@ -21,12 +21,17 @@ pub(crate) const FACTS: [(&str, Read); 6] = [
 
 /// Every fact as `name=value`, and whether the network has a name. The name
 /// itself means nothing outside the process.
-fn list(facts: &NetworkFacts) -> String {
+pub(crate) fn list(facts: &NetworkFacts) -> String {
     let mut text = format!("network named: {}", facts.network().is_some());
     for (name, read) in FACTS {
         let _ = write!(text, ", {name}={}", read(facts));
     }
     text
+}
+
+/// Whether nothing is known of the network.
+pub(crate) fn unknown(facts: &NetworkFacts) -> bool {
+    facts.network().is_none() && FACTS.iter().all(|(_, read)| read(facts) == "Unknown")
 }
 
 /// A network is named exactly when an IP version routes.
