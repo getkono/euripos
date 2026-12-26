@@ -2,7 +2,7 @@ name: size-budget
 
 # The stripped size of the minimal client on every supported target, against
 # a budget per target (docs/adr/0001-crypto-provider.md, "Binary-size budget").
-# Each budget is the size first measured plus 10%, rounded up. Raising one
+# Each budget is the size measured when it was set plus 10%, rounded up. Raising one
 # needs a commit whose message says what grew, by how much and why; the new
 # budget is the new measured size plus 10%, and `measured` moves with it.
 

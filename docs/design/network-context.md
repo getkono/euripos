@@ -204,7 +204,7 @@ rustls-platform-verifier verifies through CryptoAPI on Windows and needs no init
 
 ### Rationale
 
-`GetBestRoute2` applies the route table, interface metrics and the source address selection a connection gets, which a table scan (option 2) re-implements and gets wrong for VPNs that install more specific routes. The `windows` crate's COM support is what makes the cost manager's event sink a struct with two methods; with `windows-sys` it would be a hand-built vtable and reference count, the kind of `unsafe` the crate exists to remove. Both crates share `windows-link`, and the minimal client does not link the monitor, so the size budget is unaffected.
+`GetBestRoute2` applies the route table, interface metrics and the source address selection a connection gets, which a table scan (option 2) re-implements and gets wrong for VPNs that install more specific routes. The `windows` crate's COM support is what makes the cost manager's event sink a struct with two methods; with `windows-sys` it would be a hand-built vtable and reference count, the kind of `unsafe` the crate exists to remove. Both crates share `windows-link`, and the minimal client links the monitor, so the size budget on the Windows targets holds its cost (ADR 0001).
 
 A proxy that changes without a network change is the case reqwest#2674 reports; re-reading only on network signals (option 3) would miss it. `WinHttpRegisterProxyChangeNotification` (option 2) would leave Windows 10 without one. The registry key is where WinHTTP and WinINet read the user's settings from, and the watch is noisy (other Internet Settings change under it), which costs a reading that compares equal and publishes nothing.
 
