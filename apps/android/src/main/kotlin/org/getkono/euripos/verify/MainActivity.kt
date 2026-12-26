@@ -1,0 +1,68 @@
+package org.getkono.euripos.verify
+
+import android.app.Activity
+import android.os.Bundle
+import android.util.Log
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import java.io.File
+import java.util.function.Consumer
+import kotlin.concurrent.thread
+
+/**
+ * Runs a scenario from the button, or at once from an intent with the extra
+ * `scenario` and optionally `settings`, both as `Verify.run` takes them.
+ *
+ * Instructions and the end of the run go to the screen and to the log, where
+ * the driver (apps/android/drive) reads them. The report goes to
+ * `report.json` in the app's external files directory.
+ */
+class MainActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        val scenario = EditText(this).apply { setText(intent.getStringExtra("scenario") ?: "all") }
+        val settings = EditText(this).apply { setText(intent.getStringExtra("settings") ?: "{}") }
+        val output = TextView(this).apply { setTextIsSelectable(true) }
+        val start = Button(this).apply { text = "Run" }
+        start.setOnClickListener {
+            start.isEnabled = false
+            run(scenario.text.toString(), settings.text.toString(), output) { start.isEnabled = true }
+        }
+
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            fitsSystemWindows = true
+            listOf(scenario, settings, start, output).forEach(::addView)
+        }
+        setContentView(ScrollView(this).apply { addView(column) })
+
+        if (savedInstanceState == null && intent.hasExtra("scenario")) start.performClick()
+    }
+
+    private fun run(scenario: String, settings: String, output: TextView, done: () -> Unit) {
+        val show = { line: String ->
+            Log.i(TAG, line)
+            runOnUiThread { output.text = line }
+        }
+        thread {
+            val report = Verify.run(this, scenario, settings, Consumer { show("ACTION: $it") })
+            val file = File(getExternalFilesDir(null), "report.json")
+            file.writeText(report ?: "")
+            Log.i(TAG, "REPORT: $file")
+            runOnUiThread {
+                output.text = report
+                done()
+            }
+        }
+    }
+
+    private companion object {
+        const val TAG = "euripos-verify"
+    }
+}

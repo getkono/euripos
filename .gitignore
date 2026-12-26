@@ -1,1 +1,5 @@
 /target
+# The Android app of the verification suite.
+/apps/android/.gradle/
+/apps/android/.kotlin/
+/apps/android/build/
