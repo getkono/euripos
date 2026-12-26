@@ -1001,7 +1001,8 @@ fn host_header(authority: &Authority, scheme: Option<&Scheme>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoxError, Dst, Hop, Pool, Refused, Setting, absolute_form, fails_over, origin_form, shared,
+        BoxError, Dst, Form, Hop, Http1Sender, Pool, Refused, Setting, TokioIo, absolute_form,
+        fails_over, http1, origin_form, shared, unsent,
     };
     use crate::timeout::Timeouts;
     use crate::tls::Trust;
@@ -1220,7 +1221,7 @@ mod tests {
         let request = Request::get(format!("http://{origin}/"))
             .body(Body::empty())
             .expect("request");
-        let (response, _lease) = pool.send(routes, request).await.expect("a response");
+        let (response, lease) = pool.send(routes, request).await.expect("a response");
         let mut incoming = response.into_body();
         let mut bytes = Vec::new();
         while let Some(frame) =
@@ -1230,6 +1231,7 @@ mod tests {
                 bytes.extend_from_slice(&data);
             }
         }
+        lease.release();
         String::from_utf8(bytes).expect("utf-8")
     }
 
@@ -1254,6 +1256,125 @@ mod tests {
             body(&pool, routes(origin, &[Some(closed), None]), origin).await,
             "origin"
         );
+    }
+
+    /// The proxy closes its idle connection just before a request reaches it,
+    /// and can no longer be connected to: the unsent request goes to the
+    /// origin directly, in origin form and without the proxy's credentials.
+    /// The runtime's settings fix the order, as in `tests/stale.rs`.
+    #[test]
+    fn an_unsent_proxied_request_reaches_the_origin_without_the_proxy_credentials() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        const BOUND: Duration = Duration::from_secs(10);
+
+        /// Reads one request head from `stream` and answers it.
+        fn serve(stream: &mut TcpStream, body: &str) -> String {
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).expect("a request head");
+                head.push(byte[0]);
+            }
+            let length = body.len();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n{body}"
+            )
+            .expect("answer");
+            String::from_utf8(head).expect("utf-8")
+        }
+
+        let proxy = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let proxy_port = proxy.local_addr().expect("address").port();
+        let origin = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = origin.local_addr().expect("address");
+        let (close, closing) = channel();
+        let (closed, wait_closed) = channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().expect("the proxy's connection");
+            let proxied = serve(&mut stream, "proxy");
+            closing.recv_timeout(BOUND).expect("told to close");
+            drop(proxy);
+            // The drop returns once the client's kernel acknowledged the close.
+            socket2::SockRef::from(&stream)
+                .set_linger(Some(BOUND))
+                .expect("linger");
+            drop(stream);
+            closed.send(()).expect("the test is waiting");
+            let (mut stream, _) = origin.accept().expect("the origin's connection");
+            (proxied, serve(&mut stream, "origin"))
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .event_interval(1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let pool = Pool::new(Timeouts::default(), Trust::platform());
+            let mut routes = routes(address, &[Some(proxy_port), None]);
+            if let Some(hop) = &mut routes[0].proxy {
+                hop.auth = Some(HeaderValue::from_static("Basic dTpw"));
+            }
+            assert_eq!(body(&pool, routes.clone(), address).await, "proxy");
+            // Lets the connection task see the end of the exchange.
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+            close.send(()).expect("the server is waiting");
+            wait_closed.recv_timeout(BOUND).expect("the proxy closed");
+            tokio::spawn(async {});
+            assert_eq!(body(&pool, routes, address).await, "origin");
+        });
+        let (proxied, direct) = server.join().expect("the server");
+        let proxied = proxied.to_ascii_lowercase();
+        assert!(
+            proxied.contains("\r\nproxy-authorization: basic dtpw\r\n"),
+            "{proxied}"
+        );
+        let direct = direct.to_ascii_lowercase();
+        assert!(direct.starts_with("get / http/1.1\r\n"), "{direct}");
+        assert!(
+            direct.contains(&format!("\r\nhost: {address}\r\n")),
+            "{direct}"
+        );
+        assert!(!direct.contains("proxy-authorization"), "{direct}");
+    }
+
+    /// An unsent request comes back as the caller made it, so a connection
+    /// of any kind can take it: HTTP/2 reads the scheme and authority from
+    /// the URI, and only a proxy may see its credentials.
+    #[tokio::test]
+    async fn an_unsent_http1_request_comes_back_as_it_was_given() {
+        let auth = HeaderValue::from_static("Basic dTpw");
+        let plain = Request::get("http://user:secret@example.com:8080/a?b");
+        let own_headers = Request::get("http://example.com/a?b")
+            .header(header::HOST, "other")
+            .header(header::PROXY_AUTHORIZATION, "Basic b3du");
+        for request in [plain, own_headers] {
+            let request = request.body(Body::empty()).expect("request");
+            for form in [Form::Origin, Form::Absolute(Some(auth.clone()))] {
+                let (io, _server) = tokio::io::duplex(1024);
+                let (sender, driver) = http1::handshake(TokioIo::new(io)).await.expect("handshake");
+                // The connection is gone before anything is written on it.
+                drop(driver);
+                let mut sender = Http1Sender {
+                    sender,
+                    form,
+                    abandoned: Arc::default(),
+                };
+                let given = super::try_clone(&request).expect("an empty body");
+                let error = sender.call(given).await.expect_err("nothing was sent");
+                let (_, back) = unsent(error);
+                let back = back.expect("the request comes back");
+                assert_eq!(back.uri(), request.uri());
+                assert_eq!(back.headers(), request.headers());
+            }
+        }
     }
 
     #[tokio::test]
