@@ -108,7 +108,7 @@ The [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/checklist.h
 
 `cargo deny check` runs in `mise run lint`. It allows permissive licenses compatible with MIT OR Apache-2.0, crates.io as the only source, and no banned crate. A new dependency states in its pull request why it is needed.
 
-The `size-budget` workflow fails when the stripped minimal client on any target exceeds its budget, the size first measured plus 10%. Raising a budget needs a commit whose message says what grew, by how much and why; see [ADR 0001](docs/adr/0001-crypto-provider.md).
+The `size-budget` workflow fails when the stripped minimal client on any target exceeds its budget, the size measured when the budget was set plus 10%. Raising a budget needs a commit whose message says what grew, by how much and why; see [ADR 0001](docs/adr/0001-crypto-provider.md).
 
 ## Releases
 
