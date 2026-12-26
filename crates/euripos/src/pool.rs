@@ -1327,6 +1327,7 @@ mod tests {
             }
             close.send(()).expect("the server is waiting");
             wait_closed.recv_timeout(BOUND).expect("the proxy closed");
+            crate::platform::block_until_close_is_delivered();
             tokio::spawn(async {});
             assert_eq!(body(&pool, routes, address).await, "origin");
         });

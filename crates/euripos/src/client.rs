@@ -830,6 +830,7 @@ mod tests {
                 wait_closed
                     .recv_timeout(Duration::from_secs(10))
                     .expect("the server closed");
+                crate::platform::block_until_close_is_delivered();
                 tokio::spawn(async {});
                 let response = client
                     .send(post(&server, Body::from("body")))

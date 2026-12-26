@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euripos::http::Request;
 use euripos::{Client, Error, ErrorKind};
@@ -71,9 +71,8 @@ fn closes_when_idle() -> (
         read_request(&mut first).expect("the first request");
         answer(&mut first);
         closing.recv_timeout(BOUND).expect("told to close");
-        // The drop returns once the client's kernel has acknowledged the close.
-        // Without this it returns before that, and where loopback delivers
-        // later (macOS and iOS) the request can be written first.
+        // The drop returns once the client's kernel has acknowledged the close,
+        // so the request is not written before it arrives.
         SockRef::from(&first)
             .set_linger(Some(BOUND))
             .expect("linger");
@@ -85,6 +84,26 @@ fn closes_when_idle() -> (
         request
     });
     (address, close, wait_closed, server)
+}
+
+/// Blocks the runtime's thread, from inside it, until the close the kernel
+/// has acknowledged has also reached the client's connection task.
+///
+/// The runtime reads a socket itself once its thread is free, so there is
+/// nothing to wait for. On macOS and iOS Network.framework reports the close
+/// on a thread of its own some time after the kernel has it, and wakes the
+/// task from there: the wake waits in the runtime's global queue while its
+/// thread is blocked.
+fn block_until_close_is_delivered() {
+    if !cfg!(any(target_os = "macos", target_os = "ios")) {
+        return;
+    }
+    let runtime = tokio::runtime::Handle::current().metrics();
+    let deadline = Instant::now() + BOUND;
+    while runtime.global_queue_depth() == 0 {
+        assert!(Instant::now() < deadline, "the close was not delivered");
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// The close and the request reach the client's connection task together, as
@@ -107,6 +126,7 @@ fn a_request_that_finds_its_reused_connection_closed_moves_to_a_new_one() {
         settle().await;
         close.send(()).expect("the server is waiting");
         closed.recv_timeout(BOUND).expect("the server closed");
+        block_until_close_is_delivered();
         tokio::spawn(async {});
         assert_eq!(post(&client, address).await.expect("the second"), "ok");
     });
