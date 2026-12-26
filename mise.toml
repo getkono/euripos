@@ -233,6 +233,35 @@ run = "cargo run --release --locked -p netlab -- run"
 description = "Run netlab briefly on any Linux machine; the result is not citable"
 run = "cargo run --release --locked -p netlab -- run --smoke --repetitions 2 --profiles lan,lte"
 
+# Arguments after the task name go to the runner, for example
+# `mise run verify network-change --origin https://example.com/`. The revision
+# is the commit the suite is built from, `-dirty` when the tree differs.
+[tasks.verify]
+description = "Run the device verification suite on this Linux or Windows machine (docs/design/verify.md)"
+shell = "bash -c"
+run = '''
+set -euo pipefail
+EURIPOS_VERIFY_REVISION="$(git describe --always --abbrev=40 --exclude '*' --dirty)"
+export EURIPOS_VERIFY_REVISION
+cargo run --locked -p verify --'''
+
+[tasks."verify:selftest"]
+description = "Prove that a broken check fails the verification report"
+shell = "bash -c"
+run = '''
+set -euo pipefail
+out="${CARGO_TARGET_DIR:-target}/verify-selftest.json"
+rm -f "$out"
+status=0
+mise run verify stale-connection --unattended --break closed-while-idle --out "$out" || status=$?
+if [ "$status" = 0 ]; then
+  echo "error: the runner succeeded with a broken check" >&2
+  exit 1
+fi
+# The runner failed because of that check, not before it ran.
+jq -e '[.checks[] | select(.outcome == "failed") | .name] == ["closed-while-idle"] and .outcome == "failed"' "$out"
+'''
+
 [tasks."test:ios-sim"]
 description = "Run the test binaries on a booted iOS simulator (macOS only)"
 shell = "bash -c"

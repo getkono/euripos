@@ -1,0 +1,76 @@
+//! What a run is told about the device and its surroundings.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use euripos::http::Uri;
+use serde::Deserialize;
+
+use crate::scenarios::facts::FACTS;
+
+/// The settings of one run. As JSON, an object whose every field is optional.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct Settings {
+    /// An `http` or `https` URL with a small response, which every network
+    /// the device moves between reaches, and which answers with a success
+    /// status. The checks that need a server off
+    /// the device are skipped without it.
+    pub origin: Option<String>,
+    /// The loopback port the suite's proxy listens on, for a device already
+    /// configured to use it; any free port when absent. The checks that use
+    /// `origin` then go direct, as that proxy serves only its own checks.
+    pub proxy_port: Option<u16>,
+    /// The facts the device is known to have, by
+    /// `NetworkFacts` method name, as the value's `Debug` form.
+    pub expect: BTreeMap<String, String>,
+    /// How long to wait for the effect of an instruction.
+    pub step_timeout_secs: u64,
+    /// The name of a check to fail although it passes, to prove that a
+    /// failure reaches whoever reads the report.
+    #[serde(rename = "break")]
+    pub break_check: Option<String>,
+    /// The operating system's version, where the app knows better than the
+    /// suite can tell.
+    pub os_version: Option<String>,
+    /// The device's model, likewise.
+    pub device: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            origin: None,
+            proxy_port: None,
+            expect: BTreeMap::new(),
+            step_timeout_secs: 120,
+            break_check: None,
+            os_version: None,
+            device: None,
+        }
+    }
+}
+
+impl Settings {
+    pub(crate) fn step_timeout(&self) -> Duration {
+        Duration::from_secs(self.step_timeout_secs)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if let Some(origin) = &self.origin {
+            let uri: Uri = origin
+                .parse()
+                .map_err(|error| format!("invalid origin `{origin}`: {error}"))?;
+            if !matches!(uri.scheme_str(), Some("http" | "https")) {
+                return Err(format!("origin `{origin}` is not an http or https URL"));
+            }
+        }
+        for name in self.expect.keys() {
+            if !FACTS.iter().any(|(fact, _)| fact == name) {
+                return Err(format!("unknown fact `{name}` to expect"));
+            }
+        }
+        Ok(())
+    }
+}

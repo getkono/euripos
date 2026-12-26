@@ -29,6 +29,8 @@ mise is the task interface. CI runs these same tasks, so a green `mise run check
 | `mise run size [target]` | Stripped size of the minimal client for a target; CI holds it to a budget |
 | `mise run commits:check [base]` | Conventional Commits on the branch since `base` |
 | `mise run netlab [options]` | Compares two revisions, `v0.1.0` and `HEAD` by default, over emulated paths on a quiet Linux machine, and writes the results file an `evidence-gated` issue cites ([docs/design/netlab.md](docs/design/netlab.md), "Running a batch") |
+| `mise run verify [scenario] [options]` | The device verification suite on this Linux or Windows machine ([docs/design/verify.md](docs/design/verify.md)) |
+| `mise run verify:selftest` | Proves that a broken check fails the verification report |
 | `mise run netlab:smoke` | A short netlab batch on any Linux machine, to test the harness; its result is not citable |
 
 `test:ios-sim` and `test:android` run the test binaries on a simulator or an emulator; CI uses them, and they work locally with Xcode or with an Android NDK and a device on adb.

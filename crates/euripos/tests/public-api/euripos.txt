@@ -212,6 +212,21 @@ impl core::marker::Unpin for euripos::Body
 impl core::marker::UnsafeUnpin for euripos::Body
 impl !core::panic::unwind_safe::RefUnwindSafe for euripos::Body
 impl !core::panic::unwind_safe::UnwindSafe for euripos::Body
+pub struct euripos::Certificate(_)
+impl euripos::Certificate
+pub fn euripos::Certificate::from_der(&[u8]) -> core::result::Result<Self, euripos::Error>
+pub fn euripos::Certificate::from_pem(&[u8]) -> core::result::Result<alloc::vec::Vec<Self>, euripos::Error>
+impl core::clone::Clone for euripos::Certificate
+pub fn euripos::Certificate::clone(&self) -> Self
+impl core::fmt::Debug for euripos::Certificate
+pub fn euripos::Certificate::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for euripos::Certificate
+impl core::marker::Send for euripos::Certificate
+impl core::marker::Sync for euripos::Certificate
+impl core::marker::Unpin for euripos::Certificate
+impl core::marker::UnsafeUnpin for euripos::Certificate
+impl core::panic::unwind_safe::RefUnwindSafe for euripos::Certificate
+impl core::panic::unwind_safe::UnwindSafe for euripos::Certificate
 pub struct euripos::Client
 impl euripos::Client
 pub fn euripos::Client::builder() -> euripos::ClientBuilder
@@ -236,9 +251,12 @@ impl euripos::ClientBuilder
 pub fn euripos::ClientBuilder::build(self) -> euripos::Client
 pub fn euripos::ClientBuilder::connect_timeout(self, core::time::Duration) -> Self
 pub fn euripos::ClientBuilder::cookie_store(self, bool) -> Self
+pub fn euripos::ClientBuilder::extra_root_certificates(self, impl core::iter::traits::collect::IntoIterator<Item = euripos::Certificate>) -> Self
+pub fn euripos::ClientBuilder::identity(self, euripos::Identity) -> Self
 pub fn euripos::ClientBuilder::max_redirects(self, u32) -> Self
 pub fn euripos::ClientBuilder::new() -> Self
 pub fn euripos::ClientBuilder::no_proxy(self) -> Self
+pub fn euripos::ClientBuilder::only_root_certificates(self, impl core::iter::traits::collect::IntoIterator<Item = euripos::Certificate>) -> Self
 pub fn euripos::ClientBuilder::proxy(self, euripos::Proxy) -> Self
 pub fn euripos::ClientBuilder::read_stall_timeout(self, core::time::Duration) -> Self
 pub fn euripos::ClientBuilder::tls_timeout(self, core::time::Duration) -> Self
@@ -289,6 +307,20 @@ impl core::marker::Unpin for euripos::Form
 impl core::marker::UnsafeUnpin for euripos::Form
 impl !core::panic::unwind_safe::RefUnwindSafe for euripos::Form
 impl !core::panic::unwind_safe::UnwindSafe for euripos::Form
+pub struct euripos::Identity
+impl euripos::Identity
+pub fn euripos::Identity::from_pem(&[u8], &[u8]) -> core::result::Result<Self, euripos::Error>
+impl core::clone::Clone for euripos::Identity
+pub fn euripos::Identity::clone(&self) -> Self
+impl core::fmt::Debug for euripos::Identity
+pub fn euripos::Identity::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for euripos::Identity
+impl core::marker::Send for euripos::Identity
+impl core::marker::Sync for euripos::Identity
+impl core::marker::Unpin for euripos::Identity
+impl core::marker::UnsafeUnpin for euripos::Identity
+impl core::panic::unwind_safe::RefUnwindSafe for euripos::Identity
+impl core::panic::unwind_safe::UnwindSafe for euripos::Identity
 pub struct euripos::NetworkFacts
 impl euripos::NetworkFacts
 pub fn euripos::NetworkFacts::constraint(&self) -> euripos::Constraint

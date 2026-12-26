@@ -3,6 +3,19 @@
 //! Platform code lives in one module per platform behind `cfg(target_os)`;
 //! the rest of the crate branches on the capabilities reported here.
 
+use std::sync::Arc;
+
+use rustls::client::danger::ServerCertVerifier;
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::CertificateDer;
+#[cfg(any(test, target_os = "android"))]
+use rustls::{
+    CertificateError, DigitallySignedStruct, SignatureScheme,
+    client::WebPkiServerVerifier,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified},
+    pki_types::{ServerName, UnixTime},
+};
+
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -14,7 +27,7 @@ mod windows;
 
 #[cfg(target_os = "android")]
 pub(crate) use android::{
-    bind_to_network, network_source, platform_verifier, proxy_routes, query_https,
+    bind_to_network, network_source, platform_verifier, proxy_routes, query_https, server_verifier,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) use apple::{Stream, connect, network_source, proxy_routes, query_https};
@@ -57,11 +70,12 @@ pub(crate) const OBSERVES_NETWORK: bool = cfg!(any(
 ));
 
 /// The most bytes to give a connection in one write, so that what the system
-/// has accepted and not yet sent stays within its send buffer.
+/// has accepted and not yet sent stays bounded.
 ///
 /// A non-blocking Winsock send takes a buffer of any size whole once its send
-/// buffer has room for some of it. Everywhere else a write takes only what
-/// fits.
+/// buffer has room for some of it. On Apple platforms the stream sets its own
+/// bound, just under 512 KiB (`SEND_WINDOW` in `apple/connection.rs`). On the
+/// others a write takes only what fits.
 pub(crate) const WRITE_LIMIT: usize = if cfg!(target_os = "windows") {
     64 << 10
 } else {
@@ -228,4 +242,329 @@ fn bind_to_network(_socket: &tokio::net::TcpSocket) -> std::io::Result<()> {
 )]
 pub(crate) fn platform_verifier() -> Result<(), &'static str> {
     Ok(())
+}
+
+/// The platform's certificate verifier, trusting the `extra` roots as well as
+/// the platform's. Called only where [`platform_verifier`] reports it can
+/// verify.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn server_verifier(
+    extra: Vec<CertificateDer<'static>>,
+    provider: Arc<CryptoProvider>,
+) -> Result<Arc<dyn ServerCertVerifier>, rustls::Error> {
+    let verifier = if extra.is_empty() {
+        rustls_platform_verifier::Verifier::new(provider)
+    } else {
+        rustls_platform_verifier::Verifier::new_with_extra_roots(extra, provider)
+    }?;
+    Ok(Arc::new(verifier))
+}
+
+/// Adds roots to a platform verifier that takes none, which is Android's: a
+/// certificate the platform reports as `UnknownIssuer` is verified again
+/// against the extra roots alone. Any other error of the platform stands.
+///
+/// On Android `UnknownIssuer` is every refusal of the platform's trust
+/// manager, not only a missing issuer: a pin mismatch and a Certificate
+/// Transparency failure arrive as the same error, so neither binds a chain an
+/// extra root vouches for.
+///
+/// See docs/design/tls.md.
+#[cfg(any(test, target_os = "android"))]
+#[derive(Debug)]
+struct ExtraRoots {
+    platform: Arc<dyn ServerCertVerifier>,
+    extra: Arc<WebPkiServerVerifier>,
+}
+
+#[cfg(any(test, target_os = "android"))]
+impl ExtraRoots {
+    fn new(
+        platform: Arc<dyn ServerCertVerifier>,
+        extra: Vec<CertificateDer<'static>>,
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Self, rustls::Error> {
+        let mut roots = rustls::RootCertStore::empty();
+        for root in extra {
+            roots.add(root)?;
+        }
+        let extra = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|error| rustls::Error::Other(rustls::OtherError(Arc::new(error))))?;
+        Ok(Self { platform, extra })
+    }
+}
+
+#[cfg(any(test, target_os = "android"))]
+impl ServerCertVerifier for ExtraRoots {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let platform = self.platform.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        );
+        match platform {
+            Err(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)) => self
+                .extra
+                .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now),
+            verdict => verdict,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.platform.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.platform.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.platform.supported_verify_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use rustls::client::WebPkiServerVerifier;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::ring::{default_provider, sign::any_supported_type};
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+    use rustls::sign::{CertifiedKey, SingleCertAndKey};
+    use rustls::{
+        CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore, ServerConfig,
+        SignatureScheme, SupportedProtocolVersion,
+    };
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    use super::ExtraRoots;
+
+    /// A platform verifier that gives every certificate the same verdict.
+    #[derive(Debug)]
+    struct Verdict(Result<(), CertificateError>);
+
+    impl ServerCertVerifier for Verdict {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, Error> {
+            self.0
+                .clone()
+                .map(|()| ServerCertVerified::assertion())
+                .map_err(Error::InvalidCertificate)
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            unreachable!("handshakes use a WebPKI verifier as the platform")
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            unreachable!("handshakes use a WebPKI verifier as the platform")
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            Vec::new()
+        }
+    }
+
+    /// A self-signed certificate for `localhost`, whose subject is `subject`.
+    fn certificate(subject: &str) -> CertificateDer<'static> {
+        certificate_and_key(subject).0
+    }
+
+    fn certificate_and_key(subject: &str) -> (CertificateDer<'static>, rcgen::KeyPair) {
+        let mut params =
+            rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("a valid name");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, subject);
+        let key = rcgen::KeyPair::generate().expect("a key");
+        let certificate = params
+            .self_signed(&key)
+            .expect("a self-signed certificate")
+            .der()
+            .clone();
+        (certificate, key)
+    }
+
+    /// A platform verifier that trusts one certificate no test presents, and
+    /// checks handshake signatures as the real ones do.
+    fn webpki_platform() -> Arc<WebPkiServerVerifier> {
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate("other")).expect("a root");
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(default_provider()))
+            .build()
+            .expect("a verifier")
+    }
+
+    /// What a client makes of a loopback handshake over `version` with a
+    /// server that presents `certificate`, an added root the platform does not
+    /// know, and signs with `key`.
+    async fn handshake(
+        version: &'static SupportedProtocolVersion,
+        certificate: CertificateDer<'static>,
+        key: &rcgen::KeyPair,
+    ) -> Result<(), Error> {
+        let provider = Arc::new(default_provider());
+        let signer = any_supported_type(&PrivatePkcs8KeyDer::from(key.serialize_der()).into())
+            .expect("a supported key");
+        // Unlike `with_single_cert`, this takes a key of another certificate.
+        let presented = CertifiedKey::new(vec![certificate.clone()], signer);
+        let server = ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[version])
+            .expect("ring supports the version")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(SingleCertAndKey::from(presented)));
+        let verifier = ExtraRoots::new(webpki_platform(), vec![certificate], provider.clone())
+            .expect("a verifier");
+        let client = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[version])
+            .expect("ring supports the version")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("an address");
+        let accept = async {
+            let (tcp, _) = listener.accept().await.expect("a connection");
+            // The client's side reports a refusal.
+            let _ = TlsAcceptor::from(Arc::new(server)).accept(tcp).await;
+        };
+        let connect = async {
+            let tcp = TcpStream::connect(address).await.expect("connect");
+            let name = ServerName::try_from("localhost").expect("a name");
+            TlsConnector::from(Arc::new(client))
+                .connect(name, tcp)
+                .await
+                .map(|_| ())
+        };
+        let both = async { tokio::join!(accept, connect).1 };
+        tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("the handshake ends")
+            .map_err(|error| error.downcast::<Error>().expect("a TLS error"))
+    }
+
+    #[tokio::test]
+    async fn an_extra_root_completes_a_handshake_only_with_its_own_key() {
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let (root, key) = certificate_and_key("root");
+            assert_eq!(handshake(version, root.clone(), &key).await, Ok(()));
+            let (_, other) = certificate_and_key("root");
+            assert_eq!(
+                handshake(version, root, &other).await,
+                Err(Error::InvalidCertificate(CertificateError::BadSignature)),
+                "{version:?}"
+            );
+        }
+    }
+
+    /// What a client whose platform says `platform`, with `root` added, makes
+    /// of `certificate` presented for `name`.
+    fn verify(
+        platform: Result<(), CertificateError>,
+        root: CertificateDer<'static>,
+        certificate: &CertificateDer<'_>,
+        name: &'static str,
+    ) -> Result<(), Error> {
+        let provider = Arc::new(default_provider());
+        ExtraRoots::new(Arc::new(Verdict(platform)), vec![root], provider)
+            .expect("a verifier")
+            .verify_server_cert(
+                certificate,
+                &[],
+                &ServerName::try_from(name).expect("a name"),
+                &[],
+                UnixTime::now(),
+            )
+            .map(|_| ())
+    }
+
+    #[test]
+    fn an_extra_root_is_asked_only_where_the_platform_knows_no_issuer() {
+        let root = certificate("root");
+        let unknown = || Err(CertificateError::UnknownIssuer);
+        assert_eq!(verify(unknown(), root.clone(), &root, "localhost"), Ok(()));
+        assert_eq!(
+            verify(
+                Err(CertificateError::Revoked),
+                root.clone(),
+                &root,
+                "localhost"
+            ),
+            Err(Error::InvalidCertificate(CertificateError::Revoked))
+        );
+        // The platform's own roots still count.
+        assert_eq!(
+            verify(Ok(()), certificate("other"), &root, "localhost"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_extra_root_vouches_only_for_its_own_certificates_and_names() {
+        let root = certificate("root");
+        let unknown = || Err(CertificateError::UnknownIssuer);
+        assert_eq!(
+            verify(unknown(), certificate("other"), &root, "localhost"),
+            Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
+        );
+        assert!(matches!(
+            verify(unknown(), root.clone(), &root, "example.com"),
+            Err(Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn signature_schemes_are_the_platforms() {
+        let platform = webpki_platform();
+        let schemes = platform.supported_verify_schemes();
+        let extra = ExtraRoots::new(
+            platform,
+            vec![certificate("other")],
+            Arc::new(default_provider()),
+        )
+        .expect("a verifier");
+        assert_eq!(extra.supported_verify_schemes(), schemes);
+    }
 }

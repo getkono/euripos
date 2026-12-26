@@ -63,7 +63,9 @@ pub enum ErrorKind {
     /// No connection to the server could be established: resolution failed,
     /// the server refused it, or no route reached it.
     Connect,
-    /// The TLS handshake failed, or the server's certificate was not trusted.
+    /// The TLS handshake failed, the server's certificate was not trusted, or
+    /// a [`Certificate`](crate::Certificate) or
+    /// [`Identity`](crate::Identity) could not be read.
     Tls,
     /// One of the client's timeouts elapsed; the value says which.
     Timeout(TimeoutKind),

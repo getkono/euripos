@@ -176,7 +176,7 @@ On the emulator: `platform::android::proxy::tests::settings_map_to_the_configura
 
 ### Problem
 
-rustls-platform-verifier on Android verifies through the platform's trust store over JNI, and panics while verifying when it was never given the JVM ([reqwest#2968](https://github.com/seanmonstar/reqwest/issues/2968)).
+rustls-platform-verifier on Android verifies through the platform's trust store over JNI, and panics while verifying when it was never given the JVM ([reqwest#2968](https://github.com/seanmonstar/reqwest/issues/2968)). It also takes no extra roots there, as it does on every other platform.
 
 ### Constraints
 
@@ -191,13 +191,19 @@ rustls-platform-verifier on Android verifies through the platform's trust store 
 
 Option 1, once per process, with `rustls_platform_verifier::android::init_with_env`. The `jni` dependency is the major version the verifier takes, so both share the one `JavaVM`.
 
+Roots added with `ClientBuilder::extra_root_certificates` are checked by the client itself, after the platform: a certificate the platform's verifier reports as `UnknownIssuer` is verified by rustls's WebPKI verifier against the added roots alone. Its other errors stand: a server certificate that is expired or not meant for a server, and one its revocation check finds revoked, stay rejected.
+
+`UnknownIssuer` covers more than a missing issuer. The verifier's Kotlin component returns the same status for every `CertificateException` from the trust manager's `checkServerTrusted`, and only logs the reason. So a mismatch with a pin in the app's network security configuration, a Certificate Transparency failure, and any other refusal the trust manager makes do not bind a chain an added root vouches for. They still bind every other chain. An app that needs its pins enforced must not add a root that can issue for the pinned hosts.
+
+The platform still goes first, so without a `Context` or the Kotlin component every `https` request fails, added roots or not. A client built with `ClientBuilder::only_root_certificates` never asks the platform, so it needs neither. The design is in [tls.md](tls.md), "Root certificates".
+
 ### Rationale
 
 `Client::new` cannot fail (api.md, "Client and builder"), and an app may build a client before it initialises `ndk-context`; platform work that can fail reports through the first request's error. Reporting the verifier unavailable without a JVM keeps the verifier from panicking.
 
 ### Validated by
 
-`platform::android::tests::without_an_android_context_nothing_is_observed_or_verified` and `tls::tests::an_unavailable_platform_verifier_fails_as_tls`. Verification against the device's trust store: #55.
+`platform::android::tests::without_an_android_context_nothing_is_observed_or_verified` and `tls::tests::an_unavailable_platform_verifier_fails_as_tls`. `platform::tests::an_extra_root_is_asked_only_where_the_platform_knows_no_issuer` and `an_extra_root_vouches_only_for_its_own_certificates_and_names` cover the added roots behind a stand-in for the platform's verifier, on every platform, and `an_extra_root_completes_a_handshake_only_with_its_own_key` covers the handshake through it over TLS 1.2 and 1.3. Verification against Android's own trust store runs only inside an app: #133, and #166 for added roots and what the trust manager's refusals do to them.
 
 ## Resume after Doze
 
