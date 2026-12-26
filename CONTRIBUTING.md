@@ -30,10 +30,13 @@ mise is the task interface. CI runs these same tasks, so a green `mise run check
 | `mise run commits:check [base]` | Conventional Commits on the branch since `base` |
 | `mise run netlab [options]` | Compares two revisions, `v0.1.0` and `HEAD` by default, over emulated paths on a quiet Linux machine, and writes the results file an `evidence-gated` issue cites ([docs/design/netlab.md](docs/design/netlab.md), "Running a batch") |
 | `mise run verify [scenario] [options]` | The device verification suite on this Linux or Windows machine ([docs/design/verify.md](docs/design/verify.md)) |
+| `mise run verify:android [scenario] [options]` | The same suite in the app of `apps/android`, on the phone or emulator adb sees; the driver does over adb what the suite asks of a person |
 | `mise run verify:selftest` | Proves that a broken check fails the verification report |
 | `mise run netlab:smoke` | A short netlab batch on any Linux machine, to test the harness; its result is not citable |
 
 `test:ios-sim` and `test:android` run the test binaries on a simulator or an emulator; CI uses them, and they work locally with Xcode or with an Android NDK and a device on adb.
+
+`verify:android` needs `ANDROID_HOME` with the platform and build-tools that `mise.toml` pins and `platform-tools`, an NDK, and `rustup target add` for the device's ABI (`aarch64-linux-android` for a phone). Its options are in `apps/android/drive --help`.
 
 `android:dex` compiles the Android monitor's Java (`crates/euripos/src/platform/android/NetworkMonitor.java`) into the `monitor.dex` beside it, which the library embeds. It needs `ANDROID_HOME` with the platform and build-tools that `mise.toml` pins, and the JDK it pins. Commit the dex with the Java that produced it; CI's `android` job rebuilds it and fails when they differ.
 

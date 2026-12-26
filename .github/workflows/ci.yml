@@ -259,6 +259,7 @@ jobs:
   verify-android:
     name: verify-android (${{ matrix.api }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -288,6 +289,7 @@ jobs:
           api-level: ${{ matrix.api }}
           arch: x86_64
           target: default
+          ram-size: 3072M
           disable-animations: true
           emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
           script: |

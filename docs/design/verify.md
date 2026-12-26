@@ -75,9 +75,9 @@ A built-in host would put a dependency on someone's server in every run and send
 
 ### Validated by
 
-`crates/verify/tests/runner.rs`. On Linux it plays the person: it moves the default route of a network namespace (`a_network_change_is_followed_and_survived`), stops and continues the process for longer than counts as a suspend (`a_request_after_a_suspend_is_checked`, whose sleep is an exception to CONTRIBUTING.md, "Tests": the absence is the test's input), sets the environment's proxy (`requests_go_through_the_configured_proxy`) and the trusted roots (`a_certificate_the_device_trusts_is_accepted`). `every_scenario_completes_unattended` and the other unit tests run on every platform's CI job.
+`crates/verify/tests/runner.rs`. On Linux it plays the person: it moves the default route of a network namespace (`a_network_change_is_followed_and_survived`), stops and continues the process for longer than counts as a suspend (`a_request_after_a_suspend_is_checked`, whose sleep is an exception to CONTRIBUTING.md, "Tests": the absence is the test's input), sets the environment's proxy (`requests_go_through_the_configured_proxy`) and the trusted roots (`a_certificate_the_device_trusts_is_accepted`). The Android checks run in the app ("Android app" below). `every_scenario_completes_unattended` and the other unit tests run on every platform's CI job.
 
-Coverage gaps, which need a device or an app: metering and constraint following a setting; a proxy set while the suite runs, and a PAC script; the detection of a real suspend, on any platform.
+Coverage gaps, which need a device or an app: outside Android, metering and constraint following a setting, and a proxy or a PAC script set while the suite runs; the detection of a real suspend, on any platform.
 
 ## Entry points
 
@@ -106,7 +106,7 @@ One call leaves the apps a background thread and a text view to write. A handle 
 
 ### Validated by
 
-`ffi::tests::a_scenario_runs_through_the_c_entry_point`. The JNI entry point is compiled by the `android` CI job and first runs in the app (#133).
+`ffi::tests::a_scenario_runs_through_the_c_entry_point`. The JNI entry point: the `verify-android` CI job.
 
 ## Runner
 
@@ -135,3 +135,51 @@ Over SSH stdin is often no terminal although a person is there; guessing would s
 ### Validated by
 
 CI's `verify` job on Linux and Windows: `mise run verify --unattended` completes, `mise run verify:selftest` shows that a broken check fails the report, and the report is kept as an artifact.
+
+## Android app
+
+### Problem
+
+On Android the callback, the JNI path, the platform verifier and the proxy exist only inside an app, and most checks need someone to change the device's settings.
+
+### Constraints
+
+- The app holds no test logic (CONTRIBUTING.md, "Code layout").
+- One command, on whatever device adb sees; no internet dependency in CI.
+- The emulator covers API 29, the floor, and the newest stable level, with a build minified as a release is.
+- A shell on Android cannot set a PAC script, or trust an authority.
+
+### Alternatives
+
+For who does what the suite asks of a person:
+1. A driver on the machine adb runs on, which reads each instruction from the app's log and answers it over adb.
+2. UI Automator tests that go through the system's settings.
+
+For a server whose certificate the device trusts:
+1. An origin on the driver's machine, whose authority the driver adds to the emulator's user store as root.
+2. A public host.
+3. An authority in the app's network security configuration.
+
+For the PAC script:
+1. The app as the emulator's device owner, which may set a global proxy.
+2. The global settings, and a restart of the Android framework, which reads them only when it starts.
+
+### Choice
+
+Option 1 in each. `apps/android` is one activity that passes a scenario and settings, from its fields or an intent, to `Verify.run`, writes instructions to the screen and the log, and writes the report to its external files directory. It contains rustls-platform-verifier's Kotlin component at the version in `Cargo.lock`, a device admin, and a receiver, open to adb alone, that sets the PAC script.
+
+`mise run verify:android` (`apps/android/drive`) builds the library for the device's ABI and the app, installs it, runs every scenario, answers each instruction, runs `late-context` in a new process, and leaves the reports in `target/verify-android`. It fails when a check failed or, on an emulator, was skipped although the driver provides for it. It puts back the settings it changed. `--release` builds the app minified. `--restricted` builds it without `ACCESS_NETWORK_STATE` and expects unknown facts, which fails until #135.
+
+On an emulator, `verify-origin` serves the origin at `10.0.2.2`, which every network of the emulator reaches. On a phone the driver takes `--origin`, and leaves to the person what needs root or a device owner: suspending the app, and the PAC script.
+
+### Rationale
+
+The instructions are the suite's, so the driver needs no second description of each scenario, and an instruction it does not know is shown to the person. Settings screens (option 2) differ by version and vendor.
+
+The verifier builds its trust manager from the system's store and never reads the anchors of the network security configuration (option 3). A public host (option 2) is an internet dependency.
+
+A device owner is set and removed over adb where the device has no accounts, and changes the proxy while the app runs, which is the case to check. A framework restart (option 2) ends the app.
+
+### Validated by
+
+CI's `verify-android` job, on API 29 and 37.2, each as a debug build and minified; it keeps the reports. The driver on a phone has not been run: #55.
