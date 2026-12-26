@@ -11,7 +11,7 @@ cargo-deny = "0.20.2"
 "github:obi1kenobi/cargo-semver-checks" = "0.51.0"
 cargo-binstall = "1.23.0"
 # javac for `android:dex`; the exact build, since the dex is committed.
-java = "temurin-21.0.12+101.0.LTS"
+java = "temurin-21.0.12+8.0.LTS"
 
 [settings]
 # Install cargo tools from prebuilt binaries where one exists.
