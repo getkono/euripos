@@ -14,7 +14,10 @@ features = "all"
 docs = true     # docs:check
 deny = true     # lint:deny (bans, licenses, sources)
 advisories = true
-msrv = true     # msrv job (cargo +1.97 check)
+# Narrower than the msrv job: vibe-check builds only libraries and binaries
+# (`cargo hack check --rust-version`), while the job runs `cargo +1.97 check
+# --all-targets`, so only the job catches an MSRV break in tests or examples.
+msrv = true
 semver = true   # semver job (cargo-semver-checks against the base)
 powerset = false
 unused-deps = false
