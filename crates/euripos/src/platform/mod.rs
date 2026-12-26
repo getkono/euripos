@@ -56,6 +56,18 @@ pub(crate) const OBSERVES_NETWORK: bool = cfg!(any(
     target_os = "android"
 ));
 
+/// The most bytes to give a connection in one write, so that what the system
+/// has accepted and not yet sent stays within its send buffer.
+///
+/// A non-blocking Winsock send takes a buffer of any size whole once its send
+/// buffer has room for some of it. Everywhere else a write takes only what
+/// fits.
+pub(crate) const WRITE_LIMIT: usize = if cfg!(target_os = "windows") {
+    64 << 10
+} else {
+    usize::MAX
+};
+
 /// The routes the platform's proxy configuration gives a request to `host`
 /// on `port`, over TLS when `tls`, in the order to try them: through a
 /// proxy, or `None` for the origin directly. Never empty. Read for each

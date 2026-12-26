@@ -149,7 +149,8 @@ struct Streaming {
 }
 
 impl Streaming {
-    /// The body ended: its connection may serve the next request.
+    /// The body ended: its connection may serve the next request once the
+    /// request's own body is sent too.
     fn finish(&mut self) {
         self.done = true;
         if let Some(lease) = self.lease.take() {
@@ -206,14 +207,20 @@ impl Body {
         read_stall: Duration,
         total: Instant,
     ) -> Self {
-        Self::from_inner(Inner::Streaming(Box::new(Streaming {
+        let mut streaming = Streaming {
             incoming,
             lease: Some(lease),
             read_stall,
             stall: Box::pin(tokio::time::sleep_until(deadline(read_stall))),
             total: Box::pin(tokio::time::sleep_until(total)),
             done: false,
-        })))
+        };
+        // A response with no body is at its end already, and a caller has no
+        // reason to read it: its connection goes back now.
+        if streaming.incoming.is_end_stream() {
+            streaming.finish();
+        }
+        Self::from_inner(Inner::Streaming(Box::new(streaming)))
     }
 
     /// A body with no bytes.
