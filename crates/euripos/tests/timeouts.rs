@@ -274,6 +274,32 @@ async fn read_stall_timeout_fires_when_an_upload_stops_progressing() {
     assert_timed_out(result, elapsed, TimeoutKind::ReadStall);
 }
 
+/// A request body whose source never yields anything.
+struct Silent;
+
+impl http_body::Body for Silent {
+    type Data = bytes::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn read_stall_timeout_fires_when_the_source_of_an_upload_yields_nothing() {
+    let address = server(hold).await;
+    let client = client(|builder| builder.read_stall_timeout(SHORT));
+    let request = Request::post(format!("http://{address}/"))
+        .body(Body::wrap(Silent))
+        .expect("request");
+    let (result, elapsed) = bounded(client.send(request)).await;
+    assert_timed_out(result, elapsed, TimeoutKind::ReadStall);
+}
+
 /// The clock runs while the caller waits for a piece, not while it works on
 /// the one before.
 #[tokio::test]
