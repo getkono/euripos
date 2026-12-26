@@ -291,7 +291,9 @@ jobs:
           target: default
           ram-size: 3072M
           disable-animations: true
-          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+          # Not `swiftshader_indirect`: on 37.2 the system server aborted while it
+          # read the app's screen back from that renderer, and took the app along.
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swangle
           script: |
             mise run verify:android --out verify-android/debug
             mise run verify:android --release --out verify-android/release
