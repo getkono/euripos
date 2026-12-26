@@ -221,7 +221,7 @@ Each decoder is pure Rust, so every target builds it with the toolchain it alrea
 | Query helper | Exclude | The query is part of the URI the caller builds; `url` or `serde_urlencoded` encodes it in one line |
 | URL-encoded form body | Add (#159) | Logins and OAuth token requests need it, and a body carries its media type, as JSON and multipart bodies do |
 | Basic and bearer helpers | Exclude | Each is one `Authorization` header, on the request or in the default headers (#121), and there is no request builder to hold a helper |
-| URL user information as `Authorization` | Add (#160) | It is dropped without a word today, so the request goes out unauthenticated. Only the caller's own URL counts, never a `Location` |
+| URL user information as `Authorization` | Add (#160) | No protocol turns it into credentials today, so the request goes out unauthenticated: HTTP/1.1 drops it without a word, and HTTP/2 sends it in `:authority`, password included, until #115 removes it there. Only the caller's own URL counts, never a `Location` |
 | `error_for_status` | Exclude | A `4xx` or `5xx` is a complete response, not a failed exchange. `Response` is the `http` crate's type, so the method would need a public trait; `status().is_success()` does it |
 | URL on errors | Add (#161) | Only the client knows which hop of a redirect chain failed |
 | Default `Accept` | Exclude | A request without it already accepts any media type (RFC 9110 §12.5.1), so `*/*` adds bytes and no meaning; #121 sets one |
@@ -229,7 +229,7 @@ Each decoder is pure Rust, so every target builds it with the toolchain it alrea
 | Bypass list for a fixed proxy | Add (#162) | Reaching internal hosts directly takes a second client, and so a second pool |
 | Per-scheme or custom proxy | Defer | The platform's proxy already chooses by scheme, and by PAC script. Reopened by a caller whose routing neither that nor #162 can express |
 | Proxy headers | Defer | Basic credentials are covered ([proxy.md](proxy.md), "Proxy authentication"). Reopened by a proxy that needs a token or another header on `CONNECT`, which a caller cannot set |
-| SOCKS proxies, TLS to the proxy | Exclude | Confirms [proxy.md](proxy.md), "Proxy path": neither is in the scope, and each fails rather than being ignored |
+| SOCKS proxies, TLS to the proxy | Exclude | Confirms [proxy.md](proxy.md), "Proxy path": neither is in the scope. Each fails the request where it is the only route; a platform list that also names an `http` proxy or a direct route skips it for those. On Windows, a setting with only a `socks=` entry is ignored today and the request goes direct, which #127 fixes |
 | TLS version limits | Defer | rustls speaks only TLS 1.2 and 1.3, so there is no weak version to turn off. Reopened by a policy that requires 1.3 alone |
 | SNI control | Exclude | A server with several names chooses its certificate by it, so turning it off breaks connections, and the address and the DNS query still tell the network where they go |
 | Certificate revocation lists | Defer | Revocation is the platform verifier's concern. Reopened by a private CA (#120) that publishes a list |
@@ -249,7 +249,7 @@ Each decoder is pure Rust, so every target builds it with the toolchain it alrea
 
 ### Rationale
 
-The five additions share a cause: the client hides something the caller needs. It follows the redirect, chooses the route or drops the user information, and no code around `send` can put that back; a form body is the exception, added because its media type belongs with its encoding, as JSON's does. Option 2 brings back the request and response types api.md rejected, and settings that work against the reason euripos exists (a fixed interface, a fixed window). Option 3 leaves a caller who drops to `http` on a redirect to find out in production. A deferral is not a refusal: each is additive, so waiting costs no breaking change, and naming what reopens it keeps the question from being asked again without news.
+The five additions share a cause: the client hides something the caller needs. It follows the redirect, chooses the route or leaves the user information unused as credentials, and no code around `send` can put that back; a form body is the exception, added because its media type belongs with its encoding, as JSON's does. Option 2 brings back the request and response types api.md rejected, and settings that work against the reason euripos exists (a fixed interface, a fixed window). Option 3 leaves a caller who drops to `http` on a redirect to find out in production. A deferral is not a refusal: each is additive, so waiting costs no breaking change, and naming what reopens it keeps the question from being asked again without news.
 
 ### Validated by
 
