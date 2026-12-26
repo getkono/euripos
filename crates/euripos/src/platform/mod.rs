@@ -57,11 +57,12 @@ pub(crate) const OBSERVES_NETWORK: bool = cfg!(any(
 ));
 
 /// The most bytes to give a connection in one write, so that what the system
-/// has accepted and not yet sent stays within its send buffer.
+/// has accepted and not yet sent stays bounded.
 ///
 /// A non-blocking Winsock send takes a buffer of any size whole once its send
-/// buffer has room for some of it. Everywhere else a write takes only what
-/// fits.
+/// buffer has room for some of it. On Apple platforms the stream sets its own
+/// bound, just under 512 KiB (`SEND_WINDOW` in `apple/connection.rs`). On the
+/// others a write takes only what fits.
 pub(crate) const WRITE_LIMIT: usize = if cfg!(target_os = "windows") {
     64 << 10
 } else {
