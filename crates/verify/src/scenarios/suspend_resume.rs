@@ -29,17 +29,21 @@ pub(crate) async fn request_after(context: &Context<'_>) -> Verdict {
         None => (local.as_str(), loopback_client()),
     };
     get_ok(&client, url).await?;
+    // Each reading is compared with the one before it, the first from before the
+    // instruction, so a suspend at any point from here on falls between two.
+    let mut before = SystemTime::now();
     announce(
         "Suspend the device, or put the app in the background until the system freezes it, for \
          at least 15 seconds; then bring it back",
     );
     let start = Instant::now();
     let away = loop {
-        let before = SystemTime::now();
         tokio::time::sleep(TICK).await;
-        if let Some(away) = away(before, SystemTime::now()) {
+        let now = SystemTime::now();
+        if let Some(away) = away(before, now) {
             break away;
         }
+        before = now;
         if start.elapsed() >= context.settings.step_timeout() {
             return failed(format!(
                 "no suspend was seen within {} s of the instruction",
