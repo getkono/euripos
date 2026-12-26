@@ -2,6 +2,8 @@
 //! proxy from the environment, HTTPS records through hickory.
 
 mod dns;
+#[cfg(test)]
+mod namespace_tests;
 mod netlink;
 mod networkmanager;
 mod proxy;
@@ -210,124 +212,15 @@ fn proxy_config(var: impl Fn(&str) -> Option<OsString>) -> ProxyConfig {
 mod tests {
     use std::ffi::OsString;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    use std::process::Command;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use super::netlink::Route;
     use super::{
         ARPHRD_ETHER, Kernel, METERING_STARTUP, PROBE_V4, PROBE_V6, classify, identify, key,
         network_source, proxy_config, read,
     };
-    use crate::monitor::{Changes, NetworkEvent, NetworkMonitor, Source};
+    use crate::monitor::Source;
     use crate::{Constraint, InterfaceKind, IpAvailability, Metering, ProxyConfig};
-
-    /// Set in the process [`in_namespace`] starts.
-    const NAMESPACE: &str = "EURIPOS_TEST_NAMESPACE";
-
-    /// Whether this process has a network namespace of its own. Where it has
-    /// none, the test `name` (its full path) is run again in a process that
-    /// does, as root there, and must pass; the caller then has nothing left
-    /// to do.
-    ///
-    /// Skips where unprivileged namespaces are not permitted, except in CI,
-    /// whose Linux jobs permit them.
-    fn in_namespace(name: &str) -> bool {
-        if std::env::var_os(NAMESPACE).is_some() {
-            return true;
-        }
-        let unshare = || {
-            let mut command = Command::new("unshare");
-            command.args(["--user", "--map-root-user", "--net", "--"]);
-            command
-        };
-        let probe = unshare().args(["ip", "link", "set", "lo", "up"]).output();
-        if !probe.as_ref().is_ok_and(|output| output.status.success()) {
-            assert!(
-                std::env::var_os("CI").is_none(),
-                "no network namespace in CI: {probe:?}"
-            );
-            eprintln!("skipped: no network namespace: {probe:?}");
-            return false;
-        }
-        let output = unshare()
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(NAMESPACE, "1")
-            // The host's NetworkManager knows nothing of the namespace.
-            .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        false
-    }
-
-    /// Run `ip` with the words of `arguments`.
-    fn ip(arguments: &str) {
-        let output = Command::new("ip")
-            .args(arguments.split_whitespace())
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "ip {arguments}: {output:?}");
-    }
-
-    /// The next change the monitor publishes.
-    async fn next(changes: &mut Changes) -> NetworkEvent {
-        tokio::time::timeout(Duration::from_secs(20), changes.next())
-            .await
-            .expect("the monitor publishes the change")
-            .expect("the monitor runs")
-    }
-
-    // The monitor against a real kernel, in a namespace whose addresses and
-    // routes the test sets.
-    #[test]
-    fn ipv6_coming_and_going_beside_ipv4_is_not_a_new_network() {
-        if !in_namespace(
-            "platform::linux::tests::ipv6_coming_and_going_beside_ipv4_is_not_a_new_network",
-        ) {
-            return;
-        }
-        ip("link add uplink type veth peer name router");
-        ip("link set router up");
-        ip("link set uplink up");
-        ip("address add 192.0.2.7/24 dev uplink");
-        ip("route add default via 192.0.2.1");
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let monitor = NetworkMonitor::global().unwrap();
-            let mut changes = monitor.changes();
-            let home = monitor.facts();
-            assert!(home.network.is_some());
-            assert_eq!(home.ipv4, IpAvailability::Available);
-            assert_eq!(home.ipv6, IpAvailability::Unavailable);
-
-            // The router advertisement lands after DHCPv4.
-            ip("address add 2001:db8:1::7/64 dev uplink nodad");
-            ip("route add default via 2001:db8:1::1");
-            assert_eq!(next(&mut changes).await, NetworkEvent::FactsChanged);
-            assert_eq!(monitor.facts().network, home.network);
-            assert_eq!(monitor.facts().ipv6, IpAvailability::Available);
-
-            ip("address delete 2001:db8:1::7/64 dev uplink");
-            ip("-6 route flush default");
-            assert_eq!(next(&mut changes).await, NetworkEvent::FactsChanged);
-            assert_eq!(monitor.facts(), home);
-
-            ip("route replace default via 192.0.2.254");
-            let moved = next(&mut changes).await;
-            assert!(matches!(moved, NetworkEvent::Changed(_)), "{moved:?}");
-            assert_ne!(monitor.facts().network, home.network);
-        });
-    }
 
     #[test]
     fn interfaces_are_classified_by_devtype_then_hardware() {
