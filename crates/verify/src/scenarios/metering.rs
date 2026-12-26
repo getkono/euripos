@@ -11,7 +11,7 @@ pub(crate) async fn metering(context: &Context<'_>) -> Verdict {
         context,
         "metering",
         "Change whether the current network is metered (Android and Windows: the network's own \
-         setting; Linux: `nmcli connection modify NAME connection.metered yes`, then `nmcli \
+         setting; iOS and macOS: move between Wi-Fi and cellular or a phone's hotspot; Linux: `nmcli connection modify NAME connection.metered yes`, then `nmcli \
          device reapply DEVICE`)",
         &format!("{:?}", Metering::Unknown),
         |facts| format!("{:?}", facts.metering()),
