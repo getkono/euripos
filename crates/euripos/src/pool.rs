@@ -2,24 +2,26 @@
 //! TCP and TLS connector. The platform opens the TCP connection
 //! ([`platform::connect`]).
 //!
-//! One pool entry per origin ([`Dst`]), held in a `map`. Each entry is a
+//! One pool entry per origin ([`Dst`]), held in [`Origins`] while a request to
+//! the origin is in flight or a connection to it is open. Each entry is a
 //! `negotiate` service: it connects, and ALPN decides whether the connection
 //! becomes an HTTP/2 connection shared by every request through [`Shared`], or
 //! an HTTP/1.1 connection that serves one request at a time from a `cache`.
-//! See docs/baseline.md, "Connection pool".
+//! A connection idle for [`POOL_IDLE`] is closed. See docs/baseline.md,
+//! "Connection pool" and "Idle connections".
 //!
 //! A request through a proxy (docs/design/proxy.md) is keyed by its origin
 //! and the proxy: an `http` one is sent to the proxy in absolute form, and an
 //! `https` one through a tunnel the connector opens with `CONNECT`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error as StdError;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -30,16 +32,19 @@ use http_body::{Frame, SizeHint};
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper::upgrade::Upgraded;
-use hyper_util::client::pool::{cache, map::Map, negotiate};
+use hyper_util::client::pool::{cache, negotiate};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::runtime::Handle;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_rustls::client::TlsStream;
 use tower_layer::layer_fn;
 use tower_service::Service;
 
 use crate::proxy::{Hop, Setting};
-use crate::timeout::{Timeouts, deadline, until};
+use crate::timeout::{POOL_IDLE, Timeouts, deadline, until};
 use crate::tls::{Trust, negotiated_h2};
 use crate::{Body, Error, ErrorKind, TimeoutKind, platform};
 
@@ -122,6 +127,9 @@ fn invalid_uri(reason: &'static str) -> Error {
 /// The pool and the requests sent through it.
 pub(crate) struct Pool {
     send: Box<SendFn>,
+    /// How many origins the pool holds an entry for.
+    #[cfg(test)]
+    origins: Box<dyn Fn() -> usize + Send + Sync>,
 }
 
 /// Sends a request to an origin by the first of its routes that connects,
@@ -140,28 +148,41 @@ impl fmt::Debug for Pool {
 impl Pool {
     pub(crate) fn new(timeouts: Timeouts, trust: Trust) -> Self {
         let connector = Connector { timeouts, trust };
-        let map = Map::builder()
-            .keys(Dst::clone)
-            .values(move |_: &Dst| {
-                negotiate::builder()
-                    .connect(connector.clone())
-                    .inspect(|connection: &Connection| connection.h2)
-                    .fallback(layer_fn(|connect| {
-                        cache::builder().build(Http1 { connect })
-                    }))
-                    .upgrade(layer_fn(|connect| {
-                        shared(Http2 { connect }, |http2: &Http2Sender| {
-                            !http2.0.is_closed()
-                        })
-                    }))
-                    .build()
+        let origins = Origins::new(move || {
+            let service = negotiate::builder()
+                .connect(connector.clone())
+                .inspect(|connection: &Connection| connection.h2)
+                .fallback(layer_fn(|connect| {
+                    cache::builder().build(Http1 { connect })
+                }))
+                .upgrade(layer_fn(|connect| {
+                    shared(Http2 { connect }, |http2: &Http2Sender| {
+                        !http2.0.is_closed()
+                    })
+                }))
+                .build();
+            Origin::new(service, |service, now| {
+                let mut http1_since = None;
+                service.fallback_mut().retain(|http1: &mut Http1Sender| {
+                    let since = http1.idle_since(now);
+                    http1_since = earliest(http1_since, since);
+                    since.is_some()
+                });
+                Unused {
+                    http1_since,
+                    http2: service.upgrade_mut().is_open(),
+                }
             })
-            .build();
-        let map = Arc::new(Mutex::new(map));
+        });
+        #[cfg(test)]
+        let count = {
+            let origins = origins.clone();
+            Box::new(move || lock(&origins).entries.len())
+        };
         let read_stall = timeouts.read_stall;
 
         let send = move |routes: Vec<Dst>, request: Request<Body>| -> BoxFuture<_> {
-            let map = map.clone();
+            let origins = origins.clone();
             Box::pin(async move {
                 let mut routes = VecDeque::from(routes);
                 let mut request = request;
@@ -173,16 +194,9 @@ impl Pool {
                         };
                         let mut attempt = 0;
                         let checkout = loop {
-                            let mut origin = {
-                                let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
-                                let origin = map.service(&dst);
-                                // `Shared` replaces a closed HTTP/2 connection
-                                // itself, under its lock.
-                                origin
-                                    .fallback_mut()
-                                    .retain(|http1: &mut Http1Sender| http1.is_reusable());
-                                origin.clone()
-                            };
+                            // `in_flight` is dropped after `origin`, which may
+                            // hold a connection to give back.
+                            let (in_flight, mut origin) = Origins::enter(&origins, &dst);
                             if let Err(error) = poll_fn(|cx| origin.poll_ready(cx)).await {
                                 break Err(into_error(error));
                             }
@@ -199,21 +213,13 @@ impl Pool {
                                 }
                                 break Err(into_error(error));
                             }
-                            break Ok(connection);
+                            break Ok((connection, in_flight));
                         };
                         match checkout {
-                            Ok(connection) => {
-                                let http1 = connection.fallback_ref().map(|http1| {
-                                    let http1 = http1.inner();
-                                    (http1.abandoned.clone(), http1.upload.clone())
-                                });
-                                let (abandoned, upload) = http1.unzip();
-                                let lease = Lease {
-                                    connection: Box::new(connection),
-                                    abandoned,
-                                    upload,
-                                    clean: false,
-                                };
+                            Ok((connection, in_flight)) => {
+                                let http1 =
+                                    connection.fallback_ref().map(|http1| http1.inner().marks());
+                                let lease = Lease::new(connection, in_flight, http1);
                                 break (dst, lease);
                             }
                             // Nothing has been sent: the next route may connect.
@@ -247,6 +253,8 @@ impl Pool {
         };
         Self {
             send: Box::new(send),
+            #[cfg(test)]
+            origins: count,
         }
     }
 
@@ -258,6 +266,184 @@ impl Pool {
         request: Request<Body>,
     ) -> BoxFuture<Result<(Response<Incoming>, Lease), Error>> {
         (self.send)(routes, request)
+    }
+}
+
+/// The origins the pool holds an entry for, and the task that closes their
+/// idle connections. `S` is one origin's connections.
+struct Origins<S> {
+    entries: HashMap<Dst, Origin<S>>,
+    make: Box<dyn Fn() -> Origin<S> + Send>,
+    /// Runs [`reap`] while a connection is idle. It may have been lost with
+    /// the runtime it was spawned on.
+    reaper: Option<JoinHandle<()>>,
+}
+
+impl<S: Clone + Send + 'static> Origins<S> {
+    fn new(make: impl Fn() -> Origin<S> + Send + 'static) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            entries: HashMap::new(),
+            make: Box::new(make),
+            reaper: None,
+        }))
+    }
+
+    /// Counts a request to `dst` in, making its entry if there is none, and
+    /// returns what counts it out and the connections it may use. Those that
+    /// closed or have been idle too long are dropped first, so one whose
+    /// timer is late is not handed out.
+    fn enter(this: &Arc<Mutex<Self>>, dst: &Dst) -> (InFlight<S>, S) {
+        let mut origins = lock(this);
+        origins.prune(dst, Instant::now());
+        let Self { entries, make, .. } = &mut *origins;
+        let origin = entries.entry(dst.clone()).or_insert_with(make);
+        origin.in_flight += 1;
+        let service = origin.service.clone();
+        let in_flight = InFlight {
+            origins: Arc::downgrade(this),
+            dst: dst.clone(),
+            runtime: Handle::current(),
+        };
+        (in_flight, service)
+    }
+
+    /// Counts a request to `dst` out, and has its idle connections closed in
+    /// time by a task on `runtime`.
+    fn leave(this: &Arc<Mutex<Self>>, dst: &Dst, runtime: &Handle) {
+        let now = Instant::now();
+        let mut origins = lock(this);
+        if let Some(origin) = origins.entries.get_mut(dst) {
+            origin.in_flight -= 1;
+            origin.unused_since = now;
+        }
+        // A reaper already running wakes no later than this connection's
+        // time: every connection has the same timeout.
+        if let Some(since) = origins.prune(dst, now)
+            && origins.reaper.as_ref().is_none_or(JoinHandle::is_finished)
+        {
+            let reaper = reap(Arc::downgrade(this), since + POOL_IDLE);
+            origins.reaper = Some(runtime.spawn(reaper));
+        }
+    }
+
+    /// Drops the connections to `dst` that no request may use any more, and
+    /// its entry when that leaves it unused. Returns since when the longest
+    /// idle of the others has been.
+    fn prune(&mut self, dst: &Dst, now: Instant) -> Option<Instant> {
+        let origin = self.entries.get_mut(dst)?;
+        let since = origin.prune(now);
+        if since.is_none() && origin.in_flight == 0 {
+            self.entries.remove(dst);
+        }
+        since
+    }
+
+    /// [`prune`](Self::prune) for every origin.
+    fn prune_all(&mut self, now: Instant) -> Option<Instant> {
+        let mut oldest = None;
+        self.entries.retain(|_, origin| {
+            let since = origin.prune(now);
+            oldest = earliest(oldest, since);
+            since.is_some() || origin.in_flight > 0
+        });
+        oldest
+    }
+}
+
+/// Closes the idle connections of `origins` as their time comes, the first
+/// at `next`, and ends when none is idle.
+///
+/// It wakes for the longest idle connection only, so a client with no idle
+/// connection has no timer, and one that stops sending wakes only while
+/// connections it left open remain.
+async fn reap<S: Clone + Send + 'static>(origins: Weak<Mutex<Origins<S>>>, mut next: Instant) {
+    loop {
+        tokio::time::sleep_until(next).await;
+        let Some(origins) = origins.upgrade() else {
+            return;
+        };
+        let mut origins = lock(&origins);
+        let Some(since) = origins.prune_all(Instant::now()) else {
+            // Under the lock, so the next idle connection starts another.
+            origins.reaper = None;
+            return;
+        };
+        next = since + POOL_IDLE;
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    [a, b].into_iter().flatten().min()
+}
+
+/// Whether a connection idle since `since` has been for too long.
+fn expired(since: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(since) >= POOL_IDLE
+}
+
+/// One origin's connections, and the requests that may be using them.
+struct Origin<S> {
+    service: S,
+    /// Drops the connections in `service` that no request may use any more,
+    /// and says what is left.
+    unused: fn(&mut S, Instant) -> Unused,
+    in_flight: usize,
+    /// When the last request ended; what it says is used only while none is
+    /// in flight.
+    unused_since: Instant,
+}
+
+/// The open connections of an origin that no request has checked out.
+struct Unused {
+    /// Since when the longest idle HTTP/1.1 connection has been.
+    http1_since: Option<Instant>,
+    /// Whether the shared HTTP/2 connection is open. Requests in flight may
+    /// be using it.
+    http2: bool,
+}
+
+impl<S> Origin<S> {
+    fn new(service: S, unused: fn(&mut S, Instant) -> Unused) -> Self {
+        Self {
+            service,
+            unused,
+            in_flight: 0,
+            unused_since: Instant::now(),
+        }
+    }
+
+    /// Drops the connections no request may use any more, and returns since
+    /// when the longest idle of the others has been. An HTTP/2 connection is
+    /// idle when no request to the origin is in flight; one idle too long
+    /// counts as none, and is dropped with the origin's entry.
+    fn prune(&mut self, now: Instant) -> Option<Instant> {
+        let unused = (self.unused)(&mut self.service, now);
+        let http2_since = (unused.http2 && self.in_flight == 0 && !expired(self.unused_since, now))
+            .then_some(self.unused_since);
+        earliest(unused.http1_since, http2_since)
+    }
+}
+
+/// Counts one request to an origin until dropped, which must be after every
+/// connection it checked out went back.
+struct InFlight<S: Clone + Send + 'static> {
+    /// Weak, so a response still being read does not keep a dropped client's
+    /// other connections open.
+    origins: Weak<Mutex<Origins<S>>>,
+    dst: Dst,
+    /// The runtime the request was sent on: a body may be dropped outside it.
+    runtime: Handle,
+}
+
+impl<S: Clone + Send + 'static> Drop for InFlight<S> {
+    fn drop(&mut self) {
+        if let Some(origins) = self.origins.upgrade() {
+            Origins::leave(&origins, &self.dst, &self.runtime);
+        }
     }
 }
 
@@ -451,6 +637,28 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    /// `http1` is the marks of an HTTP/1.1 `connection`.
+    fn new<C, S>(
+        connection: C,
+        in_flight: InFlight<S>,
+        http1: Option<(Arc<AtomicBool>, Arc<Upload>)>,
+    ) -> Self
+    where
+        CheckedOut<C, S>: Exchange + 'static,
+        S: Clone + Send + 'static,
+    {
+        let (abandoned, upload) = http1.unzip();
+        Self {
+            connection: Box::new(CheckedOut {
+                connection,
+                _in_flight: in_flight,
+            }),
+            abandoned,
+            upload,
+            clean: false,
+        }
+    }
+
     fn call(&mut self, request: Request<Body>) -> BoxFuture<Result<Response<Incoming>, BoxError>> {
         self.connection.call(request)
     }
@@ -492,13 +700,21 @@ trait Exchange: Send + Sync {
     fn call(&mut self, request: Request<Body>) -> BoxFuture<Result<Response<Incoming>, BoxError>>;
 }
 
-impl<S> Exchange for S
+/// A connection, and the request it is checked out for: dropped in that
+/// order.
+struct CheckedOut<C, S: Clone + Send + 'static> {
+    connection: C,
+    _in_flight: InFlight<S>,
+}
+
+impl<C, S> Exchange for CheckedOut<C, S>
 where
-    S: Service<Request<Body>, Response = Response<Incoming>, Error = BoxError> + Send + Sync,
-    S::Future: Send + 'static,
+    C: Service<Request<Body>, Response = Response<Incoming>, Error = BoxError> + Send + Sync,
+    C::Future: Send + 'static,
+    S: Clone + Send + 'static,
 {
     fn call(&mut self, request: Request<Body>) -> BoxFuture<Result<Response<Incoming>, BoxError>> {
-        Box::pin(Service::call(self, request))
+        Box::pin(self.connection.call(request))
     }
 }
 
@@ -907,6 +1123,7 @@ where
                 form: connection.form,
                 abandoned: Arc::default(),
                 upload,
+                idle_since: None,
             })
         })
     }
@@ -983,6 +1200,16 @@ impl<M: Service<()> + Clone> Clone for Shared<M> {
     }
 }
 
+impl<M: Service<()>> Shared<M> {
+    /// Whether the shared connection was made and is open. A lock that is
+    /// held is a request's, which is making one.
+    fn is_open(&self) -> bool {
+        self.made
+            .try_lock()
+            .is_ok_and(|made| made.as_ref().is_some_and(self.open))
+    }
+}
+
 impl<M> Service<()> for Shared<M>
 where
     M: Service<()> + Clone + Send + 'static,
@@ -1030,11 +1257,25 @@ struct Http1Sender {
     /// connection is never reused.
     abandoned: Arc<AtomicBool>,
     upload: Arc<Upload>,
+    /// When the connection was first seen in the cache since its last
+    /// request.
+    idle_since: Option<Instant>,
 }
 
 impl Http1Sender {
-    fn is_reusable(&self) -> bool {
-        !self.sender.is_closed() && !self.abandoned.load(Ordering::Acquire)
+    /// What a [`Lease`] of this connection marks it by.
+    fn marks(&self) -> (Arc<AtomicBool>, Arc<Upload>) {
+        (self.abandoned.clone(), self.upload.clone())
+    }
+
+    /// Since when this connection, which is in the cache at `now`, has been
+    /// idle; `None` when no request may use it any more.
+    fn idle_since(&mut self, now: Instant) -> Option<Instant> {
+        let since = *self.idle_since.get_or_insert(now);
+        let reusable = !self.sender.is_closed()
+            && !self.abandoned.load(Ordering::Acquire)
+            && !expired(since, now);
+        reusable.then_some(since)
     }
 }
 
@@ -1051,6 +1292,7 @@ impl Service<Request<Body>> for Http1Sender {
     }
 
     fn call(&mut self, request: Request<Body>) -> Self::Future {
+        self.idle_since = None;
         // What the request's form changes, to undo if it is not sent: the
         // next connection may speak HTTP/2.
         let uri = request.uri().clone();
@@ -1174,8 +1416,9 @@ fn host_header(authority: &Authority, scheme: Option<&Scheme>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoxError, Dst, Form, Hop, Http1Io, Http1Sender, Io, Pool, Refused, Setting, TokioIo,
-        absolute_form, fails_over, http1, origin_form, platform, shared, unsent,
+        BoxError, Dst, Form, Hop, Http1Io, Http1Sender, Io, Origin, Origins, POOL_IDLE, Pool,
+        Refused, Setting, TokioExecutor, TokioIo, Unused, absolute_form, fails_over, http1,
+        origin_form, platform, shared, unsent,
     };
     use crate::timeout::Timeouts;
     use crate::tls::Trust;
@@ -1365,7 +1608,8 @@ mod tests {
     }
 
     /// Answers every connection with one `200 OK` whose body is `body`,
-    /// on loopback, for the rest of the test.
+    /// on loopback, for the rest of the test, and leaves closing it to the
+    /// client.
     async fn answering(body: &'static str) -> std::net::SocketAddr {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1392,6 +1636,7 @@ mod tests {
                             .as_bytes(),
                         )
                         .await;
+                    let _ = stream.read(&mut buffer).await;
                 });
             }
         });
@@ -1441,6 +1686,155 @@ mod tests {
         }
         lease.release();
         String::from_utf8(bytes).expect("utf-8")
+    }
+
+    fn origins(pool: &Pool) -> usize {
+        (pool.origins)()
+    }
+
+    /// An origin leaves the pool when its last connection does: at once when
+    /// the last request leaves none, else when the idle one endings.
+    #[tokio::test]
+    async fn an_origin_with_no_connection_and_no_request_leaves_the_pool() {
+        let pool = Pool::new(Timeouts::default(), Trust::platform());
+        let first = answering("first").await;
+        let second = answering("second").await;
+        let closed = closed_port().await;
+
+        let error = pool
+            .send(
+                routes(first, &[Some(closed)]),
+                Request::get(format!("http://{first}/"))
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect_err("nothing listens there");
+        assert_eq!(error.kind(), ErrorKind::Connect);
+        assert_eq!(origins(&pool), 0, "an origin never connected to");
+
+        let request = Request::get(format!("http://{first}/"))
+            .body(Body::empty())
+            .expect("request");
+        let response = pool
+            .send(routes(first, &[None]), request)
+            .await
+            .expect("a response");
+        assert_eq!(origins(&pool), 1, "a request is in flight");
+        drop(response);
+        assert_eq!(origins(&pool), 0, "its connection was abandoned");
+
+        for origin in [first, second] {
+            body(&pool, routes(origin, &[None]), origin).await;
+        }
+        assert_eq!(origins(&pool), 2, "each has an idle connection");
+        tokio::time::pause();
+        tokio::time::sleep(POOL_IDLE * 2).await;
+        assert_eq!(origins(&pool), 0);
+    }
+
+    /// A connection whose timer is late, as after its runtime went away, is
+    /// dropped by the next request to the origin instead of handed to it.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_connection_is_dropped_at_the_next_checkout() {
+        let origins = Origins::new(|| {
+            Origin::new((), |(), _| Unused {
+                http1_since: None,
+                http2: true,
+            })
+        });
+        let dst = Dst::from_uri(&Uri::from_static("https://example.com/")).expect("origin");
+        let prune = |now| super::lock(&origins).prune(&dst, now);
+        let idle = tokio::time::Instant::now();
+        let expiry = idle + POOL_IDLE;
+        let (in_flight, ()) = Origins::enter(&origins, &dst);
+        assert_eq!(prune(expiry), None, "a request is using it");
+        assert_eq!(super::lock(&origins).entries.len(), 1);
+        drop(in_flight);
+        let almost = idle + POOL_IDLE * 9 / 10;
+        assert_eq!(prune(almost), Some(idle));
+        assert_eq!(prune(expiry), None);
+        assert!(super::lock(&origins).entries.is_empty());
+    }
+
+    /// An HTTP/2 connection is idle only while no request uses it, and then
+    /// closes after the same time.
+    #[tokio::test]
+    async fn an_h2_connection_closes_an_idle_timeout_after_its_last_request() {
+        use hyper::service::service_fn;
+        use rustls::crypto::ring::default_provider;
+        use tokio::time::{Instant, pause, resume, sleep};
+
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("a self-signed certificate");
+        let certificate = key.cert.der().clone();
+        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
+            )
+            .expect("the key matches the certificate");
+        server.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ended, mut endings) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let tls = acceptor.accept(tcp).await.expect("a handshake");
+                let ended = ended.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(|_| async {
+                        Ok::<_, Error>(http::Response::new(Body::from("hello")))
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls), service)
+                        .await;
+                    let _ = ended.send(());
+                });
+            }
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate).expect("a valid root");
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let trust = Trust::Fixed(Arc::new(crate::tls::with_alpn(config)));
+        let pool = Pool::new(Timeouts::default(), trust);
+        let origin: Uri = format!("https://localhost:{}/", address.port())
+            .parse()
+            .expect("uri");
+        let send = || {
+            let request = Request::get(origin.clone())
+                .body(Body::empty())
+                .expect("request");
+            pool.send(vec![Dst::from_uri(&origin).expect("origin")], request)
+        };
+
+        let used = send().await.expect("a response");
+        drop(send().await.expect("a response"));
+        pause();
+        sleep(POOL_IDLE * 2).await;
+        assert!(endings.try_recv().is_err(), "a request was using it");
+        resume();
+        assert_eq!(used.0.version(), http::Version::HTTP_2);
+        drop(used);
+
+        pause();
+        let idle = Instant::now();
+        endings.recv().await.expect("the server still runs");
+        let elapsed = idle.elapsed();
+        assert!(
+            elapsed >= POOL_IDLE && elapsed < POOL_IDLE * 2,
+            "{elapsed:?}"
+        );
+        assert_eq!(origins(&pool), 0);
     }
 
     // A PAC script's list, in order: a proxy that refuses the connection
@@ -1576,6 +1970,7 @@ mod tests {
                     form,
                     abandoned: Arc::default(),
                     upload: Arc::default(),
+                    idle_since: None,
                 };
                 let given = super::try_clone(&request).expect("an empty body");
                 let error = sender.call(given).await.expect_err("nothing was sent");
