@@ -50,8 +50,6 @@ struct Events {
     connections: AtomicUsize,
     /// A connection was closed or reset on purpose.
     ended: Notify,
-    /// A client refused the certificate with a TLS alert.
-    refused: Notify,
 }
 
 impl Drop for FaultServer {
@@ -111,15 +109,11 @@ impl FaultServer {
             )
             .map_err(io::Error::other)?;
         let acceptor = TlsAcceptor::from(Arc::new(config));
-        Self::accept(0, move |address, tcp, events| {
+        Self::accept(0, move |address, tcp, _| {
             let acceptor = acceptor.clone();
             async move {
-                match acceptor.accept(tcp).await {
-                    Ok(mut tls) => {
-                        let _ = serve(&mut tls, address, None).await;
-                    }
-                    Err(error) if is_alert(&error) => events.refused.notify_one(),
-                    Err(_) => {}
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let _ = serve(&mut tls, address, None).await;
                 }
             }
         })
@@ -166,21 +160,6 @@ impl FaultServer {
             .await
             .is_ok()
     }
-
-    /// Waits until a client has refused the certificate; `false` when none
-    /// does within `bound`.
-    pub(crate) async fn refused(&self, bound: Duration) -> bool {
-        tokio::time::timeout(bound, self.events.refused.notified())
-            .await
-            .is_ok()
-    }
-}
-
-fn is_alert(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .and_then(|error| error.downcast_ref::<rustls::Error>())
-        .is_some_and(|error| matches!(error, rustls::Error::AlertReceived(_)))
 }
 
 /// A request's target and `Proxy-Authorization`; `None` once the client has

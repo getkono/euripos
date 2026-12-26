@@ -1,11 +1,10 @@
 //! Certificates against the device's own trust store.
 
-use std::time::Duration;
-
 use euripos::ErrorKind;
 
 use crate::check::{
-    Context, Verdict, describe, failed, get, get_ok, loopback_client, passed, skipped,
+    Context, Verdict, describe, failed, get, get_ok, loopback_client, passed, refuses_certificate,
+    skipped,
 };
 use crate::server::FaultServer;
 
@@ -16,10 +15,8 @@ pub(crate) async fn untrusted_certificate(_: &Context<'_>) -> Verdict {
     match get(&loopback_client(), &url).await {
         Ok(_) => failed("a self-signed certificate was accepted"),
         Err(error) if error.kind() == ErrorKind::Tls => {
-            // The same kind says that the verifier could not start, which
-            // the server tells apart: only a certificate that was looked at
-            // is refused with an alert.
-            if server.refused(Duration::from_secs(1)).await {
+            // The same kind says that the verifier could not start.
+            if refuses_certificate(&error) {
                 Ok(passed(describe(&error)))
             } else {
                 skipped(format!(

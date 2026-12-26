@@ -1,13 +1,12 @@
 //! An Android app that gives euripos its `Context` only after first use
 //! (docs/design/android.md, "Embedding").
 
-use std::time::Duration;
-
 use euripos::ErrorKind;
 
 use super::facts;
 use crate::check::{
-    self, Context, Stop, Verdict, failed, get, get_ok, loopback_client, passed, skipped,
+    self, Context, Stop, Verdict, failed, get, get_ok, loopback_client, passed,
+    refuses_certificate, settled_facts, skipped,
 };
 use crate::server::FaultServer;
 
@@ -32,7 +31,7 @@ pub(crate) async fn stays_unavailable(context: &Context<'_>) -> Verdict {
 }
 
 async fn unavailable(when: &str) -> Result<(), Stop> {
-    let now = check::facts();
+    let now = settled_facts().await;
     if !facts::unknown(&now) {
         return failed(format!("{when}: {}", facts::list(&now)));
     }
@@ -46,8 +45,7 @@ async fn unavailable(when: &str) -> Result<(), Stop> {
             "{when}: not a TLS failure: {}",
             check::describe(&error)
         )),
-        // Only a verifier that works refuses the certificate itself.
-        Err(_) if server.refused(Duration::from_secs(1)).await => {
+        Err(error) if refuses_certificate(&error) => {
             failed(format!("{when}: the certificate was verified"))
         }
         Err(_) => Ok(()),

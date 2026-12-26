@@ -10,7 +10,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use euripos::http::{Request, StatusCode};
-use euripos::{Client, NetworkFacts};
+use euripos::{Client, IpAvailability, NetworkFacts};
 
 use crate::report::millis;
 use crate::{CheckReport, Outcome, Settings};
@@ -20,6 +20,9 @@ pub(crate) const BOUND: Duration = Duration::from_secs(10);
 
 /// How often a wait looks again.
 const POLL: Duration = Duration::from_millis(100);
+
+/// How long the platform may take to report on the network it is on.
+const SETTLE: Duration = Duration::from_secs(1);
 
 /// What a run's checks are given.
 pub(crate) struct Context<'a> {
@@ -88,6 +91,27 @@ pub(crate) fn describe(error: &euripos::Error) -> String {
         source = cause.source();
     }
     text
+}
+
+/// Whether `error` is the verifier's word on the server's certificate, rather
+/// than its failure to give one.
+pub(crate) fn refuses_certificate(error: &euripos::Error) -> bool {
+    let mut source = error.source();
+    while let Some(cause) = source {
+        // An I/O error's source leaves out the error it wraps.
+        let wrapped = cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref);
+        let tls = match wrapped {
+            Some(wrapped) => wrapped.downcast_ref(),
+            None => cause.downcast_ref(),
+        };
+        if let Some(rustls::Error::InvalidCertificate(_)) = tls {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 type Run = for<'a> fn(&'a Context<'a>) -> Pin<Box<dyn Future<Output = Verdict> + 'a>>;
@@ -187,6 +211,20 @@ impl Context<'_> {
 /// The facts as they are now.
 pub(crate) fn facts() -> NetworkFacts {
     Client::new().network_facts()
+}
+
+/// [`facts`], once the platform has said whether IP routes. The first ones
+/// may precede that, and it may never say.
+pub(crate) async fn settled_facts() -> NetworkFacts {
+    let start = Instant::now();
+    loop {
+        let facts = facts();
+        let known = ![facts.ipv4(), facts.ipv6()].contains(&IpAvailability::Unknown);
+        if known || start.elapsed() >= SETTLE {
+            return facts;
+        }
+        tokio::time::sleep(POLL).await;
+    }
 }
 
 /// A client for the suite's own loopback server, whatever proxy the device
