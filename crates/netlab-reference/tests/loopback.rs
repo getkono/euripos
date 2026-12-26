@@ -1,6 +1,7 @@
 //! Each reference client against a loopback server: the object it prints
 //! holds the fields of docs/baseline.md, "Baseline program", and counts what
-//! the server saw.
+//! the server saw. Then the two programs themselves: their output and exit
+//! codes.
 
 use std::collections::BTreeSet;
 use std::convert::Infallible;
@@ -208,4 +209,92 @@ async fn reqwest_runs_every_workload() {
 #[tokio::test]
 async fn reqwest_reports_failures() {
     reports_failures(reqwest()).await;
+}
+
+/// The programs as a user runs them. The iOS and Android test tasks run test
+/// binaries alone, with no program beside them to start.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod programs {
+    use std::process::Output;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use tokio::process::Command;
+
+    use super::{assert_holds, assert_percentiles, printed, server};
+
+    /// Each program, with the package it measures.
+    const PROGRAMS: [(&str, &str); 2] = [
+        (env!("CARGO_BIN_EXE_reference-hyper-util"), "hyper-util"),
+        (env!("CARGO_BIN_EXE_reference-reqwest"), "reqwest"),
+    ];
+
+    async fn output(command: &mut Command) -> Output {
+        // `NO_PROXY` keeps reqwest off the proxy of the machine the test runs
+        // on.
+        let output = command.env("NO_PROXY", "*").kill_on_drop(true).output();
+        tokio::time::timeout(Duration::from_secs(30), output)
+            .await
+            .expect("the program ends")
+            .expect("the program starts")
+    }
+
+    /// Holds `output` to a failure that exits with `code`: a message naming
+    /// the program on stderr, and nothing on stdout. Returns the message.
+    fn failure(output: &Output, code: i32, package: &str) -> String {
+        let message = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(code), "{package}: {message}");
+        assert!(output.stdout.is_empty(), "{package}: {output:?}");
+        assert!(
+            message.starts_with(&format!("reference-{package}: ")),
+            "{message}"
+        );
+        message
+    }
+
+    #[tokio::test]
+    async fn print_the_object_of_their_client() {
+        let (address, _) = server().await;
+        let url = format!("http://{address}/");
+        for (program, package) in PROGRAMS {
+            let output = output(Command::new(program).args(["download", &url])).await;
+            assert_eq!(output.status.code(), Some(0), "{package}: {output:?}");
+            let object = serde_json::from_slice(&output.stdout).expect("one JSON object");
+            let object = printed(&object);
+            assert_holds(
+                &object,
+                &json!({
+                    "client": package, "workload": "download", "url": url, "requests": 1,
+                    "completed": 1, "failed": 0, "bytes_received": 4096,
+                }),
+            );
+            assert_percentiles(&object);
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_with_2_on_a_usage_error() {
+        for (program, package) in PROGRAMS {
+            // A URI whose port only the `url` crate rejects.
+            let args = ["download", "http://127.0.0.1:99999/"];
+            let output = output(Command::new(program).args(args)).await;
+            let message = failure(&output, 2, package);
+            assert!(message.contains("\nusage: "), "{message}");
+        }
+    }
+
+    /// Only on Linux can the environment take the platform's roots away,
+    /// without which neither client can be built.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exit_with_1_when_the_client_cannot_be_built() {
+        for (program, package) in PROGRAMS {
+            let mut command = Command::new(program);
+            command
+                .args(["download", "http://127.0.0.1/"])
+                .env("SSL_CERT_FILE", "/dev/null")
+                .env_remove("SSL_CERT_DIR");
+            failure(&output(&mut command).await, 1, package);
+        }
+    }
 }
