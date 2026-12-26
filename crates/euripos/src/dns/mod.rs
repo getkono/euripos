@@ -36,9 +36,9 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// section 2.4.2: clients limit the chain).
 const MAX_ALIASES: usize = 4;
 
-/// How long the absence of records is kept where the platform reports no
-/// negative-caching TTL for it.
-const DEFAULT_NEGATIVE_TTL: Duration = Duration::from_secs(60);
+/// How long, in seconds, the absence of records is kept where the platform
+/// reports no negative-caching TTL for it.
+pub(crate) const DEFAULT_NEGATIVE_TTL: u32 = 60;
 
 /// The longest the absence of records is kept (RFC 2308, section 5).
 const MAX_NEGATIVE_TTL: Duration = Duration::from_hours(3);
@@ -53,12 +53,35 @@ pub(crate) enum Answer {
     NoRecords { negative_ttl: Option<u32> },
 }
 
+impl Answer {
+    /// This answer as reached through CNAME records, the least of whose TTLs
+    /// is `cname_ttl`; `None` where there were none. The answer holds only
+    /// while every CNAME on the way to it does.
+    pub(crate) fn through_cnames(mut self, cname_ttl: Option<u32>) -> Self {
+        if let Some(bound) = cname_ttl {
+            match &mut self {
+                Self::Records(records) => {
+                    for record in records {
+                        record.ttl = record.ttl.min(bound);
+                    }
+                }
+                Self::NoRecords { negative_ttl } => {
+                    let ttl = negative_ttl.unwrap_or(DEFAULT_NEGATIVE_TTL);
+                    *negative_ttl = Some(ttl.min(bound));
+                }
+            }
+        }
+        self
+    }
+}
+
 /// One HTTPS record as the platform returned it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Record {
     /// The wire-format RDATA (RFC 9460, section 2.2).
     pub(crate) rdata: Vec<u8>,
-    /// Its TTL, in seconds.
+    /// Its TTL, in seconds, or that of a CNAME on the way to it where that
+    /// is less.
     pub(crate) ttl: u32,
 }
 
@@ -182,11 +205,8 @@ async fn resolve(
         let records = match answer {
             None => return (HttpsRecords::Unknown, None),
             Some(Answer::NoRecords { negative_ttl }) => {
-                let negative = negative_ttl
-                    .map_or(DEFAULT_NEGATIVE_TTL, |seconds| {
-                        Duration::from_secs(u64::from(seconds))
-                    })
-                    .min(MAX_NEGATIVE_TTL);
+                let negative = negative_ttl.unwrap_or(DEFAULT_NEGATIVE_TTL);
+                let negative = Duration::from_secs(u64::from(negative)).min(MAX_NEGATIVE_TTL);
                 return (HttpsRecords::Unknown, Some(ttl.min(negative)));
             }
             Some(Answer::Records(records)) => records,
@@ -329,6 +349,25 @@ mod tests {
         assert_eq!(query_name(".", 443), None);
     }
 
+    #[test]
+    fn cnames_bound_an_answer_from_above() {
+        let none = |negative_ttl| Answer::NoRecords { negative_ttl };
+        for (negative_ttl, cname_ttl, bounded) in [
+            (Some(120), None, Some(120)),
+            (None, None, None),
+            (Some(120), Some(5), Some(5)),
+            (Some(120), Some(300), Some(120)),
+            (None, Some(5), Some(5)),
+            (None, Some(300), Some(DEFAULT_NEGATIVE_TTL)),
+        ] {
+            assert_eq!(
+                none(negative_ttl).through_cnames(cname_ttl),
+                none(bounded),
+                "{negative_ttl:?} through {cname_ttl:?}"
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_record_without_h3_means_http3_is_not_attempted() {
         let zone = Zone::new([("example.com", records(&[service(1, &["h2"])], 300))]);
@@ -420,7 +459,7 @@ mod tests {
             zone.queries(),
             ["none.example", "failing.example", "failing.example"]
         );
-        tokio::time::advance(DEFAULT_NEGATIVE_TTL).await;
+        tokio::time::advance(Duration::from_secs(u64::from(DEFAULT_NEGATIVE_TTL))).await;
         zone.lookup(&resolver, 1, "none.example", 443).await;
         assert_eq!(zone.queries().len(), 4);
     }

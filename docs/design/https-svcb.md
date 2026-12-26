@@ -55,7 +55,7 @@ A lookup costs a round trip to a resolver that is often across the access networ
 
 ### Choice
 
-1. `dns::cache::Cache` keys entries by the network the lookup ran under (where the platform names one) and the lowercase query name. An entry lives for the least TTL of the records along its alias chain, capped at a day (RFC 8767). The absence of records is kept for the negative TTL where the platform reports one (an SOA on Android and Linux, and on Windows where the list holds one) and 60 seconds where it does not (dnssd), capped at three hours (RFC 2308). A failed or timed-out query is not kept. A zero TTL keeps nothing. At 256 entries, expired entries are dropped, then the one closest to expiring.
+1. `dns::cache::Cache` keys entries by the network the lookup ran under (where the platform names one) and the lowercase query name. An entry lives for the least TTL of the records along its alias chain, and of the CNAME records the resolver followed to reach them, capped at a day (RFC 8767). A CNAME bounds the absence of records at its target the same way. On Linux hickory drops the TTL of a CNAME that leads to no records, so there the absence is kept for 60 seconds at most, whatever the SOA says: a known gap for a CNAME with a shorter TTL. The absence of records is kept for the negative TTL where the platform reports one (an SOA on Android and Linux, and on Windows where the list holds one) and 60 seconds where it does not (dnssd), capped at three hours (RFC 2308). A failed or timed-out query is not kept. A zero TTL keeps nothing. At 256 entries, expired entries are dropped, then the one closest to expiring.
 
 ### Rationale
 
@@ -63,7 +63,7 @@ The key holds only as far as the query went to the network the key names, and th
 
 ### Validated by
 
-`dns::cache::tests`, `dns::tests::answers_are_cached_per_network_for_their_ttl`, `no_records_are_cached_for_the_negative_ttl_and_failures_not_at_all`.
+`dns::cache::tests`, `dns::message::tests::a_cname_bounds_the_ttl_of_what_it_leads_to` and its counterpart in each of the other platforms' tests, `platform::linux::dns::tests::a_cname_to_no_records_is_kept_no_longer_than_the_default`, `dns::tests::cnames_bound_an_answer_from_above`, `answers_are_cached_per_network_for_their_ttl`, `no_records_are_cached_for_the_negative_ttl_and_failures_not_at_all`.
 
 ## What the records decide
 
@@ -111,7 +111,7 @@ The scope names hickory over the system configuration. The answer must follow `/
 
 ### Choice
 
-1. `platform::linux::dns::query_https`, with `hickory-resolver` 0.26 (`system-config`, `tokio`; no DNSSEC, no encrypted transport of its own). A name with no records (`NoRecordsFound`) is `NoRecords` with hickory's negative TTL; any other error is no answer.
+1. `platform::linux::dns::query_https`, with `hickory-resolver` 0.26 (`system-config`, `tokio`; no DNSSEC, no encrypted transport of its own). A name with no records (`NoRecordsFound`) is `NoRecords` with hickory's negative TTL (see "Cache" for one behind a CNAME); any other error is no answer.
 
 ### Rationale
 
@@ -138,7 +138,7 @@ The scope names dnssd for HTTPS records. Issue #14 leaves open whether dnssd ret
 
 ### Choice
 
-1. `platform::apple::dnssd::query_https`. A reply that adds an HTTPS record in class `IN` is kept, and one that adds any other record, such as a CNAME on the way to it, is not; `kDNSServiceErr_NoSuchRecord` is no records (no negative TTL is reported, so it is kept for 60 seconds); any other error is no answer. The answer is taken once a reply arrives without `kDNSServiceFlagsMoreComing`. Dropping the lookup deallocates the query, after its socket is deregistered.
+1. `platform::apple::dnssd::query_https`. A reply that adds an HTTPS record in class `IN` is kept, and one that adds any other record is not, except that a CNAME on the way to it lends its TTL as a bound; `kDNSServiceErr_NoSuchRecord` is no records (no negative TTL is reported, so it is kept for 60 seconds); any other error is no answer. The answer is taken once a reply arrives without `kDNSServiceFlagsMoreComing`. Dropping the lookup deallocates the query, after its socket is deregistered.
 
 The open question is settled for this run as **no HTTPS record means `Unknown`**: if some iOS version withholds type 65 from apps, the lookup sees no records, the origin's records are `Unknown`, and connections fall back to A/AAAA exactly as without HTTPS records. Nothing is lost against a client without HTTPS records; the feature is absent on such a version. Device verification, per iOS version, is #58.
 
