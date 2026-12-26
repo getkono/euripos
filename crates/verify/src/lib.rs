@@ -215,4 +215,22 @@ mod tests {
         assert_eq!(told.len(), 1);
         assert!(told[0].contains("Suspend"), "{told:?}");
     }
+
+    /// A process frozen before the call that gives the instruction returns.
+    ///
+    /// The sleep is an exception to CONTRIBUTING.md, "Tests": the absence is
+    /// the input, so it must last as long as counts as a suspend.
+    #[test]
+    fn a_suspend_right_after_the_instruction_is_seen() {
+        let settings = Settings {
+            step_timeout_secs: 0,
+            ..Settings::default()
+        };
+        let announce = |_: &str| std::thread::sleep(std::time::Duration::from_secs(5));
+        let report = run("suspend-resume", &settings, Some(&announce));
+        // iOS skips the check without an origin.
+        if std::env::consts::OS != "ios" {
+            assert_eq!(report.outcome, Outcome::Passed, "{}", report.to_json());
+        }
+    }
 }
