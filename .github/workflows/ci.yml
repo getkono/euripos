@@ -214,6 +214,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --workspace --all-targets --locked --target aarch64-apple-ios
       - run: mise run test:ios-sim
+      # The binaries name the iOS floor of docs/scope.md. No runner has a
+      # simulator that old, so nothing here runs on it.
+      - run: mise run apple:floor aarch64-apple-ios
+      - run: mise run apple:floor aarch64-apple-ios-sim
 
   # The device verification suite in the Apple app, on a simulator and on the
   # runner itself, with nobody there: the script takes the steps it can, and
@@ -237,6 +241,9 @@ jobs:
           --expect metering=Unmetered --expect constraint=Unconstrained
           --out verify-apple/simulator
       - run: mise run verify:macos --unattended --out verify-apple/macos
+      # As in the `ios` job: the binary names the macOS floor, and no runner
+      # has a macOS that old.
+      - run: mise run apple:floor aarch64-apple-darwin
       # The script leaves the proxy checks skipped on a Mac whose proxies it
       # cannot set; a runner is not to become one unnoticed.
       - run: test -f verify-apple/simulator/proxy.json && test -f verify-apple/macos/proxy.json

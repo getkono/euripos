@@ -9,10 +9,23 @@ An async Rust HTTP client at the level of reqwest: a library other Rust code lin
 | Platform | Targets |
 |---|---|
 | Linux | x86_64, aarch64 |
-| macOS | aarch64 |
-| Windows | x86_64, aarch64 |
-| iOS | aarch64 (device), aarch64 simulator |
+| macOS | aarch64; macOS 14 and later |
+| Windows | x86_64, aarch64; Windows 10 22H2 and later |
+| iOS | aarch64 (device), aarch64 simulator; iOS 17 and later |
 | Android | aarch64, x86_64; API 29 and later ([android.md](design/android.md)) |
+
+The versions are floors: euripos must load and work on each of them. An API newer than its platform's floor is looked up at run time, never linked, and its absence is handled (`nw_path_is_ultra_constrained` in [network-context.md](design/network-context.md)). Builds in this repository target the Apple and Android floors, which `mise.toml` sets; Windows has no such setting, so there the rule rests on review. An app that embeds euripos sets its own deployment target, at the floor or above.
+
+CI does not test every floor:
+
+| Floor | Oldest version CI runs tests on | Gap |
+|---|---|---|
+| iOS 17 | An iOS 18 simulator | No hosted runner has an iOS 17 simulator. `apple:floor` checks only the version the binaries name |
+| macOS 14 | macOS 15 | GitHub no longer hosts macOS 14. `apple:floor` checks only the version the binary names |
+| Windows 10 22H2 | Windows Server 2025 (x86_64), Windows 11 (aarch64) | No hosted runner has Windows 10 |
+| Android API 29 | None | The `android` job starts an API 29 emulator but runs no test on it (#182); the test app is #133 |
+
+No check finds a linked Apple or Windows API that is newer than the floor: the runners' systems have it, so the tests pass.
 
 HTTP semantics run on hyper 1.x and hyper-util (HTTP/1.1, HTTP/2) and h3 (HTTP/3). The client picks the protocol and tunes the transport from runtime cues:
 - network and path changes;
