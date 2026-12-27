@@ -213,13 +213,31 @@ Two request types and four reply fields do not justify `netlink-packet-route`, w
 
 A guess counts as the value it guesses. NetworkManager guesses yes from evidence on the network itself (an Android hotspot's vendor DHCP option, a cellular or Bluetooth device). Treating a likely-metered link as unmetered spends the user's data, while treating a likely-unmetered one as metered only defers background work, so a guess of yes is followed; a guess of no is followed too, because NetworkManager guesses for every connection it has no explicit setting for, and reporting `Unknown` there would leave all of those without an answer. NetworkManager's global `Metered` is that of its primary connection, which on a host it manages carries the default route.
 
-Coverage gaps, tracked in #45: the hosted CI runners do not run NetworkManager, so the D-Bus path is covered by its value mapping and by an owner that leaves a name on the session bus, and a real NetworkManager restart is not tested; a Wi-Fi or cellular interface is classified from fixtures, not from real hardware.
+Coverage gaps: the hosted CI runners do not run NetworkManager, so in CI the D-Bus path is covered by its value mapping and by an owner that leaves a name on the session bus; a real NetworkManager was checked by hand, once (Validated by). A Wi-Fi or cellular interface is classified from fixtures, not from real hardware, and no real network has made NetworkManager guess yes; #205 tracks both.
 
 ### Validated by
 
 `platform::linux::netlink::tests` (`cloned_local_and_multicast_routes_are_not_signals`, `a_flood_of_cloned_routes_in_one_datagram_is_not_a_signal`, `wireless_link_events_are_not_signals_and_other_link_events_are`, `only_global_address_changes_are_signals`, `a_rule_change_is_a_signal`, parsing of route and link replies, and `the_kernel_routes_loopback_through_lo` against the host kernel); `platform::linux::networkmanager::tests::networkmanager_metered_values_map_as_documented`, and `metering_is_answered_with_no_owner_and_unknown_once_the_owner_leaves` against a name the test owns on the session bus (it skips where there is no session bus, except under CI, where it fails; CI runs every Linux test job under `dbus-run-session`); `platform::linux::tests::the_host_network_is_named_exactly_when_a_route_exists` and `the_source_opens_with_the_first_metering_answer_and_reads` on the Linux CI runners.
 
 `platform::linux::namespace_tests` runs the monitor against a real kernel, each test in a network namespace of its own: `a_route_change_is_followed`, `an_address_change_alone_is_followed`, `a_link_change_alone_is_followed`, `an_ipv4_rule_change_alone_is_followed`, `an_ipv6_rule_change_alone_is_followed`, `split_default_routes_are_followed`, `ipv6_coming_and_going_beside_ipv4_is_not_a_new_network`, and `a_lost_notification_is_a_signal`, which overflows the socket's buffer and loses a route change. They skip, and say so in the test output, where unprivileged namespaces are not permitted, except under CI, where they fail; CI's Linux test jobs permit them.
+
+By hand, on 2026-12-27, against NetworkManager 1.58.1-4.fc45 on Fedora 45 (kernel 7.3.10, a virtual machine), at f0bbaad. NetworkManager ran on a `dbus-daemon` 1.16.6 of its own, in user, network, mount and PID namespaces with empty `/run`, `/etc/NetworkManager` and `/var/lib/NetworkManager` and a read-only sysfs, and activated a connection with a static IPv4 address and gateway on a veth link. One process, started before NetworkManager, printed `Client::watch_network_facts` throughout:
+
+| Step | NetworkManager's `Metered` | `metering()` |
+|---|---|---|
+| NetworkManager not running | None | `Unknown` |
+| `NetworkManager --no-daemon`, then `nmcli connection up uplink` | 4 (guess no) | `Unmetered` |
+| `nmcli connection modify uplink connection.metered yes` | 1 | `Metered` |
+| The same with `no` | 2 | `Unmetered` |
+| The same with `unknown` | 4 | `Unmetered`, no change published |
+| Set to `yes`, then `SIGTERM` to NetworkManager | None | `Unknown` |
+| NetworkManager started again | 1 | `Metered` |
+| Set to `no`, then `SIGTERM` | None | `Unknown` |
+| NetworkManager started again | 2 | `Unmetered` |
+| `SIGKILL` | None | `Unknown` |
+| NetworkManager started again | 2 | `Unmetered` |
+
+Each stop and start was published within 0.1 s of the process exiting or the bus name being owned. The route stayed in the kernel while NetworkManager was down, and the network identity did not change. `connection.metered` took effect on `modify` alone; `nmcli device reapply uplink` after it changed nothing. `verify metering`, in a process started while NetworkManager ran, passed with `Unmetered, then Metered`. NetworkManager was signalled directly, with the signal its systemd unit stops it with; `systemctl` was not used.
 
 ## Windows monitor
 
