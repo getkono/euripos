@@ -11,6 +11,7 @@
 //! change nothing, never reads as a network change. See
 //! `docs/design/network-context.md`.
 
+use std::fmt;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::sync::mpsc;
@@ -23,6 +24,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::NetworkFacts;
 use crate::facts::NetworkId;
+use crate::marker::NotUnwindSafe;
 use crate::platform;
 
 /// How long the platform must stay quiet after a signal before the facts are
@@ -171,16 +173,22 @@ impl Hash for Stay {
     }
 }
 
-/// Publishes `reading`, then ends the stay if it leaves the network published
-/// before it: whoever sees the stay end reads the facts that ended it.
+/// Publishes `reading`, and ends the stay if it leaves the network published
+/// before it.
+///
+/// The stay ends while the facts are locked, so both orders hold: whoever
+/// reads the new facts finds the stay over, and whoever sees the stay end
+/// reads the facts that ended it.
 fn publish(facts: &watch::Sender<Reading>, stay: &watch::Sender<u64>, reading: Reading) {
-    let before = facts.send_replace(reading);
-    let event = NetworkEvent::between(&before, &facts.borrow());
-    if before.facts.network.is_some()
-        && matches!(event, Some(NetworkEvent::Changed(_) | NetworkEvent::Lost))
-    {
-        stay.send_modify(|number| *number += 1);
-    }
+    facts.send_modify(|published| {
+        let before = std::mem::replace(published, reading);
+        let event = NetworkEvent::between(&before, published);
+        if before.facts.network.is_some()
+            && matches!(event, Some(NetworkEvent::Changed(_) | NetworkEvent::Lost))
+        {
+            stay.send_modify(|number| *number += 1);
+        }
+    });
 }
 
 /// The process-wide network monitor.
@@ -264,10 +272,28 @@ impl NetworkMonitor {
         self.facts.borrow().facts.clone()
     }
 
+    /// The facts now and each change to them, from a monitor this starts if
+    /// need be, without waiting for its first reading. Where
+    /// [`global`](Self::global) is `None`, nothing is known and nothing
+    /// changes.
+    pub(crate) fn watch() -> NetworkFactsWatcher {
+        Self::started().map_or_else(
+            // The sender is gone, as a stopped monitor's is.
+            || NetworkFactsWatcher::new(watch::channel(Reading::UNKNOWN).1),
+            Self::watcher,
+        )
+    }
+
+    /// `self.facts` is never marked as seen, so a clone of it has the latest
+    /// reading still to see, or the first one to wait for.
+    fn watcher(&self) -> NetworkFactsWatcher {
+        NetworkFactsWatcher::new(self.facts.clone())
+    }
+
     /// The changes published from now on.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "for callers that follow the facts, #91")
+        expect(dead_code, reason = "for what the pool does on a resume, #16")
     )]
     pub(crate) fn changes(&self) -> Changes {
         let mut facts = self.facts.clone();
@@ -281,7 +307,7 @@ impl NetworkMonitor {
 /// newest.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "for callers that follow the facts, #91")
+    expect(dead_code, reason = "for what the pool does on a resume, #16")
 )]
 pub(crate) struct Changes {
     facts: watch::Receiver<Reading>,
@@ -290,7 +316,7 @@ pub(crate) struct Changes {
 
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "for callers that follow the facts, #91")
+    expect(dead_code, reason = "for what the pool does on a resume, #16")
 )]
 impl Changes {
     /// Resolves to the next change, or `None` once the monitor has stopped.
@@ -304,6 +330,76 @@ impl Changes {
                 return event;
             }
         }
+    }
+}
+
+/// Follows what the platform reports about the network, without polling.
+///
+/// Made by [`Client::watch_network_facts`](crate::Client::watch_network_facts).
+/// [`next`](Self::next) resolves to the facts as they are, and then each time
+/// any of them changes:
+///
+/// - A change of [`NetworkFacts::network`] alone is reported, so a caller can
+///   restart what it measures per network.
+/// - Facts equal to the ones returned last are not. In particular, the end of
+///   Doze on Android is not reported when the network is the same after it.
+/// - A caller that reads slowly gets the latest facts, not every one between:
+///   it does not learn of a network the device left and came back to since
+///   the last call.
+///
+/// A new network, or the loss of one, is reported once it has lasted about
+/// half a second. Dropping the watcher affects nothing else.
+#[must_use = "a watcher reports nothing until `next` is awaited"]
+pub struct NetworkFactsWatcher {
+    readings: watch::Receiver<Reading>,
+    /// The facts returned last.
+    last: Option<NetworkFacts>,
+    _unwind: NotUnwindSafe,
+}
+
+impl NetworkFactsWatcher {
+    fn new(readings: watch::Receiver<Reading>) -> Self {
+        Self {
+            readings,
+            last: None,
+            _unwind: NotUnwindSafe::default(),
+        }
+    }
+
+    /// Resolves to the current facts on the first call, and to the facts
+    /// after the next change on each later one.
+    ///
+    /// The first call waits for the process's first reading of the network,
+    /// if that is not in yet, without blocking the thread. Where the platform
+    /// reports nothing about the network, it resolves to facts that are all
+    /// `Unknown`.
+    ///
+    /// Resolves to `None` once no change can follow, because nothing watches
+    /// the network. It needs no runtime, and is cancel-safe: dropping the
+    /// future loses no change.
+    pub async fn next(&mut self) -> Option<NetworkFacts> {
+        loop {
+            let facts = if self.readings.changed().await.is_ok() {
+                self.readings.borrow_and_update().facts.clone()
+            } else if self.last.is_none() {
+                // The monitor ended before its first reading.
+                NetworkFacts::UNKNOWN
+            } else {
+                return None;
+            };
+            if self.last.as_ref() != Some(&facts) {
+                self.last = Some(facts.clone());
+                return Some(facts);
+            }
+        }
+    }
+}
+
+impl fmt::Debug for NetworkFactsWatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetworkFactsWatcher")
+            .field("last", &self.last)
+            .finish_non_exhaustive()
     }
 }
 
@@ -405,7 +501,10 @@ async fn absorb_until<S: Source>(source: &mut S, at: Instant) {
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::future::Future;
+    use std::pin::pin;
     use std::rc::Rc;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
     use std::time::Duration;
 
     use tokio::sync::mpsc;
@@ -457,6 +556,143 @@ mod tests {
         }
     }
 
+    /// What `future` resolves to without waiting, if it does.
+    async fn ready<T>(future: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            value = future => Some(value),
+            () = std::future::ready(()) => None,
+        }
+    }
+
+    /// A waker that calls a function, on the thread that wakes it.
+    struct OnWake<F>(F);
+
+    impl<F: Fn() + Send + Sync + 'static> OnWake<F> {
+        fn waker(call: F) -> Waker {
+            Waker::from(Arc::new(Self(call)))
+        }
+    }
+
+    impl<F: Fn() + Send + Sync + 'static> Wake for OnWake<F> {
+        fn wake(self: Arc<Self>) {
+            (self.0)();
+        }
+    }
+
+    // No tokio runtime here: whatever polls the future is told to poll again.
+    #[test]
+    fn a_watcher_needs_no_runtime() {
+        let (tx, rx) = tokio::sync::watch::channel(Reading::UNKNOWN);
+        let mut watcher = monitor(rx).watcher();
+        for reading in [on(1), on(2)] {
+            let (wake, woken) = std::sync::mpsc::channel();
+            let waker = OnWake::waker(move || wake.send(()).unwrap());
+            let mut cx = Context::from_waker(&waker);
+            let mut next = pin!(watcher.next());
+            assert_eq!(next.as_mut().poll(&mut cx), Poll::Pending);
+            tx.send_replace(reading.clone());
+            assert_eq!(woken.try_recv(), Ok(()));
+            assert_eq!(
+                next.as_mut().poll(&mut cx),
+                Poll::Ready(Some(reading.facts))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_watcher_waits_for_the_first_reading_and_then_reports_each_change() {
+        let (tx, rx) = tokio::sync::watch::channel(Reading::UNKNOWN);
+        let monitor = monitor(rx);
+        let mut watcher = monitor.watcher();
+        assert_eq!(ready(watcher.next()).await, None, "nothing is read yet");
+        // The second differs from the first in its network alone, the third
+        // from the second in its metering alone.
+        for reading in [on(1), on(2), metered(2), lost()] {
+            tx.send_replace(reading.clone());
+            assert_eq!(ready(watcher.next()).await, Some(Some(reading.facts)));
+            assert_eq!(ready(watcher.next()).await, None, "nothing changed");
+        }
+    }
+
+    // Unknown facts are a reading like any other: the watcher does not wait
+    // for better ones.
+    #[tokio::test]
+    async fn a_watcher_reports_a_first_reading_that_knows_nothing() {
+        let (tx, rx) = tokio::sync::watch::channel(Reading::UNKNOWN);
+        let mut watcher = monitor(rx).watcher();
+        tx.send_replace(Reading::UNKNOWN);
+        let first = ready(watcher.next()).await;
+        assert_eq!(first, Some(Some(NetworkFacts::UNKNOWN)));
+    }
+
+    #[tokio::test]
+    async fn a_watcher_leaves_out_readings_whose_facts_are_the_same() {
+        let (tx, rx) = tokio::sync::watch::channel(Reading::UNKNOWN);
+        let mut watcher = monitor(rx).watcher();
+        tx.send_replace(on(1));
+        assert_eq!(ready(watcher.next()).await, Some(Some(on(1).facts)));
+        tx.send_replace(resumed(on(1), 1));
+        assert_eq!(ready(watcher.next()).await, None, "only a block ended");
+        tx.send_replace(on(2));
+        tx.send_replace(on(1));
+        assert_eq!(ready(watcher.next()).await, None, "it is back");
+    }
+
+    #[tokio::test]
+    async fn a_slow_or_late_watcher_gets_the_latest_facts() {
+        let (tx, rx) = tokio::sync::watch::channel(Reading::UNKNOWN);
+        let monitor = monitor(rx);
+        let mut slow = monitor.watcher();
+        for reading in [on(1), on(2), metered(3)] {
+            tx.send_replace(reading);
+        }
+        let mut late = monitor.watcher();
+        for watcher in [&mut slow, &mut late] {
+            assert_eq!(ready(watcher.next()).await, Some(Some(metered(3).facts)));
+            assert_eq!(ready(watcher.next()).await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_watcher_leaves_the_monitor_and_other_watchers_as_they_were() {
+        let (tx, rx) = tokio::sync::watch::channel(Reading::UNKNOWN);
+        let monitor = monitor(rx);
+        let mut kept = monitor.watcher();
+        let mut dropped = monitor.watcher();
+        tx.send_replace(on(1));
+        assert_eq!(ready(dropped.next()).await, Some(Some(on(1).facts)));
+        drop(dropped);
+        assert_eq!(ready(kept.next()).await, Some(Some(on(1).facts)));
+        tx.send_replace(on(2));
+        assert_eq!(monitor.facts(), on(2).facts);
+        assert_eq!(ready(kept.next()).await, Some(Some(on(2).facts)));
+    }
+
+    #[tokio::test]
+    async fn a_watcher_ends_with_the_monitor_after_one_answer() {
+        let (tx, rx) = tokio::sync::watch::channel(Reading::UNKNOWN);
+        let monitor = monitor(rx);
+        let mut before_a_reading = monitor.watcher();
+        let mut after_one = monitor.watcher();
+        tx.send_replace(on(1));
+        assert_eq!(ready(after_one.next()).await, Some(Some(on(1).facts)));
+        drop(tx);
+        assert_eq!(ready(after_one.next()).await, Some(None));
+        assert_eq!(
+            ready(before_a_reading.next()).await,
+            Some(Some(on(1).facts))
+        );
+        assert_eq!(ready(before_a_reading.next()).await, Some(None));
+
+        // One that never read anything, as where nothing can be observed.
+        let (_, rx) = tokio::sync::watch::channel(Reading::UNKNOWN);
+        let mut watcher = super::NetworkFactsWatcher::new(rx);
+        let first = ready(watcher.next()).await;
+        assert_eq!(first, Some(Some(NetworkFacts::UNKNOWN)));
+        assert_eq!(ready(watcher.next()).await, Some(None));
+    }
+
     #[test]
     fn a_stay_ends_when_its_network_is_left_and_not_otherwise() {
         let (facts, _facts) = tokio::sync::watch::channel(Reading::UNKNOWN);
@@ -476,6 +712,26 @@ mod tests {
         publish(&facts, &number, on(2));
         assert!(!none.is_over(), "there was no network to leave");
         assert_ne!(Stay::current(&now), second, "a return is another stay");
+    }
+
+    // A request sent on the news of a change must not find a connection of
+    // the network just left.
+    #[test]
+    fn a_stay_is_over_before_a_watcher_is_told_of_the_change() {
+        let (facts, seen) = tokio::sync::watch::channel(on(1));
+        let (number, now) = tokio::sync::watch::channel(0);
+        let mut watcher = super::NetworkFactsWatcher::new(seen);
+        for reading in [on(2), lost()] {
+            let stay = Stay::current(&now);
+            let (wake, over_when_woken) = std::sync::mpsc::channel();
+            let waker = OnWake::waker(move || wake.send(stay.is_over()).unwrap());
+            let mut next = pin!(watcher.next());
+            let polled = next.as_mut().poll(&mut Context::from_waker(&waker));
+            assert_eq!(polled, Poll::Pending);
+            publish(&facts, &number, reading);
+            assert_eq!(over_when_woken.try_recv(), Ok(true));
+            assert!(next.poll(&mut Context::from_waker(&waker)).is_ready());
+        }
     }
 
     /// A platform whose readings and signals the test sets.

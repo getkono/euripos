@@ -12,7 +12,7 @@ use tokio::time::Instant;
 use crate::cookies::Jar;
 use crate::decompress;
 use crate::marker::NotUnwindSafe;
-use crate::monitor::NetworkMonitor;
+use crate::monitor::{NetworkFactsWatcher, NetworkMonitor};
 use crate::pool::{Dst, Lease, Pool, Sent};
 use crate::retry::{Attempts, Policy};
 use crate::timeout::{Timeouts, deadline, until};
@@ -259,10 +259,37 @@ impl Client {
     ///
     /// A fact the platform does not report is `Unknown`. The first call in a
     /// process waits for the first reading of the network, for up to half a
-    /// second; later calls return at once.
+    /// second; later calls return at once. Where the thread must not block,
+    /// such as an app's main thread, await the first facts of
+    /// [`watch_network_facts`](Self::watch_network_facts) instead.
     #[must_use]
     pub fn network_facts(&self) -> NetworkFacts {
         NetworkMonitor::global().map_or(NetworkFacts::UNKNOWN, NetworkMonitor::facts)
+    }
+
+    /// Follow what the platform reports about the network: the facts now, and
+    /// then each change to them.
+    ///
+    /// Returns at once: the wait for the first reading of the network is in
+    /// [`NetworkFactsWatcher::next`]. What to do about a change is the
+    /// caller's decision; this one holds its bulk transfers while the network
+    /// is not known to be unmetered:
+    ///
+    /// ```no_run
+    /// use euripos::{Client, Metering};
+    ///
+    /// # async fn run(client: Client) {
+    /// let mut watcher = client.watch_network_facts();
+    /// while let Some(facts) = watcher.next().await {
+    ///     match facts.metering() {
+    ///         Metering::Unmetered => println!("start the held transfers"),
+    ///         _ => println!("hold them, and stop the running ones"),
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    pub fn watch_network_facts(&self) -> NetworkFactsWatcher {
+        NetworkMonitor::watch()
     }
 }
 

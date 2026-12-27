@@ -1,5 +1,7 @@
-//! `Client::network_facts` through the public API, on the host's real
-//! network.
+//! `Client::network_facts` and `Client::watch_network_facts` through the
+//! public API, on the host's real network.
+
+use std::time::Duration;
 
 use euripos::{Client, IpAvailability};
 
@@ -27,6 +29,21 @@ fn facts_are_read_without_a_runtime_and_agree_between_clients() {
     let second = Client::new().network_facts();
     // One monitor per process: both clients read the same network.
     assert_eq!(first.network(), second.network());
+}
+
+/// The first facts a watcher gives are read, not a placeholder for a reading
+/// still to come: `network_facts` has nothing to add to them.
+#[tokio::test]
+async fn a_watcher_starts_with_the_facts_as_they_are() {
+    let client = Client::new();
+    let mut watcher = client.watch_network_facts();
+    let first = tokio::time::timeout(Duration::from_secs(20), watcher.next())
+        .await
+        .expect("the first reading comes")
+        .expect("the current facts come before the end");
+    let now = client.network_facts();
+    assert_eq!(first.network(), now.network());
+    assert_eq!(first.ipv4(), now.ipv4());
 }
 
 #[tokio::test]

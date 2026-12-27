@@ -10,8 +10,10 @@ use std::sync::OnceLock;
 ///
 /// Every fact may be `Unknown`: a fact the platform cannot observe is never
 /// reported as its most likely value. Read one with
-/// [`Client::network_facts`](crate::Client::network_facts). Facts are added
-/// as getters, so the struct can grow without a breaking change; it is not
+/// [`Client::network_facts`](crate::Client::network_facts), and follow its
+/// changes with
+/// [`Client::watch_network_facts`](crate::Client::watch_network_facts). Facts
+/// are added as getters, so the struct can grow without a breaking change; it is not
 /// `Copy`, so a later fact need not be either.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NetworkFacts {
