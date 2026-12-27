@@ -324,7 +324,7 @@ fn path_matches(path: &str, cookie_path: &str) -> bool {
 /// A cookie date parsed by the algorithm of RFC 6265 §5.1.1, which accepts
 /// every format servers send: IMF-fixdate, RFC 850, asctime and Netscape's
 /// dashed form.
-fn parse_date(value: &str) -> Option<SystemTime> {
+pub(crate) fn parse_date(value: &str) -> Option<SystemTime> {
     let is_delimiter = |c: char| matches!(c, '\x09' | '\x20'..='\x2f' | '\x3b'..='\x40' | '\x5b'..='\x60' | '\x7b'..='\x7e');
     let (mut time, mut day, mut month, mut year) = (None, None, None, None);
     for token in value.split(is_delimiter).filter(|token| !token.is_empty()) {

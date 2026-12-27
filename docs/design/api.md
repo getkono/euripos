@@ -86,7 +86,7 @@ A caller deciding what to do about a failure needs to know what failed, not whic
 
 ### Rationale
 
-An opaque struct can carry a source and later context (the request's URI, the network it ran on) without a breaking change; a public enum (option 2) cannot. Matching on one `Copy` kind is exhaustive-checkable apart from the wildcard and needs no predicate per variant (option 3). Whether a request may be retried depends on the kind *and* the request's idempotency and how far it got, so no kind alone decides it: retry classification is designed with the retry policy (#7), which may add a predicate where the kind does decide. `NetworkChanged` is its own kind because the remedy differs from `Connect`: the request may succeed at once on the new network. `Error` is not `UnwindSafe`, because its boxed source is not; adding it later is not breaking.
+An opaque struct can carry a source and later context (the request's URI, the network it ran on) without a breaking change; a public enum (option 2) cannot. Matching on one `Copy` kind is exhaustive-checkable apart from the wildcard and needs no predicate per variant (option 3). Whether a request may be retried depends on the kind *and* the request's idempotency and how far it got, so no kind alone decides it, and no predicate is offered: a caller that wants retries turns on the client's own policy ([retry.md](retry.md)), which sees all three. `NetworkChanged` is its own kind because the remedy differs from `Connect`: the request may succeed at once on the new network. `Error` is not `UnwindSafe`, because its boxed source is not; adding it later is not breaking.
 
 ### Validated by
 
@@ -189,9 +189,15 @@ The reqwest-parity features (#8) add the knobs whose right value only the caller
 | `extra_root_certificates` and `only_root_certificates` (default: the platform's roots) | reqwest's `tls_certs_merge` and `tls_certs_only`; a server whose certificate a private CA issued has no other way in ([tls.md](tls.md), "Root certificates") |
 | `identity(Identity)` (default: none) | reqwest's `identity`; a server that requires mutual TLS has no other way in ([tls.md](tls.md), "Client certificate") |
 
+One knob tunes behaviour and has no evidence yet, so it is off (Principle 3):
+
+| Knob | Evidence |
+|---|---|
+| `max_retries` (default 0) | None yet: #199 measures it and sets the default. How many times a failed request that is safe to repeat is sent again; the marker `Idempotent`, in a request's extensions, says a `POST` is one ([retry.md](retry.md)) |
+
 ### Rationale
 
-Each of the four timeouts bounds a distinct failure the scope names, and each has a remedy only the caller knows (a long upload needs a longer total). An unbounded request is the reqwest gap the scope lists, so disabling one (option 2) is not offered: a caller who needs a very long bound sets one. Every other tuning knob waits for its evidence; a parity setting waits only for its design section.
+Each of the four timeouts bounds a distinct failure the scope names, and each has a remedy only the caller knows (a long upload needs a longer total). An unbounded request is the reqwest gap the scope lists, so disabling one (option 2) is not offered: a caller who needs a very long bound sets one. Every other tuning knob waits for its evidence, or is off until it has some; a parity setting waits only for its design section.
 
 ### Validated by
 

@@ -6,12 +6,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http::{Request, Response, header};
+use hyper::body::Incoming;
+use tokio::time::Instant;
 
 use crate::cookies::Jar;
 use crate::decompress;
 use crate::marker::NotUnwindSafe;
 use crate::monitor::NetworkMonitor;
-use crate::pool::{Dst, Pool, Sent};
+use crate::pool::{Dst, Lease, Pool, Sent};
+use crate::retry::{Attempts, Policy};
 use crate::timeout::{Timeouts, deadline, until};
 use crate::tls::{self, Trust};
 use crate::{Body, Certificate, Error, ErrorKind, Identity, NetworkFacts, TimeoutKind};
@@ -26,6 +29,8 @@ use crate::{Proxy, proxy, redirect};
 pub struct Client {
     timeouts: Timeouts,
     max_redirects: u32,
+    /// The retry policy, when the client retries.
+    retry: Option<Arc<Policy>>,
     /// The cookie store, when the client keeps one.
     cookies: Option<Arc<Jar>>,
     proxy: Arc<proxy::Setting>,
@@ -38,6 +43,10 @@ impl fmt::Debug for Client {
         f.debug_struct("Client")
             .field("timeouts", &self.timeouts)
             .field("max_redirects", &self.max_redirects)
+            .field(
+                "max_retries",
+                &self.retry.as_ref().map_or(0, |retry| retry.max()),
+            )
             .field("cookie_store", &self.cookies.is_some())
             .field("proxy", &self.proxy)
             .finish_non_exhaustive()
@@ -64,8 +73,9 @@ impl Client {
     /// [`Body::from_json`], sets `Content-Type` unless the request already
     /// has one. Redirects are followed as
     /// [`ClientBuilder::max_redirects`] describes, and the response is the
-    /// last one in the chain. With the `gzip`, `brotli` or `zstd` feature
-    /// on, a request without `Accept-Encoding` or `Range` asks for those
+    /// last one in the chain. A request that fails is sent again only as
+    /// [`ClientBuilder::max_retries`] describes. With the `gzip`, `brotli` or
+    /// `zstd` feature on, a request without `Accept-Encoding` or `Range` asks for those
     /// codings, and a response in one of them is decoded as it is read, its
     /// `Content-Encoding` and `Content-Length` removed; a request that sets
     /// `Accept-Encoding` gets the response as sent. The response body
@@ -122,10 +132,10 @@ impl Client {
             mut uri,
             version,
             mut headers,
-            extensions,
+            mut extensions,
             ..
         } = parts;
-        let mut extensions = Some(extensions);
+        let mut attempts = Attempts::new(self.retry.clone(), &extensions, total);
         // The client asks for the codings it decodes, unless the caller
         // chose its own or asks for a range, whose bytes are of the
         // encoded body (RFC 9110 §14.1.1).
@@ -138,8 +148,10 @@ impl Client {
         };
         let mut redirects = 0;
         let response = loop {
-            // A body is copied only while a redirect could need it again.
-            let replay = if self.max_redirects > redirects {
+            let may_retry = attempts.may_retry(&method);
+            // A body is copied only while a redirect or a retry could need it
+            // again.
+            let mut replay = if may_retry || self.max_redirects > redirects {
                 body.try_clone()
             } else {
                 None
@@ -149,9 +161,7 @@ impl Client {
             *request.uri_mut() = uri.clone();
             *request.version_mut() = version;
             *request.headers_mut() = headers.clone();
-            if let Some(extensions) = extensions.take() {
-                *request.extensions_mut() = extensions;
-            }
+            request.extensions_mut().clone_from(&extensions);
             if let Some(jar) = &self.cookies
                 && !headers.contains_key(header::COOKIE)
                 && let Some(cookie) = jar.header(&uri)
@@ -164,22 +174,24 @@ impl Client {
                     .insert(header::ACCEPT_ENCODING, accept_encoding.clone());
             }
             let dst = Dst::from_uri(&uri)?;
-            // The platform may take a while to say which proxy to use (a
-            // PAC script to fetch and run), all within the total timeout.
-            let (response, lease) = until(total, TimeoutKind::Total, async {
-                loop {
-                    let stay = self.pool.stay();
-                    let routes = dst.clone().routes(&self.proxy, stay).await?;
-                    match self.pool.send(routes, request).await? {
-                        Sent::Answered(response, lease) => return Ok((response, lease)),
-                        Sent::Moved(unsent) => request = unsent,
-                    }
-                }
-            })
-            .await?;
-            if let Some(jar) = &self.cookies {
+            let sent = until(total, TimeoutKind::Total, self.exchange(&dst, request)).await;
+            if let Ok((response, _)) = &sent
+                && let Some(jar) = &self.cookies
+            {
                 jar.store(&uri, response.headers().get_all(header::SET_COOKIE));
             }
+            if may_retry
+                && let Some(replay) = &mut replay
+                && let Some(wait) =
+                    attempts.retry(sent.as_ref().map(|(response, _)| response), Instant::now())
+            {
+                // The connection is not held through the wait.
+                drop(sent);
+                tokio::time::sleep(wait).await;
+                body = std::mem::take(replay);
+                continue;
+            }
+            let (response, lease) = sent?;
             let response =
                 response.map(|incoming| Body::streaming(incoming, lease, read_stall, total));
             if self.max_redirects == 0 {
@@ -206,6 +218,8 @@ impl Client {
                 Body::empty()
             };
             redirects += 1;
+            // They are the caller's for the request it built.
+            extensions.clear();
             redirect::strip(&mut headers, &uri, &next.uri, next.keep_body);
             method = next.method;
             uri = next.uri;
@@ -215,6 +229,26 @@ impl Client {
         } else {
             response
         })
+    }
+
+    /// Sends `request` to `dst` once, by the routes that are current when it
+    /// can be sent, and resolves to the response head.
+    ///
+    /// The platform may take a while to say which proxy to use (a PAC script
+    /// to fetch and run), so the caller bounds this too.
+    async fn exchange(
+        &self,
+        dst: &Dst,
+        mut request: Request<Body>,
+    ) -> Result<(Response<Incoming>, Lease), Error> {
+        loop {
+            let stay = self.pool.stay();
+            let routes = dst.clone().routes(&self.proxy, stay).await?;
+            match self.pool.send(routes, request).await? {
+                Sent::Answered(response, lease) => return Ok((response, lease)),
+                Sent::Moved(unsent) => request = unsent,
+            }
+        }
     }
 
     /// What the platform reports about the network the client is using now.
@@ -236,19 +270,20 @@ impl Default for Client {
 
 /// Builds a [`Client`].
 ///
-/// The settings are the four timeouts, how many redirects to follow,
-/// whether to keep cookies, the proxy, the root certificates to trust, and
-/// the certificate to present. Each timeout is finite: it can be
-/// changed but not turned off. The defaults are 10 seconds to connect, 10
-/// seconds for the TLS handshake, 30 seconds for the whole request, 30
-/// seconds for a read that receives nothing, 10 redirects, no cookie store,
-/// the platform's proxy, the platform's root certificates, and no client
-/// certificate.
+/// The settings are the four timeouts, how many redirects to follow, how
+/// many times to retry, whether to keep cookies, the proxy, the root
+/// certificates to trust, and the certificate to present. Each timeout is
+/// finite: it can be changed but not turned off. The defaults are 10 seconds
+/// to connect, 10 seconds for the TLS handshake, 30 seconds for the whole
+/// request, 30 seconds for a read that receives nothing, 10 redirects, no
+/// retry, no cookie store, the platform's proxy, the platform's root
+/// certificates, and no client certificate.
 #[derive(Debug)]
 #[must_use]
 pub struct ClientBuilder {
     timeouts: Timeouts,
     max_redirects: u32,
+    max_retries: u32,
     cookie_store: bool,
     proxy: proxy::Setting,
     tls: tls::Settings,
@@ -260,6 +295,7 @@ impl ClientBuilder {
         Self {
             timeouts: Timeouts::default(),
             max_redirects: redirect::DEFAULT_MAX_REDIRECTS,
+            max_retries: 0,
             cookie_store: false,
             proxy: proxy::Setting::default(),
             tls: tls::Settings::default(),
@@ -374,6 +410,34 @@ impl ClientBuilder {
         self
     }
 
+    /// How many times a request is sent again when it fails in a way that may
+    /// pass. Defaults to `0`: the failure is returned at once.
+    ///
+    /// Only a request with an idempotent method (RFC 9110 §9.2.2: `GET`,
+    /// `HEAD`, `OPTIONS`, `TRACE`, `PUT` or `DELETE`) or marked
+    /// [`Idempotent`](crate::Idempotent) is sent again, and only when its
+    /// body is held in memory, not one from [`Body::wrap`]. It is sent again
+    /// when no connection could be made, when the connection broke or timed
+    /// out before the response, when the network changed
+    /// ([`ErrorKind::NetworkChanged`](crate::ErrorKind::NetworkChanged)), and
+    /// when the server answered `429` or `503`. A failure while the response
+    /// body is read is returned to its reader.
+    ///
+    /// Before each retry the client waits, longer each time, and at least as
+    /// long as the server's `Retry-After` asks. After a network change it
+    /// does not wait. All of it runs under one
+    /// [`total_timeout`](Self::total_timeout): a wait that would outlast that
+    /// is not started, and the last error or response is returned. The
+    /// client also limits how many retries it sends in all, so while many of
+    /// its requests fail, some are not sent again.
+    ///
+    /// A request that never reached the server, because its reused
+    /// connection had closed, is sent again whatever this is set to.
+    pub fn max_retries(mut self, max: u32) -> Self {
+        self.max_retries = max;
+        self
+    }
+
     /// How long establishing the transport connection may take, from
     /// resolving the name to the connection being open. Defaults to 10
     /// seconds.
@@ -425,6 +489,7 @@ impl ClientBuilder {
         Client {
             timeouts: self.timeouts,
             max_redirects: self.max_redirects,
+            retry: Policy::new(self.max_retries).map(Arc::new),
             cookies: self.cookie_store.then(Arc::default),
             proxy: Arc::new(self.proxy),
             pool: Arc::new(Pool::new(self.timeouts, trust)),
@@ -472,6 +537,58 @@ mod tests {
     fn builder_records_the_redirect_limit_and_defaults_to_ten() {
         assert_eq!(Client::new().max_redirects, 10);
         assert_eq!(Client::builder().max_redirects(0).build().max_redirects, 0);
+    }
+
+    #[test]
+    fn retries_are_off_by_default_and_share_a_budget_between_clones() {
+        assert!(Client::new().retry.is_none());
+        let client = Client::builder().max_retries(2).build();
+        let clone = client.clone();
+        let (Some(policy), Some(cloned)) = (&client.retry, &clone.retry) else {
+            panic!("both clients retry");
+        };
+        assert_eq!(policy.max(), 2);
+        assert!(std::sync::Arc::ptr_eq(policy, cloned));
+    }
+
+    /// The request reaches the origin through a proxy on this host: one to
+    /// this host itself has no network to lose.
+    #[tokio::test]
+    async fn a_request_whose_network_changed_is_sent_again_on_the_new_one() {
+        use crate::monitor::Stay;
+        use crate::pool::Pool;
+        use crate::tls::Trust;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let proxy = format!("http://{}", listener.local_addr().expect("address"));
+        let (number, now) = tokio::sync::watch::channel(0);
+        let network = std::sync::Arc::new(move || Some(Stay::current(&now)));
+        let mut client = Client::builder()
+            .proxy(crate::Proxy::new(&proxy).expect("proxy"))
+            .max_retries(1)
+            .build();
+        client.pool = std::sync::Arc::new(Pool::on(client.timeouts, Trust::platform(), network));
+
+        let request = http::Request::get("http://origin.example/")
+            .body(())
+            .expect("request");
+        let sent = tokio::spawn(client.send(request));
+        let mut buffer = [0; 1024];
+        let (mut first, _) = listener.accept().await.expect("the first attempt");
+        assert!(first.read(&mut buffer).await.expect("a request") > 0);
+        number.send_modify(|number| *number += 1);
+        drop(first);
+        let (mut second, _) = listener.accept().await.expect("the second attempt");
+        assert!(second.read(&mut buffer).await.expect("a request") > 0);
+        second
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+            .await
+            .expect("answer");
+        let response = sent.await.expect("it does not panic").expect("an answer");
+        assert_eq!(response.status(), http::StatusCode::OK);
     }
 
     #[test]
@@ -774,6 +891,8 @@ mod tests {
         /// What an HTTP/2 server does with a request it is sent.
         enum Reply {
             Refuse,
+            /// Closes the connection, saying nothing over HTTP/2.
+            Break,
             Answer,
         }
 
@@ -796,6 +915,7 @@ mod tests {
                         seen.fetch_add(1, Ordering::SeqCst);
                         match replies.next().unwrap_or(Reply::Answer) {
                             Reply::Refuse => respond.send_reset(h2::Reason::REFUSED_STREAM),
+                            Reply::Break => break,
                             Reply::Answer => {
                                 respond
                                     .send_response(Response::new(()), false)
@@ -831,6 +951,28 @@ mod tests {
                 .expect("the second attempt is answered");
             assert_eq!(text(response.into_body()).await, "hello");
             assert_eq!(requests.load(Ordering::SeqCst), 2);
+        }
+
+        /// A connection that ends without a `GOAWAY` does not say whether the
+        /// request was processed, so only a client that retries sends it
+        /// again.
+        #[tokio::test]
+        async fn a_request_whose_h2_connection_breaks_is_sent_again_only_by_policy() {
+            for (max, requests_seen) in [(0, 1), (1, 2)] {
+                let (server, requests) = refusing(vec![Reply::Break]).await;
+                let builder = Client::builder().no_proxy().max_retries(max);
+                let mut request = post(&server, Body::from("body"));
+                *request.method_mut() = Method::PUT;
+                let sent = client_with(&server, builder).send(request).await;
+                if max == 0 {
+                    let error = sent.expect_err("the connection broke");
+                    assert_eq!(error.kind(), ErrorKind::Protocol);
+                } else {
+                    let response = sent.expect("the retry is answered");
+                    assert_eq!(text(response.into_body()).await, "hello");
+                }
+                assert_eq!(requests.load(Ordering::SeqCst), requests_seen);
+            }
         }
 
         /// A server that keeps refusing fails the request after a bounded
