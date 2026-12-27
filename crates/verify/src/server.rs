@@ -16,7 +16,7 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rustls::ServerConfig;
@@ -48,6 +48,8 @@ pub(crate) struct FaultServer {
 #[derive(Default)]
 struct Events {
     connections: AtomicUsize,
+    /// The PAC script was asked for.
+    script_fetched: AtomicBool,
     /// A connection was closed or reset on purpose.
     ended: Notify,
     /// A client refused the certificate with a TLS alert.
@@ -76,7 +78,7 @@ impl FaultServer {
     /// `Proxy-Authorization` value `credentials`.
     pub(crate) async fn start_on(port: u16, credentials: Option<&'static str>) -> io::Result<Self> {
         Self::accept(port, move |address, mut tcp, events| async move {
-            if let Ok(end) = serve(&mut tcp, address, credentials).await {
+            if let Ok(end) = serve(&mut tcp, address, credentials, &events).await {
                 if matches!(end, End::Reset) {
                     let _ = tcp.set_zero_linger();
                 }
@@ -108,7 +110,7 @@ impl FaultServer {
             async move {
                 match acceptor.accept(tcp).await {
                     Ok(mut tls) => {
-                        let _ = serve(&mut tls, address, None).await;
+                        let _ = serve(&mut tls, address, None, &events).await;
                     }
                     Err(error) if is_alert(&error) => events.refused.notify_one(),
                     Err(_) => {}
@@ -149,6 +151,11 @@ impl FaultServer {
     /// How many connections the server has accepted.
     pub(crate) fn connections(&self) -> usize {
         self.events.connections.load(Ordering::Relaxed)
+    }
+
+    /// Whether anything has asked the server for its PAC script.
+    pub(crate) fn script_fetched(&self) -> bool {
+        self.events.script_fetched.load(Ordering::Relaxed)
     }
 
     /// Waits until the server has closed or reset a connection; `false`
@@ -210,6 +217,7 @@ async fn serve(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     address: SocketAddr,
     credentials: Option<&str>,
+    events: &Events,
 ) -> io::Result<End> {
     let mut stream = BufReader::new(stream);
     loop {
@@ -228,10 +236,17 @@ async fn serve(
                 stream.read_u8().await?;
                 continue;
             }
-            "/proxy.pac" => (
-                "200 OK",
-                format!("function FindProxyForURL(url, host) {{ return \"PROXY {address}\"; }}"),
-            ),
+            "/proxy.pac" => {
+                // Before the answer, so that no request the script routes
+                // comes first.
+                events.script_fetched.store(true, Ordering::Relaxed);
+                (
+                    "200 OK",
+                    format!(
+                        "function FindProxyForURL(url, host) {{ return \"PROXY {address}\"; }}"
+                    ),
+                )
+            }
             target if target.starts_with("http://") => {
                 if credentials.is_some() && presented.as_deref() != credentials {
                     ("407 Proxy Authentication Required", String::new())
