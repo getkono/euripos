@@ -1,10 +1,12 @@
-//! netlab: compares two revisions of the baseline client over fixed emulated
-//! paths, by the methodology of docs/design/netlab.md.
+//! netlab: compares two revisions of the baseline client, and the candidate
+//! with the reference clients, over fixed emulated paths, by the methodology
+//! of docs/design/netlab.md.
 //!
 //! ```text
-//! netlab run [--baseline REV] [--candidate REV | --aa] [--repetitions N]
-//!            [--profiles NAME,...] [--protocols NAME,...] [--workloads NAME,...]
-//!            [--cores CLIENT,PATH,SERVER] [--out FILE] [--smoke]
+//! netlab run [--baseline REV] [--candidate REV | --aa] [--references NAME,...]
+//!            [--repetitions N] [--profiles NAME,...] [--protocols NAME,...]
+//!            [--workloads NAME,...] [--cores CLIENT,PATH,SERVER] [--out FILE]
+//!            [--smoke]
 //! netlab compare BASELINE.json[:SIDE] CANDIDATE.json[:SIDE]
 //! ```
 //!
@@ -38,7 +40,7 @@ use results::{BASELINE, CANDIDATE, Results, compare_sides, verdict_line};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: netlab run [--baseline REV] [--candidate REV | --aa] [--repetitions N] \
+const USAGE: &str = "usage: netlab run [--baseline REV] [--candidate REV | --aa] [--references NAME,...] [--repetitions N] \
     [--profiles NAME,...] [--protocols NAME,...] [--workloads NAME,...] [--cores CLIENT,PATH,SERVER] [--out FILE] [--smoke]\n\
     \x20      netlab compare BASELINE.json[:SIDE] CANDIDATE.json[:SIDE]";
 
@@ -78,6 +80,7 @@ fn parse(args: &[&str]) -> Result<Options> {
     let mut options = Options {
         baseline: "v0.1.0".into(),
         candidate: Some("HEAD".into()),
+        references: Vec::new(),
         repetitions: REPETITIONS,
         profiles: Vec::new(),
         protocols: vec![Protocol::Http2.name().into()],
@@ -97,6 +100,7 @@ fn parse(args: &[&str]) -> Result<Options> {
                 match *flag {
                     "--baseline" => options.baseline = value.into(),
                     "--candidate" => options.candidate = Some(value.into()),
+                    "--references" => options.references = list(value),
                     "--repetitions" => options.repetitions = value.parse()?,
                     "--profiles" => options.profiles = list(value),
                     "--protocols" => options.protocols = list(value),
@@ -110,6 +114,11 @@ fn parse(args: &[&str]) -> Result<Options> {
     }
     if options.repetitions == 0 {
         return Err("--repetitions must be at least 1".into());
+    }
+    if options.candidate.is_none() && !options.references.is_empty() {
+        return Err(
+            "--references needs a candidate to compare them with, and --aa has none".into(),
+        );
     }
     Ok(options)
 }
@@ -210,6 +219,20 @@ mod tests {
         );
         assert_eq!((options.repetitions, options.smoke), (10, false));
         assert_eq!(options.protocols, ["h2"]);
+        assert_eq!(options.references, Vec::<String>::new());
+    }
+
+    #[test]
+    fn references_need_a_candidate() {
+        let options = parse(&["--references", "hyper-util,reqwest"]).expect("options");
+        assert_eq!(options.references, ["hyper-util", "reqwest"]);
+        for bad in [
+            &["--aa", "--references", "reqwest"][..],
+            &["--references", "reqwest", "--aa"],
+        ] {
+            let error = parse(bad).expect_err("refused").to_string();
+            assert!(error.contains("needs a candidate"), "{error}");
+        }
     }
 
     #[test]

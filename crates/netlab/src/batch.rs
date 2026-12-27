@@ -11,8 +11,8 @@ use crate::guard::Guard;
 use crate::lab::{Lab, origin};
 use crate::machine::{Cores, IDLE_SAMPLE, Machine};
 use crate::profile::{Profile, Protocol, Workload, profiles};
-use crate::results::{BASELINE, CANDIDATE, CONTROL, Cell, Results, Run};
-use crate::revision::{Side, build};
+use crate::results::{BASELINE, CANDIDATE, CONTROL, Cell, Results, Run, Side};
+use crate::revision::{Program, Source, build};
 
 /// Runs per cell and side, the fewest a citable batch may have
 /// (docs/design/netlab.md, "Comparison and the regression rule").
@@ -27,6 +27,8 @@ pub(crate) struct Options {
     pub(crate) baseline: String,
     /// The revision under test; none for an A/A check alone.
     pub(crate) candidate: Option<String>,
+    /// The reference clients to measure beside the candidate, by name.
+    pub(crate) references: Vec<String>,
     /// Runs per cell and side after the discarded warm-up.
     pub(crate) repetitions: u32,
     pub(crate) profiles: Vec<String>,
@@ -90,6 +92,19 @@ fn cases(options: &Options) -> Result<Vec<Case>> {
     Ok(cases)
 }
 
+/// The reference clients the options name; none where they name none.
+fn references(options: &Options) -> Result<Vec<Program>> {
+    if options.references.is_empty() {
+        return Ok(Vec::new());
+    }
+    select(
+        "reference",
+        Program::REFERENCES.to_vec(),
+        |program| program.name().into(),
+        &options.references,
+    )
+}
+
 fn duration_of(cells: &[Case], runs: u32) -> Duration {
     let once: Duration = cells
         .iter()
@@ -107,6 +122,7 @@ fn drain(profile: &Profile) -> Duration {
 /// Runs a batch and returns its results and where they were written.
 pub(crate) fn run(options: &Options) -> Result<(Results, PathBuf)> {
     let cells = cases(options)?;
+    let references = references(options)?;
     check_tools(options.smoke)?;
     if let Some(out) = &options.out {
         check_writable(out)?;
@@ -120,7 +136,7 @@ pub(crate) fn run(options: &Options) -> Result<(Results, PathBuf)> {
     let dir = root.join("target/netlab");
     fs::create_dir_all(dir.join("results"))?;
 
-    let (sides, programs) = build_sides(options, &root, &dir)?;
+    let clients = build_clients(options, &references, &root, &dir)?;
 
     let mut notes = Vec::new();
     // Declared before the lab, so the CPU settings outlast it.
@@ -134,13 +150,13 @@ pub(crate) fn run(options: &Options) -> Result<(Results, PathBuf)> {
         }
         Err(error) => return Err(error),
     };
-    let sides_count = u32::try_from(programs.len())?;
+    let sides_count = u32::try_from(clients.len())?;
     let expected = duration_of(&cells, (options.repetitions + 1) * sides_count) + IDLE_SAMPLE;
     eprintln!(
         "netlab: {} cells, {} runs each of {} clients: about {} minutes",
         cells.len(),
         options.repetitions,
-        programs.len(),
+        clients.len(),
         expected.as_secs().div_ceil(60),
     );
 
@@ -169,13 +185,15 @@ pub(crate) fn run(options: &Options) -> Result<(Results, PathBuf)> {
         Ok(environment)
     };
     let started_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let mut results = Results::new(started_at, environment()?, sides);
+    let before = environment()?;
+    let cells = measure_all(&lab, &cells, &clients, options.repetitions)?;
+    let mut results = Results::new(started_at, before, sides(&clients, &cells)?);
+    results.cells = cells;
     results.notes = notes;
     results.not_citable_because = refusals;
     results
         .not_citable_because
         .extend(too_few_runs(options.repetitions));
-    results.cells = measure_all(&lab, &cells, &programs, options.repetitions)?;
     let after = environment()?;
     results.discard_if_changed(&after);
     results
@@ -219,32 +237,79 @@ fn check_writable(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Each side by its name in the results, with the program it runs.
-type Programs = Vec<(&'static str, PathBuf)>;
+/// The client program one side runs.
+struct Client {
+    /// The side's name in the results.
+    side: &'static str,
+    source: Source,
+    program: PathBuf,
+}
 
-fn build_sides(
+/// Builds every side's client, in the order one repetition runs them.
+/// References are built at the candidate's revision, so that they and the
+/// candidate share the versions of their common dependencies.
+fn build_clients(
     options: &Options,
+    references: &[Program],
     root: &Path,
     dir: &Path,
-) -> Result<(BTreeMap<String, Side>, Programs)> {
-    let (baseline, program) = build(&options.baseline, root, dir)?;
-    let mut sides = BTreeMap::from([
-        (BASELINE.to_owned(), baseline.clone()),
-        (CONTROL.to_owned(), baseline),
-    ]);
-    let mut programs = vec![(BASELINE, program.clone()), (CONTROL, program)];
+) -> Result<Vec<Client>> {
+    let client = |side, program, revision: &str| -> Result<Client> {
+        let (source, program) = build(program, revision, root, dir)?;
+        Ok(Client {
+            side,
+            source,
+            program,
+        })
+    };
+    let baseline = client(BASELINE, Program::Euripos, &options.baseline)?;
+    let control = Client {
+        side: CONTROL,
+        source: baseline.source.clone(),
+        program: baseline.program.clone(),
+    };
+    let mut clients = vec![baseline, control];
     if let Some(candidate) = &options.candidate {
-        let (side, program) = build(candidate, root, dir)?;
-        sides.insert(CANDIDATE.into(), side);
-        programs.push((CANDIDATE, program));
+        clients.push(client(CANDIDATE, Program::Euripos, candidate)?);
+        for &reference in references {
+            clients.push(client(reference.name(), reference, candidate)?);
+        }
     }
-    Ok((sides, programs))
+    Ok(clients)
+}
+
+/// What each side is: its source, and the client and version its program
+/// printed.
+fn sides(clients: &[Client], cells: &[Cell]) -> Result<BTreeMap<String, Side>> {
+    clients
+        .iter()
+        .map(|client| {
+            let printed = |field: &str| {
+                let run = cells.first()?.runs.get(client.side)?.first()?;
+                Some(run.client[field].as_str()?.to_owned())
+            };
+            let side = printed("client")
+                .zip(printed("version"))
+                .map(|(name, version)| Side {
+                    client: name,
+                    version,
+                    source: client.source.clone(),
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "the program of side `{}` does not say which client and version it is",
+                        client.side
+                    )
+                })?;
+            Ok((client.side.to_owned(), side))
+        })
+        .collect()
 }
 
 fn measure_all(
     lab: &Lab,
     cells: &[Case],
-    programs: &Programs,
+    clients: &[Client],
     repetitions: u32,
 ) -> Result<Vec<Cell>> {
     let mut measured = Vec::new();
@@ -258,7 +323,7 @@ fn measure_all(
             protocol.name(),
             workload.name()
         );
-        measured.push(measure(lab, cell, programs, repetitions)?);
+        measured.push(measure(lab, cell, clients, repetitions)?);
     }
     Ok(measured)
 }
@@ -267,20 +332,20 @@ fn measure_all(
 fn measure(
     lab: &Lab,
     (profile, protocol, workload): &Case,
-    programs: &Programs,
+    clients: &[Client],
     repetitions: u32,
 ) -> Result<Cell> {
     let args = workload.args(profile, &origin(*protocol));
     let limit = workload.expected(profile) * 10 + Duration::from_secs(60);
     let mut runs = BTreeMap::<String, Vec<Run>>::new();
     for repetition in 0..=repetitions {
-        for (side, program) in programs {
+        for client in clients {
             // The sides of one repetition draw the same losses.
             lab.shape(profile, repetition.into())?;
-            let (printed, [sent, received]) = lab.run_client(program, &args, limit)?;
+            let (printed, [sent, received]) = lab.run_client(&client.program, &args, limit)?;
             std::thread::sleep(drain(profile));
             if repetition > 0 {
-                runs.entry((*side).into()).or_default().push(Run {
+                runs.entry(client.side.into()).or_default().push(Run {
                     client: serde_json::from_str(&printed)?,
                     wire_bytes_sent: sent,
                     wire_bytes_received: received,
@@ -299,8 +364,17 @@ fn measure(
 
 #[cfg(test)]
 mod tests {
-    use super::{Options, cases, check_writable, duration_of, select, throttling, too_few_runs};
+    use std::collections::BTreeMap;
+
+    use serde_json::{Value, json};
+
+    use super::{
+        Client, Options, cases, check_writable, duration_of, references, select, sides, throttling,
+        too_few_runs,
+    };
     use crate::profile::{Protocol, Workload, profiles};
+    use crate::results::{BASELINE, Cell, Run};
+    use crate::revision::{Program, Source};
 
     #[test]
     fn names_select_and_unknown_ones_are_refused() {
@@ -321,11 +395,87 @@ mod tests {
     }
 
     #[test]
+    fn references_are_measured_only_where_named() {
+        let pick = |names: &[&str]| {
+            references(&Options {
+                baseline: String::new(),
+                candidate: Some(String::new()),
+                references: names.iter().map(|&name| name.into()).collect(),
+                repetitions: 1,
+                profiles: Vec::new(),
+                protocols: Vec::new(),
+                workloads: Vec::new(),
+                cores: None,
+                smoke: false,
+                out: None,
+            })
+        };
+        assert_eq!(pick(&[]).expect("none"), []);
+        assert_eq!(pick(&["reqwest"]).expect("one"), [Program::Reqwest]);
+        assert_eq!(
+            pick(&["reqwest", "hyper-util"]).expect("both"),
+            Program::REFERENCES
+        );
+        let error = pick(&["curl"]).expect_err("refused").to_string();
+        assert!(error.contains("there are hyper-util, reqwest"), "{error}");
+    }
+
+    #[test]
+    fn a_side_is_the_client_and_version_its_program_printed() {
+        let client = |side| Client {
+            side,
+            source: Source {
+                revision: "HEAD".into(),
+                commit: "c".into(),
+                cargo_lock_sha256: "l".into(),
+            },
+            program: "program".into(),
+        };
+        let cell = |runs: &[(&str, Value)]| Cell {
+            profile: profiles().remove(0),
+            protocol: Protocol::Http2,
+            workload: "small".into(),
+            args: Vec::new(),
+            runs: runs
+                .iter()
+                .map(|(side, printed)| {
+                    let run = Run {
+                        client: printed.clone(),
+                        wire_bytes_sent: 0,
+                        wire_bytes_received: 0,
+                    };
+                    ((*side).to_owned(), vec![run])
+                })
+                .collect::<BTreeMap<_, _>>(),
+        };
+        let clients = [client(BASELINE), client("reqwest")];
+        let euripos = json!({"client": "euripos-baseline", "version": "0.1.0"});
+        let named = cell(&[
+            (BASELINE, euripos.clone()),
+            ("reqwest", json!({"client": "reqwest", "version": "0.13.5"})),
+        ]);
+        let sides_of = |cell| sides(&clients, &[cell]);
+        let found = sides_of(named).expect("both say");
+        let is = |side: &str| (found[side].client.clone(), found[side].version.clone());
+        assert_eq!(is(BASELINE), ("euripos-baseline".into(), "0.1.0".into()));
+        assert_eq!(is("reqwest"), ("reqwest".into(), "0.13.5".into()));
+        assert_eq!(found["reqwest"].source, clients[1].source);
+
+        let unnamed = cell(&[
+            (BASELINE, euripos),
+            ("reqwest", json!({"client": "reqwest"})),
+        ]);
+        let error = sides_of(unnamed).expect_err("refused").to_string();
+        assert!(error.contains("side `reqwest`"), "{error}");
+    }
+
+    #[test]
     fn a_batch_covers_every_selected_protocol() {
         let select = |protocols: &[&str]| {
             cases(&Options {
                 baseline: String::new(),
                 candidate: None,
+                references: Vec::new(),
                 repetitions: 1,
                 profiles: vec!["lte".into()],
                 protocols: protocols.iter().map(|&name| name.into()).collect(),

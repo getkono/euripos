@@ -11,18 +11,29 @@ use serde_json::Value;
 
 use crate::Result;
 use crate::profile::{Profile, Protocol};
-use crate::revision::Side;
+use crate::revision::Source;
 use crate::stats::{Difference, Kind, Verdict, compare};
 
 /// The version of the file's format; a file of another version is refused.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
-/// The side every other is compared with.
+/// The side the control and the candidate are compared with.
 pub(crate) const BASELINE: &str = "a";
 /// The baseline's revision measured a second time: the A/A check.
 pub(crate) const CONTROL: &str = "control";
-/// The revision under test.
+/// The revision under test. Each reference client has a side of its own name,
+/// which this one is compared with.
 pub(crate) const CANDIDATE: &str = "b";
+
+/// The client one side runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Side {
+    /// The client as its program names it, for example `reqwest`.
+    pub(crate) client: String,
+    pub(crate) version: String,
+    #[serde(flatten)]
+    pub(crate) source: Source,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Results {
@@ -38,7 +49,8 @@ pub(crate) struct Results {
     pub(crate) environment: BTreeMap<String, Value>,
     pub(crate) sides: BTreeMap<String, Side>,
     pub(crate) cells: Vec<Cell>,
-    /// Each other side against [`BASELINE`].
+    /// [`CONTROL`] and [`CANDIDATE`] against [`BASELINE`], and [`CANDIDATE`]
+    /// against each reference client.
     pub(crate) comparisons: Vec<Comparison>,
 }
 
@@ -63,6 +75,8 @@ pub(crate) struct Run {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Comparison {
+    /// The side compared with.
+    pub(crate) baseline: String,
     pub(crate) candidate: String,
     pub(crate) metrics: Vec<MetricDifference>,
 }
@@ -123,13 +137,18 @@ impl Results {
         }
     }
 
-    /// Compares every other side with the baseline and settles whether the
-    /// batch is citable. A control that differs from the baseline is the
+    /// Compares the control and the candidate with the baseline, and the
+    /// candidate with every reference, and settles whether the batch is citable. A control that differs from the baseline is the
     /// same client measured twice, so the batch cannot tell a change from
     /// noise.
     pub(crate) fn finish(&mut self) -> Result<()> {
         for side in self.sides.keys().filter(|side| *side != BASELINE) {
-            let comparison = compare_sides((self, BASELINE), (self, side))?;
+            let (baseline, candidate) = if [CONTROL, CANDIDATE].contains(&side.as_str()) {
+                (BASELINE, side.as_str())
+            } else {
+                (side.as_str(), CANDIDATE)
+            };
+            let comparison = compare_sides((self, baseline), (self, candidate))?;
             if side == CONTROL {
                 for metric in comparison.metrics.iter().filter(|metric| metric.differs()) {
                     self.not_citable_because.push(format!(
@@ -157,7 +176,10 @@ impl Results {
             let _ = write!(
                 text,
                 "\n{}",
-                comparison.report(&self.sides[BASELINE], &self.sides[&comparison.candidate])
+                comparison.report(
+                    &self.sides[&comparison.baseline],
+                    &self.sides[&comparison.candidate]
+                )
             );
         }
         text
@@ -198,11 +220,15 @@ impl Comparison {
                 .count()
         };
         let mut text = format!(
-            "## {} ({}) against {} ({})\n\n{} wins, {} regressions, {} without a difference.\n",
-            candidate.revision,
+            "## {} {} at {} ({}) against {} {} at {} ({})\n\n{} wins, {} regressions, {} without a difference.\n",
+            candidate.client,
+            candidate.version,
+            candidate.source.revision,
             self.candidate,
-            baseline.revision,
-            BASELINE,
+            baseline.client,
+            baseline.version,
+            baseline.source.revision,
+            self.baseline,
             count(Verdict::Win),
             count(Verdict::Regression),
             count(Verdict::NoDifference),
@@ -210,9 +236,9 @@ impl Comparison {
         let _ = writeln!(
             text,
             "Commits: {} against {}.",
-            candidate.commit, baseline.commit
+            candidate.source.commit, baseline.source.commit
         );
-        if baseline.cargo_lock_sha256 != candidate.cargo_lock_sha256 {
+        if baseline.source.cargo_lock_sha256 != candidate.source.cargo_lock_sha256 {
             text += "The two were built from different Cargo.lock files.\n";
         }
         text += "\n| Path | Protocol | Workload | Metric | Baseline | Candidate | Difference | 95% interval | Verdict |\n\
@@ -353,6 +379,7 @@ pub(crate) fn compare_sides(
         }
     }
     Ok(Comparison {
+        baseline: baseline.1.into(),
         candidate: candidate.1.into(),
         metrics,
     })
@@ -364,9 +391,9 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{BASELINE, CANDIDATE, CONTROL, Cell, Results, Run, compare_sides};
+    use super::{BASELINE, CANDIDATE, CONTROL, Cell, Results, Run, Side, compare_sides};
     use crate::profile::{Protocol, profiles};
-    use crate::revision::Side;
+    use crate::revision::Source;
     use crate::stats::Verdict;
 
     fn run(elapsed: f64) -> Run {
@@ -384,9 +411,13 @@ mod tests {
     /// One cell whose sides take these times, in every run.
     fn results(times: &[(&str, f64)]) -> Results {
         let side = |name: &str| Side {
-            revision: name.into(),
-            commit: "c".into(),
-            cargo_lock_sha256: "l".into(),
+            client: "client-of".into(),
+            version: name.into(),
+            source: Source {
+                revision: "HEAD".into(),
+                commit: "c".into(),
+                cargo_lock_sha256: "l".into(),
+            },
         };
         let environment = BTreeMap::from([("kernel".to_owned(), json!("7.3"))]);
         let sides = times
@@ -420,6 +451,53 @@ mod tests {
         );
         assert!(
             report.contains("9 wins, 0 regressions, 3 without a difference."),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn the_candidate_is_compared_with_each_reference() {
+        let mut results = results(&[
+            (BASELINE, 100.0),
+            (CONTROL, 100.0),
+            (CANDIDATE, 80.0),
+            ("hyper-util", 50.0),
+            ("reqwest", 90.0),
+        ]);
+        results.finish().expect("comparable");
+        let compared: Vec<_> = results
+            .comparisons
+            .iter()
+            .map(|comparison| {
+                let elapsed = comparison
+                    .metrics
+                    .iter()
+                    .find(|metric| metric.metric == "elapsed_ms")
+                    .and_then(|metric| metric.result.as_ref())
+                    .expect("measured");
+                (
+                    comparison.candidate.as_str(),
+                    comparison.baseline.as_str(),
+                    elapsed.verdict,
+                )
+            })
+            .collect();
+        assert_eq!(
+            compared,
+            [
+                (CANDIDATE, BASELINE, Verdict::Win),
+                (CONTROL, BASELINE, Verdict::NoDifference),
+                (CANDIDATE, "hyper-util", Verdict::Regression),
+                (CANDIDATE, "reqwest", Verdict::Win),
+            ]
+        );
+        // Losing to a reference is a result, not a reason to discard the batch.
+        assert!(results.citable, "{:?}", results.not_citable_because);
+        let report = results.report();
+        assert!(
+            report.contains(
+                "## client-of b at HEAD (b) against client-of reqwest at HEAD (reqwest)\n"
+            ),
             "{report}"
         );
     }
@@ -521,7 +599,7 @@ mod tests {
         std::fs::write(&path, value.to_string()).expect("write");
         let read = Results::load(&path).expect("load");
         assert_eq!(read.report(), results.report());
-        value["format"] = json!(1);
+        value["format"] = json!(2);
         std::fs::write(&path, value.to_string()).expect("write");
         let refused = Results::load(&path);
         std::fs::remove_file(&path).expect("remove");
