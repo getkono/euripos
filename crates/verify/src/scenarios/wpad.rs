@@ -4,7 +4,8 @@
 //! The script and the proxy it names are the local fault server, so the
 //! network has to serve nothing but the script's URL.
 
-use euripos::{Client, ProxyConfig};
+use euripos::http::StatusCode;
+use euripos::{Client, Error, ErrorKind, ProxyConfig};
 
 use crate::check::{BOUND, Context, Stop, Verdict, facts, get, passed, skipped};
 use crate::server::{FaultServer, VIA_PROXY};
@@ -51,24 +52,30 @@ pub(crate) async fn discovered(context: &Context<'_>) -> Verdict {
         Seen {
             network: facts.network(),
             proxy: facts.proxy(),
-            route: route(&client, &server).await,
+            route: route(&server, async |url| get(&client, url).await).await,
         }
     })
     .await
 }
 
-/// Which way `client` reaches `server`, whose script sends every URL through
-/// it. The server tells a proxied request by its form.
-async fn route(client: &Client, server: &FaultServer) -> Route {
-    match get(client, &server.url("/ok")).await {
+/// Which way the requests `get` makes reach `server`, whose script sends every
+/// URL through it. The server tells a proxied request by its form.
+async fn route(
+    server: &FaultServer,
+    get: impl AsyncFn(&str) -> Result<(StatusCode, String), Error>,
+) -> Route {
+    match get(&server.url("/ok")).await {
         Ok((_, body)) if body == VIA_PROXY => return Route::Discovered,
         Ok((_, body)) if body == "ok" => {}
         _ => return Route::Other,
     }
-    // Direct, unless it is only loopback that the system exempts.
-    match get(client, UNRESOLVABLE).await {
+    // Direct, unless it is only loopback that the system exempts: then a proxy
+    // answers for the name. Nobody else does, so without one no connection is
+    // made. A proxy that cannot be reached fails in the same way.
+    match get(UNRESOLVABLE).await {
         Ok((_, body)) if body == VIA_PROXY => Route::Discovered,
-        _ => Route::Direct,
+        Err(error) if error.kind() == ErrorKind::Connect => Route::Direct,
+        _ => Route::Other,
     }
 }
 
@@ -154,13 +161,14 @@ async fn until<N>(
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::net::SocketAddr;
 
     use euripos::ProxyConfig::{self, Automatic, Direct};
     use euripos::{Client, Proxy};
 
-    use super::{Route, Seen, follow, route};
+    use super::{Route, Seen, UNRESOLVABLE, follow, route};
     use crate::Settings;
-    use crate::check::{BOUND, Context, Stop, Verdict, loopback_client};
+    use crate::check::{BOUND, Context, Stop, Verdict, get, loopback_client};
     use crate::server::FaultServer;
 
     type State = (Option<u8>, ProxyConfig, Route);
@@ -232,20 +240,70 @@ mod tests {
         }
     }
 
+    /// A client whose every request goes to the proxy at `address`.
+    fn through(address: SocketAddr) -> Client {
+        let proxy = Proxy::new(&format!("http://{address}")).expect("a proxy");
+        Client::builder().total_timeout(BOUND).proxy(proxy).build()
+    }
+
+    /// A proxy that is not the suite's: it wants credentials.
+    async fn other_proxy() -> FaultServer {
+        FaultServer::start_on(0, Some("Basic other"))
+            .await
+            .expect("a server")
+    }
+
     #[tokio::test]
     async fn the_route_is_told_by_what_the_server_saw() {
         let server = FaultServer::start().await.expect("a server");
-        let through = |address| {
-            let proxy = Proxy::new(&format!("http://{address}")).expect("a proxy");
-            Client::builder().total_timeout(BOUND).proxy(proxy).build()
-        };
-        let discovered = route(&through(server.address), &server).await;
-        assert_eq!(discovered, Route::Discovered);
-        assert_eq!(route(&loopback_client(), &server).await, Route::Direct);
-        // A proxy that wants credentials is not the suite's.
-        let other = FaultServer::start_on(0, Some("Basic other"))
-            .await
-            .expect("a server");
-        assert_eq!(route(&through(other.address), &server).await, Route::Other);
+        let other = other_proxy().await;
+        for (client, expected) in [
+            (through(server.address), Route::Discovered),
+            (loopback_client(), Route::Direct),
+            (through(other.address), Route::Other),
+        ] {
+            let seen = route(&server, async |url| get(&client, url).await).await;
+            assert_eq!(seen, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_loopback_bypasses_is_not_a_direct_route() {
+        let server = FaultServer::start().await.expect("a server");
+        let other = other_proxy().await;
+        let direct = loopback_client();
+        for (proxy, expected) in [
+            (server.address, Route::Discovered),
+            (other.address, Route::Other),
+        ] {
+            let proxied = through(proxy);
+            let seen = route(&server, async |url| {
+                let client = if url == UNRESOLVABLE {
+                    &proxied
+                } else {
+                    &direct
+                };
+                get(client, url).await
+            })
+            .await;
+            assert_eq!(seen, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_for_a_name_nobody_resolves_is_another_proxys() {
+        let server = FaultServer::start().await.expect("a server");
+        let client = loopback_client();
+        let error_page = server.url("/nonesuch");
+        let seen = route(&server, async |url| {
+            let url = if url == UNRESOLVABLE {
+                &error_page
+            } else {
+                url
+            };
+            get(&client, url).await
+        })
+        .await;
+        assert_eq!(seen, Route::Other);
     }
 }
