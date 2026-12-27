@@ -255,7 +255,9 @@ impl euripos::Client
 pub fn euripos::Client::builder() -> euripos::ClientBuilder
 pub fn euripos::Client::network_facts(&self) -> euripos::NetworkFacts
 pub fn euripos::Client::new() -> Self
+pub fn euripos::Client::resume(&self)
 pub fn euripos::Client::send<B>(&self, http::request::Request<B>) -> impl core::future::future::Future<Output = core::result::Result<http::response::Response<euripos::Body>, euripos::Error>> + core::marker::Send + 'static where B: core::convert::Into<euripos::Body>
+pub fn euripos::Client::suspend(&self)
 pub fn euripos::Client::watch_network_facts(&self) -> euripos::NetworkFactsWatcher
 impl core::clone::Clone for euripos::Client
 pub fn euripos::Client::clone(&self) -> Self
