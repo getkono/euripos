@@ -215,6 +215,43 @@ jobs:
       - run: cargo build --workspace --all-targets --locked --target aarch64-apple-ios
       - run: mise run test:ios-sim
 
+  # The device verification suite in the Apple app, on a simulator and on the
+  # runner itself, with nobody there: the script takes the steps it can, and
+  # the reports, which are kept, list the rest as skipped.
+  verify-apple:
+    name: verify-apple
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@f5be966e4a917d54244728e6a5fdcd1d93a35e6c # v5.2.6
+        with:
+          install: false
+      - run: rustup toolchain install
+      - run: rustup target add aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: >-
+          mise run verify:ios --simulator --unattended
+          --expect metering=Unmetered --expect constraint=Unconstrained
+          --out verify-apple/simulator
+      - run: mise run verify:macos --unattended --out verify-apple/macos
+      # A broken check fails the command, and because of that check.
+      - run: |
+          if mise run verify:macos stale-connection --unattended \
+            --break closed-while-idle --out verify-apple/broken; then
+            echo "::error::the command succeeded with a broken check"
+            exit 1
+          fi
+          jq -e '[.checks[] | select(.outcome == "failed") | .name] == ["closed-while-idle"]' \
+            verify-apple/broken/stale-connection.json
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-apple
+          path: verify-apple/
+
   # The embedded dex rebuilt from its Java, the aarch64 build, and the unit
   # tests run on an x86_64 emulator.
   android:
