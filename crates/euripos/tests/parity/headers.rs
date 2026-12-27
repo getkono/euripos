@@ -124,6 +124,41 @@ async fn the_media_type_of_the_body_wins_over_a_default() {
     );
 }
 
+/// As one on the request does, a default takes the place of the header the
+/// client would send for its codings and its cookies.
+#[tokio::test]
+async fn a_default_replaces_what_the_client_would_send() {
+    let address = serve(|request: Received| async move {
+        let values = |name| {
+            let values = request.headers().get_all(name);
+            values.iter().cloned().collect::<Vec<_>>()
+        };
+        let seen = format!(
+            "{:?} {:?}",
+            values(header::ACCEPT_ENCODING),
+            values(header::COOKIE)
+        );
+        let mut response = respond(200, seen);
+        response
+            .headers_mut()
+            .insert(header::SET_COOKIE, HeaderValue::from_static("stored=1"));
+        response
+    })
+    .await;
+    let client = client(|builder| {
+        builder.cookie_store(true).default_headers(headers([
+            (header::ACCEPT_ENCODING, "identity"),
+            (header::COOKIE, "own=1"),
+        ]))
+    });
+    for _ in 0..2 {
+        assert_eq!(
+            get(&client, url(address, "/")).await,
+            r#"["identity"] ["own=1"]"#
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_later_call_replaces_the_defaults_it_names_and_keeps_the_others() {
     let address = describing().await;

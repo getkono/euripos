@@ -204,7 +204,7 @@ The `CONNECT` is sent in clear to a proxy that is not the server the headers are
 
 ### Validated by
 
-`tests/parity/headers.rs`: a plain client sends no `User-Agent`; the defaults arrive with all their values, from a clone too; a request's header and a body's media type replace the default; a later call replaces what it names and keeps the rest; defaults follow a redirect within the origin, and `Authorization` and a sensitive `X-Api-Key` reach neither another origin nor the hop after it. `tests/proxy/connect.rs`: a `CONNECT` carries no default. `client::tests`: `Debug` prints names and no value.
+`tests/parity/headers.rs`: a plain client sends no `User-Agent`; the defaults arrive with all their values, from a clone too; a request's header and a body's media type replace the default; a default `Accept-Encoding` and `Cookie` replace the client's own; a later call replaces what it names and keeps the rest; defaults follow a redirect within the origin, and `Authorization` and a sensitive `X-Api-Key` reach neither another origin nor the hop after it. `tests/proxy/connect.rs`: a `CONNECT` carries no default. `client::tests`: `Debug` prints names and no value.
 
 ## Cookies
 
