@@ -135,11 +135,11 @@ Option 1 is what the scope and ADR 0001 fix. Option 2 was the state before #32, 
 
 ### Problem
 
-rustls calls the certificate verifier synchronously, inside the poll that reads the server's certificate, and a platform's verifier may fetch revocation data over the network before it returns. Run inline, that call holds the runtime's thread: on a `current_thread` runtime no other request progresses, and the TLS timeout, a timer of the same runtime, cannot fire (#119).
+rustls calls the certificate verifier synchronously, inside the poll that reads the server's certificate, and a platform's verifier may fetch revocation data over the network before it returns. Run inline, that call holds the runtime's thread: on a `current_thread` runtime no other request progresses, and the TLS timeout, a timer of the same runtime, cannot fire (#119). Building the configuration, on a client's first `https` request, held it too: on Linux that reads the system's root certificates from disk (#207).
 
 ### Constraints
 
-- rustls-platform-verifier 0.7.1, read at the version `Cargo.lock` holds, can block. On Windows it calls `CertGetCertificateChain` with a revocation check of the server's certificate and a URL retrieval timeout of 10 s. On macOS and iOS it calls `SecTrustEvaluateWithError` and does not limit what that fetches. On Android it calls the trust manager through JNI, and its README says revocation data may be fetched there too. On Linux it is WebPKI over roots in memory, and does no I/O.
+- rustls-platform-verifier 0.7.1, read at the version `Cargo.lock` holds, can block. On Windows it calls `CertGetCertificateChain` with a revocation check of the server's certificate and a URL retrieval timeout of 10 s. On macOS and iOS it calls `SecTrustEvaluateWithError` and does not limit what that fetches. On Android it calls the trust manager through JNI, and its README says revocation data may be fetched there too. On Linux it is WebPKI over roots in memory, and does no I/O to verify; constructing it reads and parses those roots with `rustls_native_certs::load_native_certs`.
 - rustls has no asynchronous certificate verification, and tokio-rustls builds its stream only from a handshake it ran itself.
 - No client certificate and no request data are sent to a server before its certificate is verified, and no session is kept from one that was not. The `ClientHello`, with the server's name and the ALPN protocols, always goes first.
 - The runtime may be `current_thread`, where `tokio::task::block_in_place` panics.
@@ -153,7 +153,7 @@ rustls calls the certificate verifier synchronously, inside the poll that reads 
 
 ### Choice
 
-1. `Trust::handshake` in `crates/euripos/src/tls.rs` does it through `poll_blocking`, for every verifier on every platform. A handshake that times out or is dropped while the verifier blocks ends at once for its caller; the verifier's thread cannot be interrupted, and closes the connection when it returns.
+1. `Trust::handshake` in `crates/euripos/src/tls.rs` does it through `poll_blocking`, for every verifier on every platform. The first of those polls also builds the client's configuration, or waits for another request's build of it, so neither holds the runtime. A handshake that times out or is dropped while the verifier blocks ends at once for its caller; the verifier's thread cannot be interrupted, and closes the connection when it returns. A build that outlives its request is likewise finished, and kept for the next one.
 
 ### Rationale
 
@@ -163,11 +163,13 @@ That hop is the cost: one per poll of the handshake, which is polled when it sta
 
 The hop back also gives the server time to act on the end of the handshake before the first request is written. One that refuses the client's certificate over TLS 1.3 may have closed the connection by then, and hyper gives the request back unsent. The pool does not send it again on another new connection ("Connection pool"), which would be refused alike.
 
-Two limits remain. Dropping a runtime waits for the blocking calls it has started, so it may wait for a verifier. Building the configuration on a client's first `https` request still runs on the runtime, and on Linux it reads the system's root certificates from disk.
+The build shares the first poll's thread, so it adds no hop. How long it takes has not been measured. Requests that arrive during a build each hold a thread of the blocking pool until it ends.
+
+One limit remains. Dropping a runtime waits for the blocking calls it has started, so it may wait for a verifier or a build.
 
 ### Validated by
 
-`client::tests::tls::a_verifier_that_blocks_does_not_stall_other_requests` and `client::tests::tls::the_tls_timeout_fires_while_the_verifier_blocks`, on a `current_thread` runtime with a verifier that blocks until the test releases it; both fail with the handshake inline. `a_refused_client_certificate_fails_the_request` in `crates/euripos/tests/tls.rs` checks that a refusal costs one connection. `tls::tests::polls_run_off_the_runtime_until_the_future_is_ready` and `tls::tests::a_panic_off_the_runtime_resumes_in_the_caller` cover the polling. They run on every platform CI tests. No test makes a platform's own verifier fetch revocation data: that it blocks was read in its source.
+`client::tests::tls::a_verifier_that_blocks_does_not_stall_other_requests` and `client::tests::tls::the_tls_timeout_fires_while_the_verifier_blocks`, on a `current_thread` runtime with a verifier that blocks until the test releases it; both fail with the handshake inline. `a_refused_client_certificate_fails_the_request` in `crates/euripos/tests/tls.rs` checks that a refusal costs one connection. `tls::tests::polls_run_off_the_runtime_until_the_future_is_ready` and `tls::tests::a_panic_off_the_runtime_resumes_in_the_caller` cover the polling. `tls::tests::a_build_that_blocks_does_not_stall_the_runtime` covers the build: on a `current_thread` runtime, a timeout ends the request whose build blocks and one waiting for that build, and the configuration is built once. They run on every platform CI tests. No test makes a platform's own verifier fetch revocation data: that it blocks was read in its source.
 
 ## Default timeouts
 

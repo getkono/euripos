@@ -168,16 +168,21 @@ pub(crate) enum Trust {
     Fixed(Arc<ClientConfig>),
 }
 
-/// A client's TLS settings and the configuration built from them.
+/// A client's TLS configuration, and how to build it.
 pub(crate) struct Lazy {
-    settings: Settings,
+    build: Box<dyn Fn() -> Result<ClientConfig, Error> + Send + Sync>,
     built: Mutex<Option<Arc<ClientConfig>>>,
 }
 
 impl Trust {
     pub(crate) fn new(settings: Settings) -> Self {
+        Self::lazy(move || client_config(&settings))
+    }
+
+    /// What `build` returns, called on first use and again after a failure.
+    fn lazy(build: impl Fn() -> Result<ClientConfig, Error> + Send + Sync + 'static) -> Self {
         Self::Settings(Arc::new(Lazy {
-            settings,
+            build: Box::new(build),
             built: Mutex::default(),
         }))
     }
@@ -189,6 +194,10 @@ impl Trust {
     }
 
     /// The configuration to handshake with.
+    ///
+    /// Blocks while it is built, by this call or another: on Linux that reads
+    /// the system's root certificates from disk. Never call it on a runtime's
+    /// thread.
     fn config(&self) -> Result<Arc<ClientConfig>, Error> {
         match self {
             Self::Settings(lazy) => {
@@ -199,7 +208,7 @@ impl Trust {
                 // A failure is not kept: the application may install a
                 // provider, or the platform's trust store may become readable,
                 // before the next request.
-                let config = Arc::new(client_config(&lazy.settings)?);
+                let config = Arc::new((lazy.build)()?);
                 *built = Some(config.clone());
                 Ok(config)
             }
@@ -209,9 +218,10 @@ impl Trust {
     }
 
     /// Runs the TLS handshake for `host` over `tcp`, off the runtime's
-    /// threads: the platform's verifier may block one for as long as it
-    /// fetches revocation data. Dropped meanwhile, this returns at once and
-    /// the connection closes when the verifier returns.
+    /// threads: building the configuration may block one, and so may the
+    /// platform's verifier, for as long as it fetches revocation data. Dropped
+    /// meanwhile, this returns at once and the connection closes when the
+    /// blocking call returns.
     ///
     /// See docs/baseline.md, "Certificate verification".
     pub(crate) async fn handshake<IO>(&self, host: &str, tcp: IO) -> Result<TlsStream<IO>, Error>
@@ -219,10 +229,12 @@ impl Trust {
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let name = ServerName::try_from(host.to_owned()).map_err(tls)?;
-        let connector = TlsConnector::from(self.config()?);
-        poll_blocking(connector.connect(name, tcp))
-            .await?
-            .map_err(tls)
+        let trust = self.clone();
+        poll_blocking(Box::pin(async move {
+            let connector = TlsConnector::from(trust.config()?);
+            connector.connect(name, tcp).await.map_err(tls)
+        }))
+        .await?
     }
 }
 
@@ -343,10 +355,15 @@ pub(crate) fn negotiated_h2<IO>(stream: &TlsStream<IO>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALPN, Certificate, Identity, platform_verifier_where, poll_blocking, with_alpn};
+    use super::{
+        ALPN, Certificate, Identity, Roots, Settings, Trust, client_config,
+        platform_verifier_where, poll_blocking, with_alpn,
+    };
     use crate::ErrorKind;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::task::Poll;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn polls_run_off_the_runtime_until_the_future_is_ready() {
@@ -362,11 +379,10 @@ mod tests {
             cx.waker().wake_by_ref();
             Poll::Pending
         });
-        let output =
-            tokio::time::timeout(std::time::Duration::from_secs(10), poll_blocking(future))
-                .await
-                .expect("no wake is lost")
-                .expect("the runtime is up");
+        let output = tokio::time::timeout(Duration::from_secs(10), poll_blocking(future))
+            .await
+            .expect("no wake is lost")
+            .expect("the runtime is up");
         assert_eq!(output, 3);
     }
 
@@ -375,6 +391,59 @@ mod tests {
     async fn a_panic_off_the_runtime_resumes_in_the_caller() {
         let future = std::future::poll_fn(|_| -> Poll<()> { panic!("the verifier panicked") });
         let _ = poll_blocking(future).await;
+    }
+
+    /// A handshake over a transport whose other end is closed: it fails once
+    /// there is a configuration to start it with.
+    async fn handshake_with_nobody(trust: &Trust) -> crate::Error {
+        let (tcp, _) = tokio::io::duplex(1024);
+        trust
+            .handshake("localhost", tcp)
+            .await
+            .expect_err("nobody answers")
+    }
+
+    #[tokio::test]
+    async fn a_build_that_blocks_does_not_stall_the_runtime() {
+        // A build without `crypto-ring` takes the process's provider.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (building, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = mpsc::channel();
+        let released = Mutex::new(released);
+        let builds = Arc::new(AtomicUsize::new(0));
+        let counted = builds.clone();
+        let trust = Trust::lazy(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            building.send(()).expect("the test is waiting");
+            released
+                .lock()
+                .expect("one build at a time")
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the test runs while the build blocks");
+            client_config(&Settings {
+                roots: Roots::Only(Vec::new()),
+                identity: None,
+            })
+        });
+
+        // A timeout, a timer of this runtime's one thread, ends the request
+        // that builds the configuration and one that waits for that build.
+        let short = Duration::from_millis(50);
+        tokio::time::timeout(short, handshake_with_nobody(&trust))
+            .await
+            .expect_err("the build blocks");
+        started.recv().await.expect("the build started");
+        tokio::time::timeout(short, handshake_with_nobody(&trust))
+            .await
+            .expect_err("the build still blocks");
+
+        // The build goes on without the request that started it, and is kept.
+        release.send(()).expect("the build is blocked");
+        let error = tokio::time::timeout(Duration::from_secs(10), handshake_with_nobody(&trust))
+            .await
+            .expect("the build ended");
+        assert_eq!(error.kind(), ErrorKind::Tls);
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
     }
 
     #[test]
