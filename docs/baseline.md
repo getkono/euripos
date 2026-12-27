@@ -131,6 +131,42 @@ Option 1 is what the scope and ADR 0001 fix. Option 2 was the state before #32, 
 
 `tls::tests::alpn_offers_h2_before_http1`, `tls::tests::an_unavailable_platform_verifier_fails_as_tls`, `platform::android::tests::platform_verifier_is_unavailable_until_initialised` (the `android` CI job, on the emulator), `client::tests::tls::*`, `tls_timeout_fires_while_the_server_never_answers_the_client_hello` in `crates/euripos/tests/timeouts.rs` (its handshake starts with no provider installed for the process, so `crypto-ring` supplied one), and `mise run api:cfg` (the public API is the same on every target and feature set). That the platform verifier accepts a public server's certificate is checked by hand, not in CI, which has no internet dependency in tests (CONTRIBUTING.md, "Tests").
 
+## Certificate verification
+
+### Problem
+
+rustls calls the certificate verifier synchronously, inside the poll that reads the server's certificate, and a platform's verifier may fetch revocation data over the network before it returns. Run inline, that call holds the runtime's thread: on a `current_thread` runtime no other request progresses, and the TLS timeout, a timer of the same runtime, cannot fire (#119).
+
+### Constraints
+
+- rustls-platform-verifier 0.7.1, read at the version `Cargo.lock` holds, can block. On Windows it calls `CertGetCertificateChain` with a revocation check of the server's certificate and a URL retrieval timeout of 10 s. On macOS and iOS it calls `SecTrustEvaluateWithError` and does not limit what that fetches. On Android it calls the trust manager through JNI, and its README says revocation data may be fetched there too. On Linux it is WebPKI over roots in memory, and does no I/O.
+- rustls has no asynchronous certificate verification, and tokio-rustls builds its stream only from a handshake it ran itself.
+- Nothing is sent to a server, a client certificate least of all, before its certificate is verified, and no session is kept from one that was not.
+- The runtime may be `current_thread`, where `tokio::task::block_in_place` panics.
+
+### Alternatives
+
+1. Poll the handshake on tokio's blocking pool, one `spawn_blocking` per poll, and wait for the network on the runtime.
+2. Run the whole handshake in one `spawn_blocking`, with `Handle::block_on`.
+3. Accept the certificate during the handshake and verify it on the blocking pool afterwards, before the first request.
+4. Offload on Windows, macOS and iOS only.
+
+### Choice
+
+1. `Trust::handshake` in `crates/euripos/src/tls.rs` does it through `poll_blocking`, for every verifier on every platform. A handshake that times out or is dropped while the verifier blocks ends at once for its caller; the verifier's thread cannot be interrupted, and closes the connection when it returns.
+
+### Rationale
+
+Option 2 holds a thread through the network's round trips as well, so a server that never answers costs one until the timeout, and it needs a cancellation of its own to end then. Option 3 finishes the handshake with a server nobody has verified: it presents the client's certificate to it, reports no alert when the verdict is a refusal, and lets rustls cache a session whose resumption skips verification. Option 4 needs a fact from each platform about how its verifier behaves inside, to spare Linux a thread hop on each new connection.
+
+That hop is the cost: one per poll of the handshake, which is polled when it starts and when the server's bytes arrive, and none once the connection is open. It has not been measured. This is correctness, not an optimization (scope, Principle 3): a timeout that cannot fire is not a timeout.
+
+Two limits remain. Dropping a runtime waits for the blocking calls it has started, so it may wait for a verifier. Building the configuration on a client's first `https` request still runs on the runtime, and on Linux it reads the system's root certificates from disk.
+
+### Validated by
+
+`client::tests::tls::a_verifier_that_blocks_does_not_stall_other_requests` and `client::tests::tls::the_tls_timeout_fires_while_the_verifier_blocks`, on a `current_thread` runtime with a verifier that blocks until the test releases it; both fail with the handshake inline. `tls::tests::polls_run_off_the_runtime_until_the_future_is_ready` and `tls::tests::a_panic_off_the_runtime_resumes_in_the_caller` cover the polling. They run on every platform CI tests. No test makes a platform's own verifier fetch revocation data: that it blocks was read in its source.
+
 ## Default timeouts
 
 ### Problem
