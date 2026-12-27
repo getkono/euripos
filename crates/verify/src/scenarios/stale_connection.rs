@@ -170,7 +170,7 @@ mod tests {
     }
 
     // Network.framework reports the end on a queue of its own, so a test
-    // cannot hold it back there; the other two tests run on Apple too.
+    // cannot hold it back there; the other tests run on Apple too.
     #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn an_end_that_arrives_late_is_repeated_and_reported() {
@@ -233,5 +233,25 @@ mod tests {
         .await;
         assert_eq!(attempts, 1);
         assert!(matches!(verdict, Err(Stop::Failed(_))), "{verdict:?}");
+    }
+
+    #[tokio::test]
+    async fn another_failure_after_a_late_end_ends_the_check_and_keeps_the_earlier_error() {
+        let mut attempts = 0;
+        let verdict = repeated(async || {
+            attempts += 1;
+            if attempts == 1 {
+                Ok(Next::Stayed("the late end".to_owned()))
+            } else {
+                Err(Stop::Failed("another failure".to_owned()))
+            }
+        })
+        .await;
+        assert_eq!(attempts, 2);
+        let Err(Stop::Failed(why)) = verdict else {
+            panic!("{verdict:?}");
+        };
+        assert!(why.starts_with("another failure; attempt 1: "), "{why}");
+        assert!(why.ends_with(": the late end"), "{why}");
     }
 }
