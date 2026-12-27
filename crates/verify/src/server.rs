@@ -266,3 +266,23 @@ async fn serve(
         }
     }
 }
+
+/// The URL of a server's `/ok`, served until the test process ends: an
+/// `origin` for a run, which blocks the test's thread. A check that waits for
+/// a suspend is skipped on iOS without one.
+#[cfg(test)]
+pub(crate) fn serve_ok() -> String {
+    let (url, started) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let server = FaultServer::start().await.expect("a server");
+                url.send(server.url("/ok")).expect("a test");
+                std::future::pending::<()>().await;
+            });
+    });
+    started.recv().expect("a server")
+}

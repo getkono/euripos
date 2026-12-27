@@ -108,7 +108,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeSet;
 
-    use super::{ALL, Outcome, Settings, run, run_json, scenario_names, scenarios};
+    use super::{ALL, Outcome, Settings, run, run_json, scenario_names, scenarios, server};
 
     #[test]
     fn check_names_are_unique_and_scenarios_contiguous() {
@@ -206,6 +206,7 @@ mod tests {
     #[test]
     fn an_instruction_nobody_follows_fails_its_check() {
         let settings = Settings {
+            origin: Some(server::serve_ok()),
             step_timeout_secs: 0,
             ..Settings::default()
         };
