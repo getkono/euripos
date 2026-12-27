@@ -18,7 +18,7 @@ use crate::retry::{Attempts, Policy};
 use crate::timeout::{Timeouts, deadline, until};
 use crate::tls::{self, Trust};
 use crate::{Body, Certificate, Error, ErrorKind, Identity, NetworkFacts, TimeoutKind};
-use crate::{Proxy, proxy, redirect};
+use crate::{NetworkId, NetworkQuality, Proxy, proxy, redirect};
 
 /// An HTTP client.
 ///
@@ -347,6 +347,60 @@ impl Client {
     /// ```
     pub fn watch_network_facts(&self) -> NetworkFactsWatcher {
         NetworkMonitor::watch()
+    }
+
+    /// What this client has measured on `network`, which
+    /// [`NetworkFacts::network`] names.
+    ///
+    /// The client measures its own requests as it sends them, and sends none
+    /// to measure. Recent measurements count for more. It remembers the last
+    /// 16 networks it was on, for as long as it and its clones, which share
+    /// what they measure, live. An estimate it has no measurement for is
+    /// `None`; it has none of a network it was not on, nor from connections
+    /// to this host itself. Nothing the client does depends on what it
+    /// measured.
+    ///
+    /// Returns at once and needs no runtime.
+    #[must_use]
+    pub fn network_quality(&self, network: NetworkId) -> NetworkQuality {
+        self.pool.estimator().quality(network)
+    }
+
+    /// Give the client what is known about `network` from before, such as in
+    /// an earlier run of the app, until it has measured the network itself.
+    ///
+    /// Each estimate in `prior` counts as one measurement made now, and an
+    /// estimate the client already has is kept. The client stores nothing
+    /// outside its memory: an app that wants its estimates to last saves them
+    /// itself. A [`NetworkId`] means nothing to another process, so the app
+    /// saves them under a name of its own for the network. This one uses the
+    /// kind of interface:
+    ///
+    /// ```no_run
+    /// use std::collections::HashMap;
+    ///
+    /// use euripos::{Client, NetworkQuality};
+    ///
+    /// /// When the app starts, and when the network changes.
+    /// fn restore(client: &Client, saved: &HashMap<String, NetworkQuality>) {
+    ///     let facts = client.network_facts();
+    ///     let name = format!("{:?}", facts.interface());
+    ///     if let (Some(network), Some(prior)) = (facts.network(), saved.get(&name)) {
+    ///         client.seed_network_quality(network, prior);
+    ///     }
+    /// }
+    ///
+    /// /// When the app goes to the background.
+    /// fn save(client: &Client, saved: &mut HashMap<String, NetworkQuality>) {
+    ///     let facts = client.network_facts();
+    ///     if let Some(network) = facts.network() {
+    ///         let name = format!("{:?}", facts.interface());
+    ///         saved.insert(name, client.network_quality(network));
+    ///     }
+    /// }
+    /// ```
+    pub fn seed_network_quality(&self, network: NetworkId, prior: &NetworkQuality) {
+        self.pool.estimator().seed(network, prior);
     }
 }
 

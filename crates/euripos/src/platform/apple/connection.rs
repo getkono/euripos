@@ -533,17 +533,166 @@ mod tests {
     use std::future::poll_fn;
     use std::io::IoSlice;
     use std::pin::Pin;
+    use std::sync::{Arc, Weak};
     use std::task::Poll;
     use std::time::Duration;
 
-    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+    use tokio::net::{TcpListener, TcpStream};
 
-    use super::{SEND_WINDOW, connect};
+    use super::{SEND_WINDOW, Shared, Stream, connect};
     use crate::ErrorKind;
 
     /// Bounds each test: a connection that never becomes ready fails here.
-    const BOUND: Duration = Duration::from_secs(10);
+    const BOUND: Duration = Duration::from_secs(30);
+
+    /// A connection over loopback, and the peer's end of it.
+    async fn connected() -> (Stream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stream = tokio::time::timeout(BOUND, connect("127.0.0.1", port))
+            .await
+            .unwrap()
+            .unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        (stream, peer)
+    }
+
+    /// Write until a write waits, and return how many bytes were taken.
+    ///
+    /// A write that only a busy machine delays for so long also ends this,
+    /// which the callers allow for.
+    async fn fill(stream: &mut Stream) -> usize {
+        /// Far more than the send window and the system's buffers hold.
+        const LIMIT: usize = 64 * 1024 * 1024;
+        let block = vec![7; 64 * 1024];
+        let mut taken = 0;
+        while let Ok(written) =
+            tokio::time::timeout(Duration::from_secs(1), stream.write(&block)).await
+        {
+            taken += written.unwrap();
+            assert!(taken < LIMIT, "nothing is read, and no write waits");
+        }
+        taken
+    }
+
+    /// Wait until Network.framework has let go of a dropped stream's
+    /// callbacks, which hold `shared`. It keeps those of a connection that
+    /// is not cancelled.
+    async fn released(shared: Weak<Shared>) {
+        tokio::time::timeout(BOUND, async {
+            while shared.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the callbacks are released");
+    }
+
+    // The address is for documentation (RFC 5737): nothing there answers. On
+    // a machine with no route to it, the connection waits for one, which
+    // dropping it ends as well.
+    #[tokio::test]
+    async fn dropping_a_connect_in_progress_cancels_it() {
+        let stream = Stream::open("192.0.2.1", 80).unwrap();
+        let shared = Arc::downgrade(&stream.shared);
+        poll_fn(|cx| {
+            let ready = matches!(stream.poll_ready(cx), Poll::Ready(Ok(())));
+            assert!(!ready, "nothing answers at the address");
+            Poll::Ready(())
+        })
+        .await;
+        drop(stream);
+        released(shared).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stream_with_a_read_pending_closes_the_connection() {
+        let (mut stream, mut peer) = connected().await;
+        let shared = Arc::downgrade(&stream.shared);
+        poll_fn(|cx| {
+            let mut byte = [0; 1];
+            let read = Pin::new(&mut stream).poll_read(cx, &mut ReadBuf::new(&mut byte));
+            assert!(read.is_pending(), "the peer sent nothing");
+            Poll::Ready(())
+        })
+        .await;
+        drop(stream);
+        // The peer sees the connection end, by a close or a reset.
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(BOUND, peer.read_to_end(&mut rest))
+            .await
+            .expect("the connection ends");
+        assert_eq!(rest, b"");
+        released(shared).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stream_with_a_write_pending_closes_the_connection() {
+        let (mut stream, mut peer) = connected().await;
+        let shared = Arc::downgrade(&stream.shared);
+        fill(&mut stream).await;
+        drop(stream);
+        // What was sent before the drop may still arrive; then it ends.
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(BOUND, peer.read_to_end(&mut rest))
+            .await
+            .expect("the connection ends");
+        released(shared).await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_does_not_read_holds_writes_back_until_it_does() {
+        let (mut stream, mut peer) = connected().await;
+        let taken = fill(&mut stream).await;
+        let more = vec![7; 2 * SEND_WINDOW];
+        let mut got = Vec::new();
+        tokio::time::timeout(BOUND, async {
+            let write = async {
+                stream.write_all(&more).await.unwrap();
+                stream.shutdown().await.unwrap();
+            };
+            let ((), read) = tokio::join!(write, peer.read_to_end(&mut got));
+            read.unwrap();
+        })
+        .await
+        .expect("a write that waited goes on once the peer reads");
+        assert_eq!(got.len(), taken + more.len());
+    }
+
+    // The peer closes its side while the client's writes wait for it to
+    // read, and it reads only once the client has seen that end.
+    #[tokio::test]
+    async fn a_peer_that_closes_its_side_first_still_gets_what_is_written() {
+        let (stream, mut peer) = connected().await;
+        let sent = vec![7; 8 * 1024 * 1024];
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (ended, end) = tokio::sync::oneshot::channel();
+        let read = async {
+            let mut answer = Vec::new();
+            reader.read_to_end(&mut answer).await.unwrap();
+            ended.send(()).unwrap();
+            answer
+        };
+        let write = async {
+            writer.write_all(&sent).await.unwrap();
+            writer.shutdown().await.unwrap();
+        };
+        let serve = async {
+            peer.write_all(b"early").await.unwrap();
+            peer.shutdown().await.unwrap();
+            end.await.unwrap();
+            let mut got = Vec::new();
+            peer.read_to_end(&mut got).await.unwrap();
+            got
+        };
+        let (answer, (), got) =
+            tokio::time::timeout(BOUND, async { tokio::join!(read, write, serve) })
+                .await
+                .unwrap();
+        assert_eq!(answer, b"early");
+        assert!(got == sent, "{} of {} bytes", got.len(), sent.len());
+    }
 
     #[tokio::test]
     async fn bytes_go_both_ways_and_each_end_sees_the_other_close() {

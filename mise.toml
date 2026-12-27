@@ -83,6 +83,12 @@ run = [
   "cargo test --workspace --doc --locked",
 ]
 
+# Not part of `test`: it changes the machine's proxy settings, and refuses to
+# run anywhere but on a GitHub-hosted runner.
+[tasks."test:system-proxy"]
+description = "Test the configured system proxy and bypass list (hosted macOS and Windows runners only)"
+run = "cargo test -p euripos --test system_proxy --locked -- --ignored"
+
 [tasks."docs:check"]
 description = "Rustdoc with warnings denied"
 env = { RUSTDOCFLAGS = "-D warnings" }

@@ -1125,6 +1125,30 @@ mod tests {
         assert_eq!(session.ask(URL, &script), Err(Failure::Source));
     }
 
+    // The listener's backlog completes the connection, and nothing ever
+    // answers the fetch. WinHTTP's own timeouts end it; how long they take is
+    // not asserted.
+    #[test]
+    fn a_pac_script_that_never_answers_is_waited_for_once() {
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let auto = Auto {
+            detect: false,
+            script: Some(format!("http://{}/proxy.pac", silent.local_addr().unwrap())),
+        };
+        let (sender, results) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let resolver = Resolver::new(Session::open().unwrap());
+            for url in [URL, "https://other.example/"] {
+                let _ = sender.send(resolver.resolve(url, &auto, None));
+            }
+        });
+        let first = results.recv_timeout(Duration::from_mins(5));
+        assert_eq!(first.expect("WinHTTP gives up"), []);
+        // The script is not asked again, so this does not wait for it.
+        let second = results.recv_timeout(Duration::from_secs(5));
+        assert_eq!(second.expect("the silence is remembered"), []);
+    }
+
     #[tokio::test]
     async fn a_change_under_the_watched_key_wakes_the_watch() {
         let path = HSTRING::from(format!(r"Software\euripos-test-{}", std::process::id()));

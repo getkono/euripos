@@ -43,6 +43,9 @@ tokio = { version = "1.49", default-features = false, features = ["macros", "net
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 tower-layer = "0.3"
 tower-service = "0.3"
+# What the client measures and which protocol it chose, for an application's
+# subscriber (docs/design/estimator.md). h2 has it in the graph already.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 # The Linux network monitor (docs/design/network-context.md): rtnetlink
 # sockets, and NetworkManager's `Metered` over the system D-Bus. HTTPS
@@ -59,9 +62,10 @@ zbus = { version = "6.9", default-features = false, features = ["tokio", "proxy"
 # The Android integration (docs/design/android.md): the JVM and the
 # application `Context` from `ndk-context`, and `jni` to call into them, at the
 # major version rustls-platform-verifier takes, so its initialisation shares
-# the one `JavaVM`.
+# the one `JavaVM`. `libc` for `TCP_INFO`.
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { version = "0.22", default-features = false }
+libc = "0.2"
 ndk-context = "0.1"
 
 # The Windows network monitor (docs/design/network-context.md): IP Helper

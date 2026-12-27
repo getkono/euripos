@@ -363,6 +363,7 @@ dependencies = [
  "tokio-rustls",
  "tower-layer",
  "tower-service",
+ "tracing",
  "windows",
  "windows-core",
  "zbus",
