@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use http::uri::{Authority, Scheme};
 use http::{HeaderValue, Method, Request, Response, StatusCode, Uri, header};
 use http_body::{Frame, SizeHint};
@@ -44,9 +44,9 @@ use tower_layer::layer_fn;
 use tower_service::Service;
 
 use crate::proxy::{Hop, Setting};
-use crate::timeout::{POOL_IDLE, Timeouts, deadline, until};
+use crate::timeout::{POOL_IDLE, Progress, Stall, Timeouts, deadline, until};
 use crate::tls::{Trust, negotiated_h2};
-use crate::{Body, Error, ErrorKind, TimeoutKind, platform};
+use crate::{Body, Error, ErrorKind, TimeoutKind, platform, proxy};
 
 type BoxError = Box<dyn StdError + Send + Sync>;
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -91,10 +91,15 @@ impl Dst {
         if host.is_empty() {
             return Err(invalid_uri("the request URI has no host"));
         }
+        // `Uri` accepts brackets around the user information too, which
+        // leaves half a pair in the host.
+        if host.contains(['[', ']']) {
+            return Err(invalid_uri("the request URI's host is not valid"));
+        }
         Ok(Self {
             tls,
             host: host.to_ascii_lowercase(),
-            port: authority.port_u16().unwrap_or(if tls { 443 } else { 80 }),
+            port: proxy::port(authority)?.unwrap_or(if tls { 443 } else { 80 }),
             proxy: None,
         })
     }
@@ -157,7 +162,7 @@ impl Pool {
                 }))
                 .upgrade(layer_fn(|connect| {
                     shared(Http2 { connect }, |http2: &Http2Sender| {
-                        !http2.0.is_closed()
+                        !http2.sender.is_closed()
                     })
                 }))
                 .build();
@@ -219,7 +224,8 @@ impl Pool {
                             Ok((connection, in_flight)) => {
                                 let http1 =
                                     connection.fallback_ref().map(|http1| http1.inner().marks());
-                                let lease = Lease::new(connection, in_flight, http1);
+                                let http2 = connection.upgraded_ref().map(|h2| h2.progress.clone());
+                                let lease = Lease::new(connection, in_flight, http1, http2);
                                 break (dst, lease);
                             }
                             // Nothing has been sent: the next route may connect.
@@ -520,14 +526,14 @@ enum Exchanged {
     Unprocessed(Request<Body>),
 }
 
-/// Sends `request` on `lease`, waiting up to `read_stall` for the response
-/// head. A request the server did not process comes back when `again` holds,
-/// with the lease dropped, so a closed connection is not checked out again.
+/// Sends `request` on `lease` and waits for the response head, for as long as
+/// no `read_stall` passes without more of the request being sent. A request
+/// the server did not process comes back when `again` holds, with the lease
+/// dropped, so a closed connection is not checked out again.
 ///
 /// The lease marks an HTTP/1.1 connection unusable if this future is dropped
-/// before the response arrives. The stall deadline starts here, before the
-/// request body is written, as docs/baseline.md ("Default timeouts")
-/// specifies.
+/// before the response arrives. docs/baseline.md ("Default timeouts")
+/// specifies the stall.
 async fn exchange(
     mut lease: Lease,
     request: Request<Body>,
@@ -541,8 +547,13 @@ async fn exchange(
     } else {
         None
     };
-    let sent = until(deadline(read_stall), TimeoutKind::ReadStall, async {
-        Ok(lease.call(request).await)
+    let mut stall = Stall::new(read_stall, lease.progress());
+    let mut call = lease.call(request);
+    let sent = poll_fn(|cx| match call.as_mut().poll(cx) {
+        Poll::Ready(sent) => Poll::Ready(Ok(sent)),
+        Poll::Pending => stall
+            .poll_stalled(cx)
+            .map(|()| Err(Error::new(ErrorKind::Timeout(TimeoutKind::ReadStall)))),
     })
     .await?;
     let error = match sent {
@@ -642,21 +653,29 @@ pub(crate) struct Lease {
     connection: Box<dyn Exchange>,
     abandoned: Option<Arc<AtomicBool>>,
     upload: Option<Arc<Upload>>,
+    progress: Arc<Progress>,
     clean: bool,
 }
 
 impl Lease {
-    /// `http1` is the marks of an HTTP/1.1 `connection`.
+    /// `http1` is the marks of an HTTP/1.1 `connection`, and `http2` where an
+    /// HTTP/2 one records the progress of the exchange's request.
     fn new<C, S>(
         connection: C,
         in_flight: InFlight<S>,
         http1: Option<(Arc<AtomicBool>, Arc<Upload>)>,
+        http2: Option<Arc<Progress>>,
     ) -> Self
     where
         CheckedOut<C, S>: Exchange + 'static,
         S: Clone + Send + 'static,
     {
         let (abandoned, upload) = http1.unzip();
+        let progress = upload
+            .as_ref()
+            .map(|upload| upload.progress.clone())
+            .or(http2)
+            .unwrap_or_default();
         Self {
             connection: Box::new(CheckedOut {
                 connection,
@@ -664,8 +683,14 @@ impl Lease {
             }),
             abandoned,
             upload,
+            progress,
             clean: false,
         }
+    }
+
+    /// When the request sent on this lease last progressed.
+    pub(crate) fn progress(&self) -> Arc<Progress> {
+        self.progress.clone()
     }
 
     fn call(&mut self, request: Request<Body>) -> BoxFuture<Result<Response<Incoming>, BoxError>> {
@@ -948,7 +973,12 @@ impl AsyncWrite for Io {
 /// still in its write buffer, and flushes the connection only once that
 /// buffer is empty: a flush after the drop is the end of the upload.
 #[derive(Debug, Default)]
-struct Upload(AtomicU8);
+struct Upload {
+    state: AtomicU8,
+    /// When bytes were last written to the connection, which carries one
+    /// request at a time.
+    progress: Arc<Progress>,
+}
 
 impl Upload {
     /// Everything was written to the connection.
@@ -962,10 +992,10 @@ impl Upload {
     /// nothing to upload.
     fn track(self: &Arc<Self>, body: Body) -> Uploading {
         let upload = if http_body::Body::is_end_stream(&body) {
-            self.0.store(Self::SENT, Ordering::Release);
+            self.state.store(Self::SENT, Ordering::Release);
             None
         } else {
-            self.0.store(Self::SENDING, Ordering::Release);
+            self.state.store(Self::SENDING, Ordering::Release);
             Some(Taken(self.clone()))
         };
         Uploading {
@@ -974,17 +1004,24 @@ impl Upload {
         }
     }
 
+    /// The connection answered a write with `written`.
+    fn wrote(&self, written: &Poll<io::Result<usize>>) {
+        if matches!(written, Poll::Ready(Ok(count)) if *count > 0) {
+            self.progress.record();
+        }
+    }
+
     /// The connection was flushed. Whether that ended the upload.
     fn flushed(&self) -> bool {
         // Only the end of a body taken whole: a flush between two of its
         // pieces is not the end of it.
-        self.0
+        self.state
             .compare_exchange(Self::TAKEN, Self::SENT, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
     }
 
     fn is_sent(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::SENT
+        self.state.load(Ordering::Acquire) == Self::SENT
     }
 }
 
@@ -993,7 +1030,7 @@ struct Taken(Arc<Upload>);
 
 impl Drop for Taken {
     fn drop(&mut self) {
-        self.0.0.store(Upload::TAKEN, Ordering::Release);
+        self.0.state.store(Upload::TAKEN, Ordering::Release);
     }
 }
 
@@ -1023,7 +1060,69 @@ impl http_body::Body for Uploading {
     }
 }
 
-/// An HTTP/1.1 connection's byte stream, whose flushes `upload` records.
+/// A request body sent over HTTP/2, whose pieces record when they are
+/// written.
+///
+/// The connection is shared and hyper takes a body well before it is sent,
+/// so neither the connection's writes nor the body's frames say how far this
+/// one has got.
+struct Metered {
+    body: Body,
+    progress: Arc<Progress>,
+}
+
+impl http_body::Body for Metered {
+    type Data = MeteredBytes;
+    type Error = Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<MeteredBytes>, Error>>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.body).poll_frame(cx).map_ok(|frame| {
+            frame.map_data(|bytes| MeteredBytes {
+                bytes,
+                progress: this.progress.clone(),
+            })
+        })
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// A piece of a request body. h2 advances it as the connection takes its
+/// bytes, which flow control lets it do only as the server reads them.
+struct MeteredBytes {
+    bytes: Bytes,
+    progress: Arc<Progress>,
+}
+
+impl Buf for MeteredBytes {
+    fn remaining(&self) -> usize {
+        self.bytes.remaining()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        self.bytes.chunk()
+    }
+
+    fn advance(&mut self, count: usize) {
+        self.bytes.advance(count);
+        if count > 0 {
+            self.progress.record();
+        }
+    }
+}
+
+/// An HTTP/1.1 connection's byte stream, whose writes and flushes `upload`
+/// records.
 ///
 /// Each write is at most `write_limit` bytes ([`platform::WRITE_LIMIT`]), so
 /// that a flush does not follow a large body the system took whole and has
@@ -1052,7 +1151,9 @@ impl AsyncWrite for Http1Io {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let buf = &buf[..buf.len().min(this.write_limit)];
-        Pin::new(&mut this.io).poll_write(cx, buf)
+        let written = Pin::new(&mut this.io).poll_write(cx, buf);
+        this.upload.wrote(&written);
+        written
     }
 
     fn poll_write_vectored(
@@ -1072,7 +1173,12 @@ impl AsyncWrite for Http1Io {
         match bufs.get(fitting) {
             // Nothing before it to write: a part of it is the whole write.
             Some(over) if room == self.write_limit => self.poll_write(cx, over),
-            _ => Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, &bufs[..fitting]),
+            _ => {
+                let this = self.get_mut();
+                let written = Pin::new(&mut this.io).poll_write_vectored(cx, &bufs[..fitting]);
+                this.upload.wrote(&written);
+                written
+            }
         }
     }
 
@@ -1175,7 +1281,10 @@ where
                 // The connection's error reaches the requests it failed.
                 let _ = driver.await;
             });
-            Ok(Http2Sender(sender))
+            Ok(Http2Sender {
+                sender,
+                progress: Arc::default(),
+            })
         })
     }
 }
@@ -1340,8 +1449,21 @@ impl Service<Request<Body>> for Http1Sender {
 }
 
 /// Sends requests over one HTTP/2 connection, many at a time.
-#[derive(Clone)]
-struct Http2Sender(http2::SendRequest<Body>);
+///
+/// Each clone is checked out for one request, whose progress it records.
+struct Http2Sender {
+    sender: http2::SendRequest<Metered>,
+    progress: Arc<Progress>,
+}
+
+impl Clone for Http2Sender {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            progress: Arc::default(),
+        }
+    }
+}
 
 impl Service<Request<Body>> for Http2Sender {
     type Response = Response<Incoming>;
@@ -1349,16 +1471,23 @@ impl Service<Request<Body>> for Http2Sender {
     type Future = BoxFuture<Result<Response<Incoming>, BoxError>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
-        self.0.poll_ready(cx).map_err(Into::into)
+        self.sender.poll_ready(cx).map_err(Into::into)
     }
 
-    fn call(&mut self, request: Request<Body>) -> Self::Future {
-        // HTTP/2 takes the scheme and authority from the absolute URI.
-        let sending = self.0.try_send_request(request);
+    fn call(&mut self, mut request: Request<Body>) -> Self::Future {
+        // HTTP/2 takes the scheme and authority from the absolute URI. The
+        // user information is not put back when the request is not sent: no
+        // other connection would send it either.
+        strip_userinfo(&mut request);
+        let request = request.map(|body| Metered {
+            body,
+            progress: self.progress.clone(),
+        });
+        let sending = self.sender.try_send_request(request);
         Box::pin(async move {
             sending
                 .await
-                .map_err(|error| send_error(error, |request| request))
+                .map_err(|error| send_error(error, |request| request.map(|metered| metered.body)))
         })
     }
 }
@@ -1388,20 +1517,25 @@ fn absolute_form(mut request: Request<Body>, auth: Option<&HeaderValue>) -> Requ
             .headers_mut()
             .insert(header::PROXY_AUTHORIZATION, auth.clone());
     }
+    strip_userinfo(&mut request);
+    request
+}
+
+/// Removes the user information from `request`'s absolute URI: neither an
+/// absolute-form target nor HTTP/2's `:authority` may hold it (RFC 9110
+/// §4.2.4, RFC 9113 §8.3.1).
+fn strip_userinfo(request: &mut Request<Body>) {
     let uri = request.uri();
     if let (Some(scheme), Some(authority)) = (uri.scheme(), uri.authority())
-        && authority.as_str().contains('@')
+        && let Some((_, host)) = authority.as_str().rsplit_once('@')
     {
         let path = uri.path_and_query().map_or("/", |path| path.as_str());
-        let host = match authority.port() {
-            Some(port) => format!("{}:{port}", authority.host()),
-            None => authority.host().to_owned(),
-        };
+        // Never fails: `Dst::from_uri` refused a host that is not valid
+        // without the user information.
         if let Ok(target) = Uri::try_from(format!("{scheme}://{host}{path}")) {
             *request.uri_mut() = target;
         }
     }
-    request
 }
 
 /// Sets `Host` to the request URI's authority unless the caller set one.
@@ -1432,9 +1566,9 @@ fn host_header(authority: &Authority, scheme: Option<&Scheme>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoxError, Dst, Form, Hop, Http1Io, Http1Sender, Io, Origin, Origins, POOL_IDLE, Pool,
-        Refused, Setting, TokioExecutor, TokioIo, Unused, absolute_form, fails_over, http1,
-        origin_form, platform, shared, unsent,
+        BoxError, Dst, Form, Hop, Http1Io, Http1Sender, Http2Sender, Io, Origin, Origins,
+        POOL_IDLE, Pool, Refused, Setting, TokioExecutor, TokioIo, Unused, absolute_form,
+        fails_over, http1, http2, origin_form, platform, shared, unsent,
     };
     use crate::timeout::Timeouts;
     use crate::tls::Trust;
@@ -2143,11 +2277,78 @@ mod tests {
         assert!(!request.headers().contains_key(header::PROXY_AUTHORIZATION));
     }
 
+    /// RFC 9113 §8.3.1: `:authority` never holds user information.
+    #[tokio::test]
+    async fn http2_sends_the_authority_without_userinfo() {
+        use hyper::service::service_fn;
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let service = service_fn(|request: Request<hyper::body::Incoming>| async move {
+                http::Response::builder()
+                    .header(header::LOCATION, request.uri().to_string())
+                    .body(Body::empty())
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server), service)
+                .await;
+        });
+        let (sender, driver) = http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+            .await
+            .expect("handshake");
+        tokio::spawn(driver);
+        let sender = Http2Sender {
+            sender,
+            progress: Arc::default(),
+        };
+        for (uri, sent) in [
+            (
+                "https://user:secret@example.com:8443/a?b",
+                "https://example.com:8443/a?b",
+            ),
+            ("https://user@[::1]", "https://[::1]/"),
+            ("https://example.com/a", "https://example.com/a"),
+        ] {
+            let request = Request::get(uri).body(Body::empty()).expect("request");
+            let response = sender.clone().call(request).await.expect("a response");
+            assert_eq!(response.headers()[header::LOCATION], sent);
+        }
+    }
+
     #[test]
     fn a_uri_without_an_http_origin_cannot_connect() {
-        for uri in ["/relative", "ftp://example.com/"] {
+        for uri in [
+            "/relative",
+            "ftp://example.com/",
+            "http://[user:secret@host]/",
+        ] {
             let error = Dst::from_uri(&uri.parse().expect("uri")).expect_err(uri);
             assert_eq!(error.kind(), ErrorKind::Connect);
+        }
+    }
+
+    #[test]
+    fn an_invalid_port_cannot_connect_and_an_empty_one_is_the_default() {
+        for uri in [
+            "http://example.com:99999/",
+            "https://example.com:65536/",
+            "http://example.com:http/",
+            "http://example.com:+80/",
+            "http://user:80@example.com:99999/",
+            "http://[::1]:99999/",
+            "http://[::1]8080/",
+        ] {
+            let error = Dst::from_uri(&uri.parse().expect("uri")).expect_err(uri);
+            assert_eq!(error.kind(), ErrorKind::Connect, "{uri}");
+        }
+        for (uri, port) in [
+            ("http://example.com:/", 80),
+            ("https://[::1]:/", 443),
+            ("https://user:99999@example.com/", 443),
+            ("http://user:secret@example.com:65535/", 65535),
+        ] {
+            let dst = Dst::from_uri(&uri.parse().expect("uri")).expect(uri);
+            assert_eq!(dst.port, port, "{uri}");
         }
     }
 
