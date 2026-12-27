@@ -12,12 +12,14 @@ use crate::Result;
 use crate::command::run;
 use crate::guard::Guard;
 use crate::machine::Cores;
-use crate::profile::Profile;
+use crate::profile::{Profile, Protocol};
 
-const SERVER: &str = "10.83.2.2:8443";
+const SERVER: &str = "10.83.2.2";
 
-/// The origin the clients request.
-pub(crate) const ORIGIN: &str = "https://10.83.2.2:8443";
+/// The origin the clients request over `protocol`.
+pub(crate) fn origin(protocol: Protocol) -> String {
+    format!("https://{SERVER}:{}", protocol.port())
+}
 
 /// The qdisc tree of each direction, for the environment record.
 pub(crate) const QDISCS: &str = "netem (delay, loss, slotted jitter) > tbf (rate, 100 ms buffer)";

@@ -1,4 +1,5 @@
-//! The origin every side is measured against: HTTPS with HTTP/2 and HTTP/1.1.
+//! The origins every side is measured against, HTTPS both: one offers HTTP/2
+//! and HTTP/1.1, the other HTTP/1.1 only. Each answers the same requests:
 //!
 //! - `GET /bytes/N` answers N zero bytes.
 //! - `GET /late/MS` answers after MS milliseconds, a long poll.
@@ -7,7 +8,7 @@
 use std::convert::Infallible;
 use std::future::poll_fn;
 use std::io::{Read, Write};
-use std::net::SocketAddr;
+use std::net::IpAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -28,9 +29,11 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 use crate::Result;
+use crate::profile::Protocol;
 
 /// The server's settings as the environment record states them.
-pub(crate) const SETTINGS: &str = "hyper auto server, h2 and http/1.1 by ALPN, TCP_NODELAY, \
+pub(crate) const SETTINGS: &str = "hyper auto server, one origin offering h2 and http/1.1 by ALPN \
+    and one offering http/1.1 only, TCP_NODELAY, \
     P-256 leaf under a P-256 CA, rustls default session storage (2 TLS 1.3 tickets, no 0-RTT)";
 
 /// The longest response body served, which bounds a request's `N`.
@@ -38,15 +41,18 @@ const MAX_BYTES: u64 = 1 << 30;
 
 static ZEROS: [u8; 1 << 16] = [0; 1 << 16];
 
-/// Serves on `address` until stdin closes, after writing the CA certificate
-/// to `ca` and a line to stdout.
-pub(crate) fn run(address: SocketAddr, ca: &Path) -> Result<()> {
+/// Serves every protocol's origin on `address` until stdin closes, after
+/// writing the CA certificate to `ca` and a line to stdout.
+pub(crate) fn run(address: IpAddr, ca: &Path) -> Result<()> {
     let (config, ca_pem) = tls_config(address)?;
     std::fs::write(ca, ca_pem)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let listener = runtime.block_on(TcpListener::bind(address))?;
+    for protocol in Protocol::ALL {
+        let listener = runtime.block_on(TcpListener::bind((address, protocol.port())))?;
+        runtime.spawn(serve(listener, offering(&config, protocol)));
+    }
     // The process that started this one holds stdin open; when it ends, in
     // whatever way, so does the server.
     std::thread::spawn(|| {
@@ -55,25 +61,35 @@ pub(crate) fn run(address: SocketAddr, ca: &Path) -> Result<()> {
     });
     println!("ready");
     std::io::stdout().flush()?;
-    runtime.block_on(serve(listener, config));
+    runtime.block_on(std::future::pending::<()>());
     Ok(())
 }
 
+/// `config` for the origin of `protocol`.
+fn offering(config: &ServerConfig, protocol: Protocol) -> ServerConfig {
+    let mut config = config.clone();
+    config.alpn_protocols = protocol
+        .offered()
+        .iter()
+        .map(|offer| offer.name().into())
+        .collect();
+    config
+}
+
 /// A server configuration whose certificate names `address`, and the PEM of
-/// the CA that signed it.
-fn tls_config(address: SocketAddr) -> Result<(ServerConfig, String)> {
+/// the CA that signed it. It offers no protocol yet.
+fn tls_config(address: IpAddr) -> Result<(ServerConfig, String)> {
     let mut ca = CertificateParams::new(Vec::new())?;
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate()?)?;
     let key = KeyPair::generate()?;
-    let leaf = CertificateParams::new([address.ip().to_string()])?.signed_by(&key, &ca)?;
-    let mut config = ServerConfig::builder()
+    let leaf = CertificateParams::new([address.to_string()])?.signed_by(&key, &ca)?;
+    let config = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(
             vec![leaf.der().clone()],
             PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         )?;
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok((config, ca.pem()))
 }
 
@@ -158,27 +174,35 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_rustls::TlsConnector;
+    use tokio_rustls::client::TlsStream;
 
-    use super::{serve, tls_config};
+    use super::{offering, serve, tls_config};
+    use crate::profile::Protocol;
 
-    /// Sends one HTTP/1.1 request and returns the whole response.
-    async fn exchange(request: &str) -> String {
+    /// Connects to the origin of `protocol` with a client that offers `offers`.
+    async fn connect(protocol: Protocol, offers: &[Protocol]) -> TlsStream<TcpStream> {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
-        let (config, ca) = tls_config(address).expect("a server configuration");
-        tokio::spawn(serve(listener, config));
+        let (config, ca) = tls_config(address.ip()).expect("a server configuration");
+        tokio::spawn(serve(listener, offering(&config, protocol)));
         let mut roots = RootCertStore::empty();
         roots
             .add(CertificateDer::from_pem_slice(ca.as_bytes()).expect("PEM"))
             .expect("a CA certificate");
-        let client = ClientConfig::builder()
+        let mut client = ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
+        client.alpn_protocols = offers.iter().map(|offer| offer.name().into()).collect();
         let tcp = TcpStream::connect(address).await.expect("connect");
-        let mut tls = TlsConnector::from(Arc::new(client))
+        TlsConnector::from(Arc::new(client))
             .connect(ServerName::from(address.ip()), tcp)
             .await
-            .expect("the CA verifies the leaf");
+            .expect("the CA verifies the leaf")
+    }
+
+    /// Sends one HTTP/1.1 request and returns the whole response.
+    async fn exchange(request: &str) -> String {
+        let mut tls = connect(Protocol::Http1, &[]).await;
         tls.write_all(request.as_bytes()).await.expect("send");
         let mut response = String::new();
         tokio::time::timeout(Duration::from_secs(10), tls.read_to_string(&mut response))
@@ -186,6 +210,23 @@ mod tests {
             .expect("the response ends")
             .expect("read");
         response
+    }
+
+    #[tokio::test]
+    async fn a_client_that_offers_both_protocols_picks_the_origins() {
+        for protocol in Protocol::ALL {
+            // In either order: the server's preference decides.
+            for offers in [
+                [Protocol::Http2, Protocol::Http1],
+                [Protocol::Http1, Protocol::Http2],
+            ] {
+                let tls = connect(protocol, &offers).await;
+                assert_eq!(
+                    tls.get_ref().1.alpn_protocol(),
+                    Some(protocol.name().as_bytes())
+                );
+            }
+        }
     }
 
     #[tokio::test]
