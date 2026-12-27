@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use euripos::{Client, ErrorKind, Proxy, ProxyConfig};
 
-use crate::check::{BOUND, Context, Verdict, describe, facts, failed, get, passed, skipped};
+use crate::check::{BOUND, Context, Stop, Verdict, describe, facts, failed, get, passed, skipped};
 use crate::server::{FaultServer, VIA_PROXY};
 
 /// A name no resolver knows (RFC 6761 §6.4): only the proxy answers for it.
@@ -88,9 +88,16 @@ async fn platform(
     // Whatever was configured beforehand; with any free port, nothing was.
     let configured = port.is_some() && through().await;
     if ready && configured {
-        return Ok(passed(format!(
-            "a request went through the {configuration:?} proxy"
-        )));
+        match attributed(configuration, &server) {
+            Ok(()) => {
+                return Ok(passed(format!(
+                    "a request went through the {configuration:?} proxy"
+                )));
+            }
+            Err(stop) if announce.is_none() => return Err(stop),
+            // Someone is there to configure the device for this check.
+            Err(_) => {}
+        }
     }
     let Some(announce) = announce else {
         let (_, body) = get(&client, UNRESOLVABLE).await?;
@@ -128,15 +135,31 @@ async fn platform(
         reported = facts().proxy();
     }
     remove().await?;
-    if agrees(configuration, reported) {
-        Ok(passed(format!(
-            "a request went through the {configuration:?} proxy, reported {reported:?}"
-        )))
-    } else {
-        failed(format!(
+    if !agrees(configuration, reported) {
+        return failed(format!(
             "a request went through the {configuration:?} proxy, which is reported {reported:?}"
-        ))
+        ));
     }
+    attributed(configuration, &server)?;
+    Ok(passed(format!(
+        "a request went through the {configuration:?} proxy, reported {reported:?}"
+    )))
+}
+
+/// Whether a request that went through `server` may be put down to
+/// `configuration`; a skip when it may not. A PAC script must have been
+/// fetched: with automatic detection on, Windows reports `Automatic` and
+/// still uses the fixed proxy when it detects nothing. A script cached by an
+/// earlier run looks the same from here, so this is not a failure.
+fn attributed(configuration: ProxyConfig, server: &FaultServer) -> Result<(), Stop> {
+    if configuration == ProxyConfig::Automatic && !server.script_fetched() {
+        return skipped(
+            "a request went through the proxy, but nothing fetched the PAC script during this \
+             check: either the device has a fixed proxy, or it cached the script in an earlier \
+             run, which configuring it for another `proxy_port` rules out",
+        );
+    }
+    Ok(())
 }
 
 /// Whether `reported` may describe a device on which a request went through
@@ -153,7 +176,25 @@ fn agrees(configuration: ProxyConfig, reported: ProxyConfig) -> bool {
 mod tests {
     use euripos::ProxyConfig::{Automatic, Direct, Manual, Unknown};
 
-    use super::agrees;
+    use super::{agrees, attributed};
+    use crate::check::{Stop, get, loopback_client};
+    use crate::server::FaultServer;
+
+    #[tokio::test]
+    async fn a_route_is_the_pac_scripts_only_once_the_script_was_fetched() {
+        let server = FaultServer::start().await.expect("a server");
+        let client = loopback_client();
+        get(&client, &server.url("/ok")).await.expect("an answer");
+        assert!(matches!(
+            attributed(Automatic, &server),
+            Err(Stop::Skipped(why)) if why.contains("PAC script")
+        ));
+        assert!(attributed(Manual, &server).is_ok());
+        get(&client, &server.url("/proxy.pac"))
+            .await
+            .expect("the script");
+        assert!(attributed(Automatic, &server).is_ok());
+    }
 
     #[test]
     fn only_a_fact_that_contradicts_the_route_disagrees() {
