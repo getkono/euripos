@@ -15,6 +15,10 @@
 //! request in flight on one fails unless it keeps progressing. See
 //! docs/design/network-context.md, "Connections across a network change".
 //!
+//! Nor is one kept across a suspend or a resume of the client, and none is
+//! kept idle between the two ([`Origins::set_suspended`]). See
+//! docs/design/api.md, "Lifecycle".
+//!
 //! A request through a proxy (docs/design/proxy.md) is keyed by its origin
 //! and the proxy: an `http` one is sent to the proxy in absolute form, and an
 //! `https` one through a tunnel the connector opens with `CONNECT`.
@@ -178,6 +182,7 @@ fn invalid_uri(reason: &'static str) -> Error {
 pub(crate) struct Pool {
     send: Box<SendFn>,
     network: Arc<StayFn>,
+    set_suspended: Box<dyn Fn(bool) + Send + Sync>,
     /// How many origins the pool holds an entry for.
     #[cfg(test)]
     origins: Box<dyn Fn() -> usize + Send + Sync>,
@@ -226,10 +231,10 @@ impl Pool {
                     })
                 }))
                 .build();
-            Origin::new(service, |service, now| {
+            Origin::new(service, |service, now, keep_idle| {
                 let mut http1_since = None;
                 service.fallback_mut().retain(|http1: &mut Http1Sender| {
-                    let since = http1.idle_since(now);
+                    let since = http1.idle_since(now).filter(|_| keep_idle);
                     http1_since = earliest(http1_since, since);
                     since.is_some()
                 });
@@ -244,6 +249,10 @@ impl Pool {
         let count = {
             let origins = origins.clone();
             Box::new(move || lock(&origins).entries.len())
+        };
+        let set_suspended = {
+            let origins = origins.clone();
+            Box::new(move |suspended| Origins::set_suspended(&origins, suspended))
         };
         let read_stall = timeouts.read_stall;
 
@@ -310,6 +319,7 @@ impl Pool {
         Self {
             send: Box::new(send),
             network,
+            set_suspended,
             #[cfg(test)]
             origins: count,
         }
@@ -319,6 +329,11 @@ impl Pool {
     /// request sent now.
     pub(crate) fn stay(&self) -> Option<Stay> {
         (self.network)()
+    }
+
+    /// Suspends the pool, or resumes it. See [`Origins::set_suspended`].
+    pub(crate) fn set_suspended(&self, suspended: bool) {
+        (self.set_suspended)(suspended);
     }
 
     /// Sends `request` by the first of `routes` that connects, trying them
@@ -342,6 +357,11 @@ struct Origins<S> {
     /// idle: a runtime may stop, or be kept without being driven, while
     /// another goes on. One may have been lost with its runtime.
     reapers: HashMap<runtime::Id, JoinHandle<()>>,
+    /// Whether the client is suspended: no connection is kept idle.
+    suspended: bool,
+    /// How many times the client was suspended or resumed. An entry, and the
+    /// requests counted in it, belong to one of these.
+    turn: u64,
 }
 
 impl<S: Clone + Send + 'static> Origins<S> {
@@ -354,7 +374,32 @@ impl<S: Clone + Send + 'static> Origins<S> {
             make: Box::new(make),
             network,
             reapers: HashMap::new(),
+            suspended: false,
+            turn: 0,
         }))
+    }
+
+    /// Suspends the origins, or resumes them; nothing if they already are.
+    ///
+    /// Either way every entry goes, and the reapers with their timers. An
+    /// idle connection closes now, and one a request is using, with no entry
+    /// to go back to, when that request ends: the process may have been frozen
+    /// since the connection was made, and a dead one can look alive. No later
+    /// request finds either.
+    fn set_suspended(this: &Mutex<Self>, suspended: bool) {
+        let mut origins = lock(this);
+        if origins.suspended == suspended {
+            return;
+        }
+        origins.suspended = suspended;
+        origins.turn += 1;
+        for (_, reaper) in origins.reapers.drain() {
+            reaper.abort();
+        }
+        let left: Vec<_> = origins.entries.drain().map(|(_, origin)| origin).collect();
+        drop(origins);
+        // Closes connections, which wakes their tasks: not under the lock.
+        drop(left);
     }
 
     /// Counts a request to `dst` in, making its entry if there is none, and
@@ -371,16 +416,21 @@ impl<S: Clone + Send + 'static> Origins<S> {
         let in_flight = InFlight {
             origins: Arc::downgrade(this),
             dst: dst.clone(),
+            turn: origins.turn,
             runtime: Handle::current(),
         };
         (in_flight, service)
     }
 
-    /// Counts a request to `dst` out, and has its idle connections closed in
-    /// time by a task on `runtime`.
-    fn leave(this: &Arc<Mutex<Self>>, dst: &Dst, runtime: &Handle) {
+    /// Counts a request to `dst` that entered in `turn` out, and has its idle
+    /// connections closed in time by a task on `runtime`.
+    fn leave(this: &Arc<Mutex<Self>>, dst: &Dst, turn: u64, runtime: &Handle) {
         let now = Instant::now();
         let mut origins = lock(this);
+        if origins.turn != turn {
+            // Its entry is gone; one there now counts other requests.
+            return;
+        }
         if let Some(origin) = origins.entries.get_mut(dst) {
             origin.in_flight -= 1;
             origin.unused_since = now;
@@ -411,8 +461,9 @@ impl<S: Clone + Send + 'static> Origins<S> {
             self.entries.remove(dst);
             return None;
         }
+        let keep_idle = !self.suspended;
         let origin = self.entries.get_mut(dst)?;
-        let since = origin.prune(now);
+        let since = origin.prune(now, keep_idle);
         if since.is_none() && origin.in_flight == 0 {
             self.entries.remove(dst);
         }
@@ -422,11 +473,12 @@ impl<S: Clone + Send + 'static> Origins<S> {
     /// [`prune`](Self::prune) for every origin.
     fn prune_all(&mut self, now: Instant) -> Option<Instant> {
         let mut oldest = None;
+        let keep_idle = !self.suspended;
         self.entries.retain(|dst, origin| {
             if dst.is_left() {
                 return false;
             }
-            let since = origin.prune(now);
+            let since = origin.prune(now, keep_idle);
             oldest = earliest(oldest, since);
             since.is_some() || origin.in_flight > 0
         });
@@ -482,8 +534,9 @@ fn expired(since: Instant, now: Instant) -> bool {
 struct Origin<S> {
     service: S,
     /// Drops the connections in `service` that no request may use any more,
-    /// and says what is left.
-    unused: fn(&mut S, Instant) -> Unused,
+    /// every idle HTTP/1.1 one unless told to keep them, and says what is
+    /// left.
+    unused: fn(&mut S, Instant, bool) -> Unused,
     in_flight: usize,
     /// When the last request ended; what it says is used only while none is
     /// in flight.
@@ -500,7 +553,7 @@ struct Unused {
 }
 
 impl<S> Origin<S> {
-    fn new(service: S, unused: fn(&mut S, Instant) -> Unused) -> Self {
+    fn new(service: S, unused: fn(&mut S, Instant, bool) -> Unused) -> Self {
         Self {
             service,
             unused,
@@ -512,11 +565,13 @@ impl<S> Origin<S> {
     /// Drops the connections no request may use any more, and returns since
     /// when the longest idle of the others has been. An HTTP/2 connection is
     /// idle when no request to the origin is in flight; one idle too long
-    /// counts as none, and is dropped with the origin's entry.
-    fn prune(&mut self, now: Instant) -> Option<Instant> {
-        let unused = (self.unused)(&mut self.service, now);
-        let http2_since = (unused.http2 && self.in_flight == 0 && !expired(self.unused_since, now))
-            .then_some(self.unused_since);
+    /// counts as none, and is dropped with the origin's entry. So does any
+    /// idle one without `keep_idle`.
+    fn prune(&mut self, now: Instant, keep_idle: bool) -> Option<Instant> {
+        let unused = (self.unused)(&mut self.service, now, keep_idle);
+        let http2_idle = unused.http2 && self.in_flight == 0 && keep_idle;
+        let http2_since =
+            (http2_idle && !expired(self.unused_since, now)).then_some(self.unused_since);
         earliest(unused.http1_since, http2_since)
     }
 }
@@ -528,6 +583,8 @@ struct InFlight<S: Clone + Send + 'static> {
     /// other connections open.
     origins: Weak<Mutex<Origins<S>>>,
     dst: Dst,
+    /// The [`Origins::turn`] the request was counted in.
+    turn: u64,
     /// The runtime the request was sent on: a body may be dropped outside it.
     runtime: Handle,
 }
@@ -535,7 +592,7 @@ struct InFlight<S: Clone + Send + 'static> {
 impl<S: Clone + Send + 'static> Drop for InFlight<S> {
     fn drop(&mut self) {
         if let Some(origins) = self.origins.upgrade() {
-            Origins::leave(&origins, &self.dst, &self.runtime);
+            Origins::leave(&origins, &self.dst, self.turn, &self.runtime);
         }
     }
 }
@@ -2156,7 +2213,7 @@ mod tests {
         let origins = Origins::new(
             move || {
                 let number = made.fetch_add(1, Ordering::SeqCst);
-                Origin::new(number, |_, _| Unused {
+                Origin::new(number, |_, _, _| Unused {
                     http1_since: None,
                     http2: true,
                 })

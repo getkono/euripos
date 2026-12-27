@@ -195,24 +195,89 @@ Mobile apps are suspended. A client that keeps pools and timers alive in the bac
 
 - No platform type: the app, not euripos, observes its own lifecycle (UIKit, Android `Lifecycle`) and tells the client.
 - Suspending pools is correctness, not an optimization, so it needs a deterministic test rather than a measurement (Principle 3).
+- A connection can be dead and look alive: the system may close a frozen app's sockets, or the server or a NAT forget them, before the app can notice. A request already written to one fails with the default settings, because nothing says whether the server read it.
+- The app calls from its own lifecycle callbacks, on a thread with no runtime that must not block.
+- An app may still have work in the background: an upload under an iOS background task, an Android `WorkManager` job.
 
 ### Alternatives
 
+For the shape:
 1. `Client::suspend(&self)` and `Client::resume(&self)`, synchronous, idempotent, taking nothing platform-specific.
 2. A lifecycle trait the app implements and registers.
 3. Observe the app lifecycle inside euripos per platform.
 
+For the pooled connections:
+1. Close the idle ones at `suspend`, and let no later request use one made before the last `suspend` or `resume`.
+2. Keep them, and probe each at `resume` (an HTTP/2 `PING`) before it is used.
+3. Keep them, and use them after `resume` as before.
+
+For a request in flight at `suspend`, or its response body:
+1. It goes on.
+2. It fails at once.
+3. It goes on, and fails after `resume` once it has gone three seconds without progress, as after a network change.
+
+For a request sent while suspended:
+1. It is sent, and its connection is not kept.
+2. It fails.
+3. It waits for `resume`.
+
 ### Choice
 
-1, shaped here and added with the lifecycle and power policy (#16). The facade does not ship them yet.
+Option 1 in each.
+
+| When | What happens |
+|---|---|
+| `suspend` | Idle connections close, and the task that times them ends. With no request in flight, the client is left with no connection and no timer |
+| A request in flight at `suspend` | It goes on under its four timeouts, and its connection closes when it ends. The caller ends it sooner by dropping its future or its body |
+| A request sent while suspended | It is sent. Over HTTP/2 it shares a connection with the others in flight to its origin. The connection closes once no request uses it |
+| `resume` | Later requests make new connections. No connection is opened before one asks for it |
+| A request in flight at `resume` | It goes on, on the connection it has, which no later request uses. If that one died, the request fails when the system reports it or a timeout ends it |
+| `suspend` while suspended, `resume` while not | Nothing. Calls do not add up: one `resume` ends any number of `suspend`s. A `resume` without a `suspend` keeps the connections |
+| Clones | They share one state: any of them suspends or resumes all |
+
+`Origins::set_suspended` in `crates/euripos/src/pool.rs` does it. Each call that changes the state drops every entry of the pool and starts a new turn; a request counted into an earlier turn has no entry to give its connection back to, so the connection closes.
+
+Both calls return at once and need no runtime. A closed connection's socket goes when the runtime it was used on next runs, so that runtime must run for a moment between `suspend` and the freeze; if it does not, the socket closes after `resume`, and is not used either way.
+
+The network monitor is not suspended. It is one per process, serves other clients and `watch_network_facts` too, sets a timer only while a change settles, and has to have seen a change of network by the time the client resumes.
+
+#### Calling them from an app
+
+| Platform | `suspend` | `resume` |
+|---|---|---|
+| iOS | `didEnterBackgroundNotification`, or the scene's `sceneDidEnterBackground` | `willEnterForegroundNotification`, or `sceneWillEnterForeground` |
+| Android | `ON_STOP` of `ProcessLifecycleOwner` ([android.md](android.md), "App lifecycle") | `ON_START` |
+| Linux, macOS, Windows | Not needed for a window that loses focus or is hidden: the process keeps running. An app that is told of system sleep may call it then | On wake |
+
+On iOS, not on `willResignActive`: that also fires for a call or the notification centre, over an app that keeps running. An app with several scenes calls `suspend` when the last one is in the background. iOS freezes the app soon after the callback returns, so an app that has requests to finish holds a background task (`beginBackgroundTask`) until they end, and one that has none holds it for the moment the connections take to close. Requests still in flight when the task expires are the app's to drop. A transfer that must outlive the app belongs to a `URLSession` background session (scope, "Out of scope").
+
+#### On a `current_thread` runtime
+
+The client needs only that its runtime is driven. On a `current_thread` runtime that is one thread inside `block_on`, so:
+
+- Give the runtime a thread that stays in `block_on`, and call `suspend` and `resume` from any other. An app that enters `block_on` only for each request leaves the closing, and the idle timeout, to the next one.
+- Do not block that thread: every connection, timeout and response waits while it is. The client itself runs certificate verification off it ([docs/baseline.md](../baseline.md), "Certificate verification").
 
 ### Rationale
 
-Two methods on the shared handle need no platform type and no callback registration, and every platform's lifecycle maps onto them. Option 2 adds a trait and an object-safety contract for two calls; option 3 needs app-level platform hooks (an `Activity`, a `UIApplication`) a library linked into a Rust core does not have. Adding methods is additive, so shipping them with the behaviour behind them costs nothing; shipping them as no-ops would promise a behaviour with no evidence.
+Two methods on the shared handle need no platform type and no callback registration, and every platform's lifecycle maps onto them. Option 2 adds a trait and an object-safety contract for two calls; option 3 needs app-level platform hooks (an `Activity`, a `UIApplication`) a library linked into a Rust core does not have.
+
+Closing the idle connections costs a handshake after `resume`. A probe (option 2) costs a round trip on a live connection and a timeout on a dead one, HTTP/1.1 has none, and the sockets would stay open in the background. Trusting them (option 3) is the failure this exists to prevent. The new turn at `resume` covers what `suspend` alone would miss: a connection that a request made or held while the client was suspended may have been through a freeze too.
+
+A request in flight is left alone because euripos cannot tell a glance at another app, which freezes nothing, from an hour in the background, and the caller can: it drops what it no longer wants. Failing it at once (option 2) kills the upload the app holds a background task for. The three seconds of a network change (option 3) rest on knowing that the network is gone. Here nothing is known, and the bound would fail a `POST` whose server takes five seconds to answer because the user looked at a message. The cost is that a request on a connection that died silently waits for its timeout, at most the 30 seconds of the total one by default.
+
+Refusing requests while suspended (option 2) would break background work, and every request of an app that misses one `resume`. Waiting (option 3) would turn the same mistake into timeouts. An unpaired `resume` keeps the connections because foreground callbacks also fire at launch and may repeat, when nothing has been frozen.
 
 ### Validated by
 
-The design only, until #16; its pull request adds a deterministic loopback test: after `suspend` no pooled connection or timer stays active, and the first request after `resume` succeeds although the server closed the pooled connection in between.
+`crates/euripos/tests/lifecycle.rs`, each on a `current_thread` runtime against a loopback server on another:
+- `a_suspended_client_has_no_connection_and_no_timer`: the server sees the connection close, and no task of the client is left on its runtime.
+- `the_first_request_after_a_resume_does_not_use_a_connection_that_died`: one the server closed, and one that is silent.
+- `a_request_in_flight_goes_on_through_a_suspend`, `a_connection_in_use_across_a_suspend_is_not_reused`, `a_connection_in_use_at_a_resume_is_not_reused`, `a_request_sent_while_suspended_succeeds_and_leaves_nothing_behind`, `a_repeated_or_unpaired_call_does_nothing`, `clones_are_suspended_and_resumed_together` and `neither_call_needs_a_runtime`.
+
+`client::tests::tls::an_h2_connection_is_not_shared_across_a_suspend_or_a_resume` covers HTTP/2.
+
+Coverage gaps: what a real freeze does to sockets, and the calls made from an app's lifecycle callbacks, on Android (#55) and iOS (#139). No test covers a request that waits for another one's HTTP/2 handshake while the client is suspended or resumed: it counts as in flight, and uses that connection.
 
 ## Configuration
 

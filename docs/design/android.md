@@ -1,6 +1,6 @@
 # Android
 
-The Android integration: how euripos reaches the JVM it runs in, the monitor that follows the default network, sockets bound to that network, its proxy, the platform verifier's initialisation, and the end of Doze. The facts it reports are the model of [network-context.md](network-context.md); the API floor is API 29.
+The Android integration: how euripos reaches the JVM it runs in, the monitor that follows the default network, sockets bound to that network, its proxy, the platform verifier's initialisation, the end of Doze, and the calls an app makes when it leaves and returns to the foreground. The facts it reports are the model of [network-context.md](network-context.md); the API floor is API 29.
 
 ## Embedding
 
@@ -214,7 +214,7 @@ In Doze and App Standby the platform blocks the app's network traffic. Connectio
 ### Constraints
 
 - The monitor's events are internal. The pool follows the network (#6), and a caller of `Client::watch_network_facts` sees only facts that differ, so a resume on the same network does not reach it.
-- What the pool does on resume (revalidate or evict) is correctness, tested deterministically (#16; `docs/scope.md`, Principle 3).
+- What the pool does on resume is correctness, tested deterministically (#214; `docs/scope.md`, Principle 3).
 
 ### Alternatives
 
@@ -232,10 +232,60 @@ Option 1 in each. A block ends where a report on the same network clears the blo
 
 ### Rationale
 
-The blocked status is the platform's own statement that this app's traffic is blocked, and it covers Doze, App Standby and background restrictions alike, where the idle broadcast (option 2) covers Doze alone and says nothing about this app. Publishing the end as its own event lets the pool tell a resume from a metering change without comparing facts. The pool's response, and the deterministic test for it, are #16.
+The blocked status is the platform's own statement that this app's traffic is blocked, and it covers Doze, App Standby and background restrictions alike, where the idle broadcast (option 2) covers Doze alone and says nothing about this app. Publishing the end as its own event lets the pool tell a resume from a metering change without comparing facts. The pool does not respond to it yet (#214). An app that calls `Client::suspend` and `Client::resume` ("App lifecycle") has no connection idle through Doze to begin with: it is in the background by then.
 
 A blocked state (option 2) is lost whenever a block and its end fall between two readings: within one 50 ms settle window, as when a frozen app thaws, the reading after the block equals the one before it, and two published readings folded into one change compare unblocked to unblocked. A count only grows, so neither hides it.
 
 ### Validated by
 
 `monitor::tests::the_end_of_a_block_on_the_same_network_is_a_resume`, `the_end_of_a_block_is_published_without_confirmation`, `a_block_ended_within_one_settle_window_is_a_resume` and `a_block_and_its_end_folded_into_one_change_are_a_resume`; `platform::android::tests::the_end_of_a_block_on_the_same_network_counts_as_a_resume`. Real Doze: #55.
+
+## App lifecycle
+
+### Problem
+
+An app in the background may be frozen, and its process keeps its sockets while the servers and NATs at the other end forget them. The app has to tell the client when that may happen ([api.md](api.md), "Lifecycle"), and has to know where to call from.
+
+### Constraints
+
+- euripos has no Java of the app's to hook into, and ships no bindings (`docs/scope.md`, Principle 5): the call goes through the app's own JNI or uniffi layer.
+- Turning the device stops and starts an activity, though the app never leaves the foreground.
+- `suspend` and `resume` need the `Client` alone. The client needs what "Embedding" lists as well.
+
+### Alternatives
+
+1. `ProcessLifecycleOwner` (`androidx.lifecycle:lifecycle-process`), one lifecycle for the whole app.
+2. Each activity's `onStop` and `onStart`.
+3. `ComponentCallbacks2.onTrimMemory(TRIM_MEMORY_UI_HIDDEN)`.
+
+### Choice
+
+Option 1. The app registers an observer once, on the main thread, in `Application.onCreate`, after it has initialised `ndk-context`:
+
+```kotlin
+ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
+    override fun onStop(owner: LifecycleOwner) = Core.suspendClient()
+    override fun onStart(owner: LifecycleOwner) = Core.resumeClient()
+})
+```
+
+`Core` stands for the app's own native layer; its two functions call `client.suspend()` and `client.resume()` on the `Client` it holds, and return at once, so the main thread may call them.
+
+The manifest declares both permissions "Embedding" names:
+
+```xml
+<uses-permission android:name="android.permission.INTERNET" />
+<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+```
+
+Without `ACCESS_NETWORK_STATE` the client does not see the network change while the app is away, and the app can crash (#135).
+
+A request made in the background, by a `WorkManager` job for example, is sent although the client is suspended, and leaves no connection behind. The job does not call `resume`.
+
+### Rationale
+
+`ProcessLifecycleOwner` reports a stop only once no activity has started again for a moment, so neither turning the device nor moving between two activities closes the connections. With option 2 the app has to count its activities to get the same. Option 3 says that the interface is hidden and has no counterpart for its return.
+
+### Validated by
+
+The behaviour of the two calls: [api.md](api.md), "Lifecycle". Nothing in this repository runs the snippet; the calls from an app on a device are #55.
