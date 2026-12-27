@@ -894,15 +894,23 @@ impl Wait {
 /// Whether `error` says that the connection broke, rather than that the
 /// server sent something wrong on it.
 fn broke(error: &Error) -> bool {
+    // hyper and rustls report malformed data as an I/O error of these kinds.
+    let lost = |error: &io::Error| {
+        !matches!(
+            error.kind(),
+            io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+        )
+    };
     let mut cause = error.source();
     while let Some(current) = cause {
-        if current.is::<io::Error>()
+        if current.downcast_ref().is_some_and(lost)
             || current
                 .downcast_ref::<hyper::Error>()
                 .is_some_and(|error| error.is_incomplete_message() || error.is_closed())
             || current
                 .downcast_ref::<h2::Error>()
-                .is_some_and(h2::Error::is_io)
+                .and_then(h2::Error::get_io)
+                .is_some_and(lost)
         {
             return true;
         }
@@ -2376,6 +2384,50 @@ mod tests {
         );
     }
 
+    /// The error of an HTTP/2 connection whose I/O fails as `kind`.
+    fn h2_error(kind: std::io::ErrorKind) -> h2::Error {
+        use std::io::Result;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct Failing(std::io::ErrorKind);
+
+        impl tokio::io::AsyncRead for Failing {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<Result<()>> {
+                Poll::Ready(Err(self.0.into()))
+            }
+        }
+
+        impl tokio::io::AsyncWrite for Failing {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &[u8],
+            ) -> Poll<Result<usize>> {
+                Poll::Ready(Err(self.0.into()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime")
+            .block_on(h2::client::handshake(Failing(kind)))
+            .err()
+            .expect("the preface cannot be written")
+    }
+
     #[test]
     fn a_connection_that_breaks_once_its_network_is_left_failed_for_that() {
         let (number, network) = network();
@@ -2393,6 +2445,18 @@ mod tests {
         assert_eq!(wait.explain(broken()).kind(), ErrorKind::NetworkChanged);
         let invalid = Error::with_source(ErrorKind::Protocol, "an invalid header");
         assert_eq!(wait.explain(invalid).kind(), ErrorKind::Protocol);
+        // hyper's chunked decoder and rustls report malformed data as the
+        // first two.
+        for (kind, explained) in [
+            (std::io::ErrorKind::InvalidInput, ErrorKind::Protocol),
+            (std::io::ErrorKind::InvalidData, ErrorKind::Protocol),
+            (std::io::ErrorKind::BrokenPipe, ErrorKind::NetworkChanged),
+        ] {
+            let http1 = Error::with_source(ErrorKind::Protocol, std::io::Error::from(kind));
+            assert_eq!(wait.explain(http1).kind(), explained, "HTTP/1.1, {kind}");
+            let http2 = Error::with_source(ErrorKind::Protocol, h2_error(kind));
+            assert_eq!(wait.explain(http2).kind(), explained, "HTTP/2, {kind}");
+        }
         let body = Error::with_source(ErrorKind::Body, std::io::Error::other("the caller's"));
         assert_eq!(wait.explain(body).kind(), ErrorKind::Body);
     }

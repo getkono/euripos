@@ -151,7 +151,7 @@ When the monitor publishes that a known network was replaced or lost, the stay e
 
 - No later request finds the connections made during it. Idle ones are closed by the task that closes them at their idle timeout.
 - A request that has no connection yet stops connecting and starts again on the current network, with the proxy asked for again. None of it was sent.
-- A request in flight keeps its connection while it progresses, as the read stall defines progress. After 3 s without any (`GRACE` in `crates/euripos/src/pool.rs`), or a shorter read-stall timeout, it fails as `ErrorKind::NetworkChanged`. So does one whose connection breaks after the change. The connection closes when the request ends.
+- A request in flight keeps its connection while it progresses, as the read stall defines progress. After 3 s without any (`GRACE` in `crates/euripos/src/pool.rs`), or a shorter read-stall timeout, it fails as `ErrorKind::NetworkChanged`. So does one whose connection breaks after the change; a malformed response is still `ErrorKind::Protocol`. The connection closes when the request ends.
 
 A network that becomes known where none was, at startup or after a loss, ends nothing. A direct connection to this host (`localhost`, a name under it, or a loopback address) belongs to no network, and neither does any connection on a platform that reports none. A connection to a proxy on this host does belong to one, because the proxy sends the request on over it.
 
