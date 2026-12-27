@@ -39,7 +39,7 @@ rustls-platform-verifier = "0.7"
 ruzstd = { version = "0.9", optional = true }
 serde = { version = "1", default-features = false, features = ["std"] }
 serde_json = "1"
-tokio = { version = "1", default-features = false, features = ["macros", "net", "time", "rt", "sync"] }
+tokio = { version = "1.49", default-features = false, features = ["macros", "net", "time", "rt", "sync"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 tower-layer = "0.3"
 tower-service = "0.3"
