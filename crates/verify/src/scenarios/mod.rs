@@ -52,7 +52,8 @@ pub(crate) static CHECKS: &[Check] = &[
     ),
     check!("tls", "untrusted-certificate", tls::untrusted_certificate),
     check!("tls", "trusted-certificate", tls::trusted_certificate),
-    check!("https-records", "https-records", https_records::observed),
+    check!("https-records", "https-records", https_records::returned),
+    check!("https-records", "no-https-records", https_records::absent),
     check!(
         "network-change",
         "facts-follow-a-change",

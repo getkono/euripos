@@ -78,6 +78,14 @@ pub use proxy::Proxy;
 pub use retry::Idempotent;
 pub use tls::{Certificate, Identity};
 
+/// What the device verification suite (`crates/verify`) reads and an
+/// application has no use for. Not part of the public API: anything here may
+/// change or go in any release.
+#[doc(hidden)]
+pub mod __verify {
+    pub use crate::dns::{HttpsAnswer, https_answer};
+}
+
 /// The [`http`](https://docs.rs/http/1) crate, whose `Request` and `Response`
 /// this client sends and returns.
 pub use http;

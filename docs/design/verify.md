@@ -10,7 +10,7 @@ Whether euripos works on a phone moving from Wi-Fi to cellular shows only on the
 
 ### Constraints
 
-- Only euripos's public API: the suite sees what an app sees.
+- Only euripos's public API: the suite sees what an app sees. The one exception is what the system's resolver answered for HTTPS records, which no app is told ([https-svcb.md](https-svcb.md), "Device check").
 - An app holds no test logic (CONTRIBUTING.md, "Code layout"), so everything it needs crosses one call.
 - A check that cannot run on a device is skipped with its reason, never passed.
 - No internet dependency in CI (CONTRIBUTING.md, "Tests").
@@ -42,14 +42,14 @@ A run takes a scenario name (or `all`), settings, and optionally a way to announ
 | `metering` | Metering and constraint are the expected ones, or follow the device's settings | `expect` or a person |
 | `stale-connection` | A request after the server closed or reset the idle connection succeeds on a new one; a reset in place of an answer and a stalled response fail as what they are | Nothing |
 | `tls` | A self-signed certificate is refused; the origin's is accepted | An `https` `origin` for the second |
-| `https-records` | Skipped: nothing in the public API shows whether the records were read ([https-svcb.md](https-svcb.md)) | #15 |
+| `https-records` | The system returns the HTTPS records of a host that offers `h3`, and says within a second that another host has none ([https-svcb.md](https-svcb.md), "Device check") | `records_host`; `recordless_host` for the second |
 | `network-change` | The facts name the new network; a request to the origin the client was connected to succeeds, and how long it took | A person; `origin` for the second |
 | `suspend-resume` | A request on a connection from before a suspend succeeds after it, and how long it took | A person; `origin` for a connection that leaves the device, and always on iOS |
 | `wpad` | On Windows, requests go through the proxy of the PAC script the network names (WPAD), and directly after a move to a network that names none | A person, `proxy_port`, and both networks |
 | `windows-settings` | On Windows, metering follows "Metered connection" and the `proxy` fact follows Settings through `Direct`, `Manual` and `Automatic`, each back to where it began, on one network | A person |
 | `proxy` | A proxy wanting credentials gets them; a request goes through the device's manual proxy, and through its PAC script | A person, or a device configured beforehand and `proxy_port`, which passes only the check of its own configuration |
 
-The settings are one JSON object, every field optional and an unknown one an error: `origin`, `proxy_port`, `expect` (fact name to value, such as `{"metering": "Metered"}`), `step_timeout_secs` (120), `break`, `os_version` and `device`. The runner has an option for each of the first five.
+The settings are one JSON object, every field optional and an unknown one an error: `origin`, `proxy_port`, `records_host`, `recordless_host`, `expect` (fact name to value, such as `{"metering": "Metered"}`), `step_timeout_secs` (120), `break`, `os_version` and `device`. The runner has an option for each but the last two.
 
 The proxy checks ask for a host under `.invalid`, which only the proxy answers for, so an answer proves the route. Once it is proven, the `proxy` fact fails a check only by contradicting it: Apple platforms report `Unknown`, and Windows reports `Automatic` for a manual proxy while automatic detection is on. A person who set the proxy is then asked to take it out, and the check waits until requests bypass it. The scenario runs last, so that a device left on the suite's proxy, which stops with its check, fails nothing after it. `proxy_port` says that the device is configured beforehand: the checks that use `origin` then go direct. On Linux the proxy is the process's environment: start the runner with `http_proxy=http://127.0.0.1:PORT` and `--proxy-port PORT`.
 
@@ -62,6 +62,8 @@ Where the fact is reported, `pac-script` passes only when `/proxy.pac` was fetch
 The origin has answered when its status is a success (2xx), so an error from something in front of it fails the check. A captive portal that answers 200 in place of an `http` origin passes; an `https` origin rules that out.
 
 The end of an idle connection can reach the client late: a macOS runner took over 500 ms to report a reset (#212). A request written before then fails, because the client does not repeat what it may have sent ([retry.md](retry.md)). So `closed-while-idle` and `reset-while-idle` repeat the whole exchange, on a new server and with a new client, when the request after the end fails on the ended connection, up to five times in all. A client that never leaves a dead connection fails every attempt, and any other failure is not repeated. The checks leave `max_retries` off, which would hide such a client, and a longer wait alone would only make the failure rarer. A pass that took more than one attempt says so in its detail, with each earlier error, so that a system which reports ends slowly stays visible.
+
+`https-records` never asks for a host nobody named. CI names none, so there both of its checks are always skipped, and neither the runner nor `scripts/verify-apple --unattended` fails for that: the script requires only the checks of the scenarios whose steps it takes, and the simulator's `trusted-certificate`. A hosted runner's network therefore cannot fail the job.
 
 iOS may close a suspended app's sockets, the fault server's among them, so `suspend-resume` is skipped there without `origin` rather than blame the client for it.
 

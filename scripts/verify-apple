@@ -22,6 +22,9 @@ provides for it.
   --device UDID         the iPhone, when more than one is connected
   --origin URL          a server every network the device joins reaches
   --proxy-port PORT     the loopback port the device's proxy is configured to
+  --records-host HOST   a host with HTTPS records that offer h3
+  --recordless-host HOST
+                        a host with no HTTPS records
   --expect FACT=VALUE   a fact the device is known to have; may repeat
   --step-timeout SECS   how long the suite waits for a step (120)
   --break CHECK         fail CHECK although it passes, to test the report
@@ -80,6 +83,8 @@ while [ $# -gt 0 ]; do
     --device) udid="$2" ;;
     --origin) set_json --arg origin "$2" '.origin = $origin' ;;
     --proxy-port) set_json --argjson port "$2" '.proxy_port = $port' ;;
+    --records-host) set_json --arg host "$2" '.records_host = $host' ;;
+    --recordless-host) set_json --arg host "$2" '.recordless_host = $host' ;;
     --expect)
       case "$2" in *=*) ;; *) refuse "$1 $2: not FACT=VALUE" ;; esac
       set_json --arg fact "${2%%=*}" --arg value "${2#*=}" '.expect[$fact] = $value'

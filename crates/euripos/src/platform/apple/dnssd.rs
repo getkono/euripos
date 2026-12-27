@@ -4,7 +4,7 @@
 //! docs/design/https-svcb.md, "macOS and iOS".
 //!
 //! Whether dnssd returns HTTPS records to an app on every supported iOS
-//! version is unverified on devices (#58). Where it returns none, the
+//! version is unverified on devices (#233). Where it returns none, the
 //! answer is that there are none, and the origin's records are `Unknown`.
 
 #![allow(

@@ -9,7 +9,7 @@
 
 // TODO(#15): Happy Eyeballs v3 reads the records when it races connection
 // attempts, and HTTP/3 (#18) skips origins whose records exclude it. Until
-// then nothing outside the tests calls the resolver.
+// then only the tests and the device verification suite call the resolver.
 #![allow(
     dead_code,
     reason = "the consumers are Happy Eyeballs v3 (#15) and HTTP/3 (#18)"
@@ -19,6 +19,7 @@ mod cache;
 mod https_rr;
 pub(crate) mod message;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -130,6 +131,64 @@ impl HttpsRecords {
             Self::Services { .. } => Http3::NotOffered,
             Self::Alias { .. } | Self::Unknown => Http3::Unknown,
         }
+    }
+}
+
+/// What the platform's resolver answered for a host's HTTPS records, told
+/// apart further than `HttpsRecords`, which is `Unknown` both where there
+/// are none and where nothing answered. For the device verification suite
+/// only (docs/design/https-svcb.md, "Device check").
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HttpsAnswer {
+    /// Records, one of which offers `h3`.
+    Http3,
+    /// Records, none of which offers `h3`: `ServiceMode` records without it,
+    /// aliases that lead to none, or records the client cannot use.
+    WithoutHttp3,
+    /// The resolver answered that there are no records.
+    NoRecords,
+    /// The resolver gave no answer: the query failed or timed out, or the
+    /// host cannot be queried.
+    NoAnswer,
+}
+
+/// What the platform's resolver answers for the HTTPS records of `host` on
+/// port 443, on `network`, which is the one the network facts name. Nothing
+/// is read from or kept in a client's cache.
+#[doc(hidden)]
+pub async fn https_answer(network: Option<NetworkId>, host: &str) -> HttpsAnswer {
+    https_answer_with(network, host, &async move |name: &str| {
+        crate::platform::query_https(network, name).await
+    })
+    .await
+}
+
+/// [`https_answer`], with `query` as the platform resolver.
+async fn https_answer_with(
+    network: Option<NetworkId>,
+    host: &str,
+    query: &impl AsyncFn(&str) -> Option<Answer>,
+) -> HttpsAnswer {
+    // The most any query of the lookup was answered with.
+    let answered = Cell::new(HttpsAnswer::NoAnswer);
+    let records = Resolver::default()
+        .lookup_with(network, host, 443, &async |name: &str| {
+            let answer = query(name).await;
+            match answer {
+                Some(Answer::Records(_)) => answered.set(HttpsAnswer::WithoutHttp3),
+                Some(Answer::NoRecords { .. }) if answered.get() == HttpsAnswer::NoAnswer => {
+                    answered.set(HttpsAnswer::NoRecords);
+                }
+                _ => {}
+            }
+            answer
+        })
+        .await;
+    match records.http3() {
+        Http3::Offered => HttpsAnswer::Http3,
+        Http3::NotOffered | Http3::Unknown => answered.get(),
     }
 }
 
@@ -303,8 +362,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Answer, DEFAULT_NEGATIVE_TTL, Http3, HttpsRecords, MAX_ALIASES, QUERY_TIMEOUT, Record,
-        Resolver, query_name,
+        Answer, DEFAULT_NEGATIVE_TTL, Http3, HttpsAnswer, HttpsRecords, MAX_ALIASES, QUERY_TIMEOUT,
+        Record, Resolver, https_answer_with, query_name,
     };
     use crate::NetworkId;
 
@@ -393,6 +452,44 @@ mod tests {
         fn queries(&self) -> Vec<String> {
             self.queries.borrow().clone()
         }
+    }
+
+    /// What the device verification suite is told, which keeps apart the
+    /// answers a lookup reports alike as `Unknown`.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_without_records_is_told_from_no_answer() {
+        let none = || Some(Answer::NoRecords { negative_ttl: None });
+        let zone = Zone::new([
+            ("h3.example", records(&[service(1, &["h2", "h3"])], 60)),
+            ("h2.example", records(&[service(1, &["h2"])], 60)),
+            ("to-h3.example", records(&[alias("h3.example")], 60)),
+            ("to-none.example", records(&[alias("none.example")], 60)),
+            ("to-failed.example", records(&[alias("failed.example")], 60)),
+            ("malformed.example", records(&[vec![0]], 60)),
+            ("none.example", none()),
+            ("failed.example", None),
+        ]);
+        for (host, expected) in [
+            ("h3.example", HttpsAnswer::Http3),
+            ("to-h3.example", HttpsAnswer::Http3),
+            ("h2.example", HttpsAnswer::WithoutHttp3),
+            ("to-none.example", HttpsAnswer::WithoutHttp3),
+            ("to-failed.example", HttpsAnswer::WithoutHttp3),
+            ("malformed.example", HttpsAnswer::WithoutHttp3),
+            ("none.example", HttpsAnswer::NoRecords),
+            ("failed.example", HttpsAnswer::NoAnswer),
+            ("192.0.2.1", HttpsAnswer::NoAnswer),
+        ] {
+            let answer = https_answer_with(None, host, &async |name: &str| {
+                zone.answers.get(name).cloned().flatten()
+            })
+            .await;
+            assert_eq!(answer, expected, "{host}");
+        }
+        let silent = https_answer_with(None, "h3.example", &async |_: &str| {
+            std::future::pending().await
+        });
+        assert_eq!(silent.await, HttpsAnswer::NoAnswer);
     }
 
     #[test]
