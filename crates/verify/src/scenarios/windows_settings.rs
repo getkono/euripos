@@ -74,7 +74,8 @@ fn proxy_steps(current: ProxyConfig) -> Option<[(&'static str, ProxyConfig); 3]>
 }
 
 /// Gives each instruction and waits for the value it leads to, on the network
-/// the device was on at the start. `read` returns the network and the value.
+/// the device was on at the start; one look at another network, or at none,
+/// fails the check. `read` returns the network and the value.
 async fn follow<N: PartialEq, T: PartialEq + Debug>(
     context: &Context<'_>,
     steps: &[(&str, T)],
@@ -86,18 +87,18 @@ async fn follow<N: PartialEq, T: PartialEq + Debug>(
         return skipped("the device is on no network whose settings to change");
     }
     let mut seen = format!("{before:?}");
+    let mut moved = false;
     for (instruction, expected) in steps {
         announce(instruction);
-        let mut now = None;
         context
             .wait_until(&format!("{expected:?} after {seen}"), async || {
-                let (network, value) = read();
-                now = network;
+                let (now, value) = read();
+                moved |= now != network;
                 value == *expected
             })
             .await?;
         seen = format!("{seen}, then {expected:?}");
-        if now != network {
+        if moved {
             return failed(format!(
                 "{seen}, but the network changed too, so the setting may not be what was followed"
             ));
@@ -109,6 +110,7 @@ async fn follow<N: PartialEq, T: PartialEq + Debug>(
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
 
     use euripos::ProxyConfig::{self, Automatic, Direct, Manual};
 
@@ -154,6 +156,36 @@ mod tests {
             assert!(
                 matches!(&verdict, Err(Stop::Failed(why)) if why.contains("network changed")),
                 "{verdict:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_network_that_was_left_and_joined_again_fails() {
+        for away in [Some(8), None] {
+            // At the start, then one state for each look: the network is away
+            // and back before the value arrives.
+            let states = RefCell::new(VecDeque::from([
+                (Some(7), 0),
+                (away, 0),
+                (Some(7), 1),
+                (Some(7), 0),
+            ]));
+            let settings = Settings {
+                step_timeout_secs: 10,
+                ..Settings::default()
+            };
+            let context = Context {
+                settings: &settings,
+                announce: Some(&|_: &str| {}),
+            };
+            let verdict = follow(&context, &[("on", 1), ("off", 0)], || {
+                states.borrow_mut().pop_front().expect("a look too many")
+            })
+            .await;
+            assert!(
+                matches!(&verdict, Err(Stop::Failed(why)) if why.contains("network changed")),
+                "{away:?}: {verdict:?}"
             );
         }
     }
