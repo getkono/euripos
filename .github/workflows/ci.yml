@@ -237,6 +237,9 @@ jobs:
           --expect metering=Unmetered --expect constraint=Unconstrained
           --out verify-apple/simulator
       - run: mise run verify:macos --unattended --out verify-apple/macos
+      # The script leaves the proxy checks skipped on a Mac whose proxies it
+      # cannot set; a runner is not to become one unnoticed.
+      - run: test -f verify-apple/simulator/proxy.json && test -f verify-apple/macos/proxy.json
       # A broken check fails the command, and because of that check.
       - run: |
           if mise run verify:macos stale-connection --unattended \

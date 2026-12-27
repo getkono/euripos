@@ -150,7 +150,7 @@ Option 1, option 1, option 2 and option 1.
 | Suspend | Person | `SIGSTOP` for 8 s | Person; `SIGSTOP` with `--unattended` |
 | Metering, Low Data Mode | Person | Person | Person |
 
-It leaves a proxy that is in use to the person, whose password it could not put back, and puts back what it changed when it ends. With `--unattended`, a check in a scenario whose steps it takes fails the run when it is skipped. The authority a simulator is told to trust is deleted from the Mac once it has signed the origin's certificate, and expires in two days.
+It leaves the proxy steps to the person when a proxy is in use, whose password it could not put back, or when traffic leaves through no network service of the Mac's, as with some VPNs. It puts back what it changed when it ends. With `--unattended`, steps it cannot take on this Mac stay skipped, and a check in a scenario whose steps it takes fails the run when it is skipped. The authority a simulator is told to trust is deleted from the Mac once it has signed the origin's certificate, and expires in two days.
 
 ### Rationale
 
@@ -164,7 +164,7 @@ A frozen process is not a sleeping device: `SIGSTOP` closes no socket and stops 
 
 CI's `verify-apple` job: `verify:ios --simulator --unattended`, `verify:macos --unattended`, and a broken check that fails the command. The reports are artifacts.
 
-Coverage gaps, all of which need the hardware of #139: `verify:ios` on an iPhone, with its signing, `devicectl` and prompts; the Wi-Fi step on a Mac, as hosted runners have no Wi-Fi; any run over SSH. On an iPhone the proxy is set in Settings, which puts the app in the background: iOS may suspend it, and the suite's server with it, until the person returns.
+Coverage gaps, left to the session of #139, which has the hardware and a person: a run started from the app's own fields and button; a run without `--unattended` on a Mac or a simulator, with the steps printed for the person; `verify:ios` on an iPhone, with its signing, `devicectl` and prompts; the Wi-Fi step on a Mac, as hosted runners have no Wi-Fi; any run over SSH. On an iPhone the proxy is set in Settings, which puts the app in the background: iOS may suspend it, and the suite's server with it, until the person returns.
 
 ## Runner
 

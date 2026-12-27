@@ -43,6 +43,7 @@ refuse() {
 
 # Where the app runs: iphone, simulator or macos.
 case "${1:-}" in
+  --help) echo "$usage" && exit 0 ;;
   ios) on=iphone ;;
   macos) on=macos ;;
   *) refuse "the first argument is ios or macos" ;;
@@ -198,7 +199,10 @@ wifi_off=""
 
 # The network service of the interface traffic leaves through.
 service_in_use() {
-  networksetup -listnetworkserviceorder | awk -v device="Device: $(default_interface))" '
+  local device
+  # An empty one would match a service that has no device, as a VPN's.
+  device="$(default_interface)" && [ -n "$device" ] || return 1
+  networksetup -listnetworkserviceorder | awk -v device="Device: $device)" '
     /^\([0-9]+\) / { name = $0; sub(/^\([0-9]+\) /, "", name) }
     index($0, device) { print name }'
 }
@@ -284,16 +288,17 @@ keyUsage = critical, digitalSignature
 extendedKeyUsage = serverAuth
 subjectAltName = IP:127.0.0.1
 CNF
+  # Chained, because `set -e` does nothing on the left of `||`. The authority's
+  # key goes last: nothing else is signed with it.
   (
-    cd "$work"
-    openssl req -x509 -config openssl.cnf -extensions authority -newkey rsa:2048 -nodes -sha256 \
-      -days 2 -subj "/CN=euripos verify" -keyout authority.key -out authority.pem
-    openssl req -new -config openssl.cnf -newkey rsa:2048 -nodes -sha256 \
-      -subj "/CN=127.0.0.1" -keyout server.key -out server.csr
-    openssl x509 -req -in server.csr -CA authority.pem -CAkey authority.key -set_serial "$(date +%s)" \
-      -sha256 -days 2 -extfile openssl.cnf -extensions server -out server.pem
-    # Nothing else is signed with it.
-    rm authority.key
+    cd "$work" \
+      && openssl req -x509 -config openssl.cnf -extensions authority -newkey rsa:2048 -nodes -sha256 \
+        -days 2 -subj "/CN=euripos verify" -keyout authority.key -out authority.pem \
+      && openssl req -new -config openssl.cnf -newkey rsa:2048 -nodes -sha256 \
+        -subj "/CN=127.0.0.1" -keyout server.key -out server.csr \
+      && openssl x509 -req -in server.csr -CA authority.pem -CAkey authority.key -set_serial "$(date +%s)" \
+        -sha256 -days 2 -extfile openssl.cnf -extensions server -out server.pem \
+      && rm authority.key
   ) 2>"$work/openssl.log" || die "no certificate for the origin: $(cat "$work/openssl.log")"
   xcrun simctl keychain "$udid" add-root-cert "$work/authority.pem"
   rm -f "$work/origin.port"
@@ -329,7 +334,9 @@ fi
 takes() {
   [ "$on" != iphone ] || return 1
   case "$1" in
-    suspend-resume | proxy) return 0 ;;
+    suspend-resume) return 0 ;;
+    # In a subshell, which only asks: what it remembers is forgotten.
+    proxy) (borrow_proxies) ;;
     network-change) can_move && has_origin ;;
     *) return 1 ;;
   esac
@@ -435,7 +442,11 @@ else
   run "$scenario" unattended
   if [ "$scenario" = all ]; then
     for scenario in network-change suspend-resume proxy; do
-      if takes "$scenario"; then run "$scenario"; fi
+      if takes "$scenario"; then
+        run "$scenario"
+      else
+        echo "== $scenario: its steps stay skipped, this script cannot take them here" >&2
+      fi
     done
   fi
 fi
