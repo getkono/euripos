@@ -96,31 +96,51 @@ An opaque struct can carry a source and later context (the request's URI, the ne
 
 ### Problem
 
-Callers adapt to the network too (defer a sync on a metered link, shrink an upload on a constrained one), and euripos already observes it per platform.
+Callers adapt to the network too (defer a sync on a metered link, shrink an upload on a constrained one), and euripos already observes it per platform. A caller that holds bulk transfers on a metered network also has to act when the network changes: stop a running transfer before it spends the user's data, and start the held ones. Polling is late for the first and wakes the device for the second.
 
 ### Constraints
 
 - Principle 4: a fact the platform cannot observe is `Unknown`, never its likely value.
 - No platform type and no `cfg`: the same facts exist on every platform, with `Unknown` where one cannot be read (metered on Linux without NetworkManager, constraint off Apple).
 - Facts will be added as platforms report more.
+- An app's main thread must not block, and the first reading in a process takes up to 500 ms.
+- Following the facts adds no public dependency and no second monitor ([network-context.md](network-context.md), "Change monitor").
 
 ### Alternatives
 
+For the facts:
 1. A `NetworkFacts` struct with private fields and a getter per fact, each fact an enum with an explicit `Unknown` variant.
 2. `Option<T>` per fact, `None` meaning unknown.
 3. A generic `Fact<T> { Known(T), Unknown }`.
 
+For following them:
+1. `Client::watch_network_facts(&self) -> NetworkFactsWatcher`, whose `async fn next(&mut self) -> Option<NetworkFacts>` gives the current facts and then each change.
+2. Return the monitor's `tokio::sync::watch::Receiver`.
+3. A `Stream` of facts.
+4. A callback the caller registers.
+5. A stream of events that name what changed, as the internal `NetworkEvent` does.
+
 ### Choice
 
-1. `Client::network_facts(&self) -> NetworkFacts`, with `interface() -> InterfaceKind { Wifi, Cellular, Ethernet, Other, Unknown }`, `metering() -> Metering { Unmetered, TemporarilyUnmetered, Metered, Unknown }` and `constraint() -> Constraint { Unconstrained, Constrained, UltraConstrained, Unknown }`. Every enum is `#[non_exhaustive]`. `NetworkFacts` is `Clone` but not `Copy`, and has no public constructor. It also carries `network() -> Option<NetworkId>`, an opaque identity for the network, `ipv4()` and `ipv6() -> IpAvailability { Available, Unavailable, Unknown }` and `proxy() -> ProxyConfig { Direct, Manual, Automatic, Unknown }`, designed in [network-context.md](network-context.md). Linux, Windows, macOS, iOS and Android report them through their monitors; an Android app whose JVM euripos cannot reach ([android.md](android.md), "Embedding") reports every fact `Unknown` and `network()` `None`.
+Option 1 in each. `Client::network_facts(&self) -> NetworkFacts`, with `interface() -> InterfaceKind { Wifi, Cellular, Ethernet, Other, Unknown }`, `metering() -> Metering { Unmetered, TemporarilyUnmetered, Metered, Unknown }` and `constraint() -> Constraint { Unconstrained, Constrained, UltraConstrained, Unknown }`. Every enum is `#[non_exhaustive]`. `NetworkFacts` is `Clone` but not `Copy`, and has no public constructor. It also carries `network() -> Option<NetworkId>`, an opaque identity for the network, `ipv4()` and `ipv6() -> IpAvailability { Available, Unavailable, Unknown }` and `proxy() -> ProxyConfig { Direct, Manual, Automatic, Unknown }`, designed in [network-context.md](network-context.md). Linux, Windows, macOS, iOS and Android report them through their monitors; an Android app whose JVM euripos cannot reach ([android.md](android.md), "Embedding") reports every fact `Unknown` and `network()` `None`.
+
+`watch_network_facts` starts the monitor and returns at once. The first `next` waits for the process's first reading without blocking the thread, so it is also the asynchronous form of `network_facts`; each later one waits for a change:
+- A change of `network()` alone is reported.
+- Facts equal to the ones returned last are not. The end of Doze on the same network is therefore not visible here, and neither is anything else that leaves the facts as they were.
+- Changes that come faster than they are read are folded into the latest facts. A network left and returned to between two calls is no change.
+- After the monitor has ended, or where the platform has none, `next` gives the current facts if it has given none yet, `Unknown` ones where nothing was read, and then `None`.
+
+Dropping the watcher leaves the monitor as it was, and the watcher does not keep the client or its connections alive.
 
 ### Rationale
 
-An explicit `Unknown` variant makes the caller name the unknown case where it matches, so it cannot be mistaken for absence the way `None` (option 2) is read as "no". Option 3 nests every match one level deeper for no gain. `TemporarilyUnmetered` is Android's `TEMPORARILY_NOT_METERED`, which a caller treats differently from `Unmetered`; `UltraConstrained` is Apple's ultra-constrained path. Private fields and getters let a fact be added without a breaking change; not being `Copy` lets a later fact hold data that is not. Change notifications are left out until a caller needs them: they are an additive method. The internal monitor that produces them for the pool is in [network-context.md](network-context.md).
+An explicit `Unknown` variant makes the caller name the unknown case where it matches, so it cannot be mistaken for absence the way `None` (option 2) is read as "no". Option 3 nests every match one level deeper for no gain. `TemporarilyUnmetered` is Android's `TEMPORARILY_NOT_METERED`, which a caller treats differently from `Unmetered`; `UltraConstrained` is Apple's ultra-constrained path. Private fields and getters let a fact be added without a breaking change; not being `Copy` lets a later fact hold data that is not.
+
+A caller deciding whether to transfer needs only the latest facts, so nothing is queued and a slow reader costs nothing. The watcher is a type of its own because a `watch::Receiver` (option 2) would put tokio's version in the public API, start with a placeholder before the first reading, and wake for readings whose facts are equal. A `Stream` (option 3) needs `futures-core` as a public dependency, and can be implemented on the watcher later. A callback (option 4) runs on the monitor's thread, where one that blocks stops every consumer. Events (option 5) make each caller rebuild the facts, while comparing two `NetworkFacts` tells what changed. `next` ends with `None` rather than never resolving, so a caller can tell that polling is all it has left. The watcher is neither `Clone` nor `UnwindSafe`; adding either later is not breaking.
 
 ### Validated by
 
-`facts::tests::unknown_facts_report_unknown_rather_than_a_likely_value`; `mise run api:cfg` shows the facts are the same on every platform.
+`facts::tests::unknown_facts_report_unknown_rather_than_a_likely_value`; in `monitor::tests`, `a_watcher_waits_for_the_first_reading_and_then_reports_each_change`, `a_watcher_reports_a_first_reading_that_knows_nothing`, `a_watcher_leaves_out_readings_whose_facts_are_the_same`, `a_slow_or_late_watcher_gets_the_latest_facts`, `a_dropped_watcher_leaves_the_monitor_and_other_watchers_as_they_were` and `a_watcher_ends_with_the_monitor_after_one_answer`; `crates/euripos/tests/network_facts.rs`, `a_watcher_starts_with_the_facts_as_they_are`; `mise run api:cfg` shows the facts are the same on every platform.
 
 ## Lifecycle
 

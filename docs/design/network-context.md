@@ -82,7 +82,7 @@ Consumers need to hear that the network changed, that a fact about it changed, o
 ### Constraints
 
 - Platform-agnostic: one decision procedure for what counts as a change; platforms only supply readings and signals (CLAUDE.md, "Rules").
-- No `cfg` and nothing new on the public API until a caller needs it (api.md, "Network facts").
+- No `cfg` on the public API, and only the facts and their changes on it (api.md, "Network facts").
 - tokio only; `Client::network_facts` is synchronous and may be called with or without a runtime.
 - A timing test never sleeps the time it asserts (CONTRIBUTING.md, "Tests").
 
@@ -100,7 +100,7 @@ For where the monitor runs:
 
 ### Choice
 
-Option 1 for both. Signals settle when the platform has been quiet for 50 ms, or after 1 s of continuous signals; a new network or a loss is confirmed by a reading 500 ms after the first. A reading on the same network that differs in another fact (metering, say) is published at once. The internal `NetworkMonitor` holds the published facts in a `watch` channel; `Changes::next` folds them into `NetworkEvent::{Changed(NetworkId), FactsChanged, Resumed, Lost}`. `Resumed` is the end, on the same network, of a block the platform put on this process's traffic, which only Android reports: the source counts ended blocks, the monitor publishes the count beside the facts, and a reading with a new count is a resume ([android.md](android.md), "Resume after Doze"). The first request in a process, or `Client::network_facts`, starts the monitor. `network_facts` waits up to 500 ms for its first reading, once per process; a request does not wait. The monitor and its events are internal: the pool is their first consumer ("Connections across a network change").
+Option 1 for both. Signals settle when the platform has been quiet for 50 ms, or after 1 s of continuous signals; a new network or a loss is confirmed by a reading 500 ms after the first. A reading on the same network that differs in another fact (metering, say) is published at once. The internal `NetworkMonitor` holds the published facts in a `watch` channel; `Changes::next` folds them into `NetworkEvent::{Changed(NetworkId), FactsChanged, Resumed, Lost}`. `Resumed` is the end, on the same network, of a block the platform put on this process's traffic, which only Android reports: the source counts ended blocks, the monitor publishes the count beside the facts, and a reading with a new count is a resume ([android.md](android.md), "Resume after Doze"). The first request in a process, `Client::network_facts` or `Client::watch_network_facts` starts the monitor. `network_facts` waits up to 500 ms for its first reading, once per process; a request does not wait, and a watcher waits for it asynchronously. The monitor and its events are internal. The pool follows the network ("Connections across a network change"), and callers follow the facts through `NetworkFactsWatcher`, which leaves out a reading that differs only in its count of ended blocks ([api.md](api.md), "Network facts").
 
 ### Rationale
 

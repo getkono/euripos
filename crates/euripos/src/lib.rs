@@ -40,6 +40,7 @@
 //!
 //! Errors are classified by [`ErrorKind`], and what the platform reports about
 //! the network is read as [`NetworkFacts`], where every fact may be `Unknown`.
+//! [`Client::watch_network_facts`] follows them as they change.
 //! Nothing in this API differs between platforms.
 
 mod body;
@@ -67,6 +68,7 @@ pub use error::{Error, ErrorKind, TimeoutKind};
 pub use facts::{
     Constraint, InterfaceKind, IpAvailability, Metering, NetworkFacts, NetworkId, ProxyConfig,
 };
+pub use monitor::NetworkFactsWatcher;
 pub use multipart::{Form, Part};
 pub use proxy::Proxy;
 pub use retry::Idempotent;
