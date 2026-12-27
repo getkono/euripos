@@ -73,7 +73,7 @@ A built-in host would put a dependency on someone's server in every run and send
 
 ### Validated by
 
-`crates/verify/tests/runner.rs`. On Linux it plays the person: it moves the default route of a network namespace (`a_network_change_is_followed_and_survived`), stops and continues the process for longer than counts as a suspend (`a_request_after_a_suspend_is_checked`, whose sleep is an exception to CONTRIBUTING.md, "Tests": the absence is the test's input), sets the environment's proxy (`requests_go_through_the_configured_proxy`) and the trusted roots (`a_certificate_the_device_trusts_is_accepted`). `every_scenario_completes_unattended` and the other unit tests run on every platform's CI job.
+`crates/verify/tests/runner.rs`. On Linux it plays the person: it moves the default route of a network namespace (`a_network_change_is_followed_and_survived`), stops and continues the process for longer than counts as a suspend (`a_request_after_a_suspend_is_checked`, whose sleep is an exception to CONTRIBUTING.md, "Tests": the absence is the test's input; `a_suspend_right_after_the_instruction_is_seen`, a unit test, sleeps for the same reason), sets the environment's proxy (`requests_go_through_the_configured_proxy`) and the trusted roots (`a_certificate_the_device_trusts_is_accepted`). `every_scenario_completes_unattended` and the other unit tests run on every platform's CI job.
 
 Coverage gaps, which need a device or an app: metering and constraint following a setting; a proxy set while the suite runs, and a PAC script; the detection of a real suspend, on any platform.
 
