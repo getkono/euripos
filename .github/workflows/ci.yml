@@ -169,6 +169,11 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: ${{ matrix.session }} mise run test
+      # Changes the runner's own proxy settings and puts them back, so it is a
+      # step of its own, after every other test.
+      - if: runner.os != 'Linux'
+        run: mise run test:system-proxy
+        timeout-minutes: 20
 
   # The device verification suite's runner, with nobody at the device, and
   # proof that a broken check fails its report. The report is kept.
