@@ -331,8 +331,8 @@ async fn a_refused_client_certificate_fails_the_request() {
                     builder = builder.identity(identity.clone());
                 }
                 assert_eq!(failure(builder, &server).await, kind, "{version:?}");
-                let handshakes = server.handshakes();
-                assert_eq!(handshakes.first(), Some(&Err(reason.clone())));
+                // One attempt: another connection would be refused alike.
+                assert_eq!(server.handshakes(), [Err(reason.clone())]);
             }
         }
     }
