@@ -270,7 +270,12 @@ mod tests {
         port: u16,
         actual: Cell<ProxyConfig>,
         reported: ProxyConfig,
+        /// Where a request that no proxy takes ends up.
+        direct: String,
     }
+
+    /// Nothing listens there, as nothing resolves the suite's names.
+    const NOWHERE: &str = "http://127.0.0.1:1/";
 
     impl Device for StandIn {
         fn reported(&self) -> ProxyConfig {
@@ -285,8 +290,7 @@ mod tests {
         async fn get(&self, url: &str) -> Result<(StatusCode, String), euripos::Error> {
             let actual = self.actual.get();
             if actual == Direct || (actual == Automatic && url.contains(SCRIPT_DIRECT)) {
-                // Nothing listens there, as nothing resolves the name.
-                return get(&loopback_client(), "http://127.0.0.1:1/").await;
+                return get(&loopback_client(), &self.direct).await;
             }
             let proxy = Proxy::new(&format!("http://127.0.0.1:{}", self.port))?;
             get(&Client::builder().proxy(proxy).build(), url).await
@@ -314,6 +318,7 @@ mod tests {
             port: free,
             actual: Cell::new(before),
             reported: Unknown,
+            direct: NOWHERE.into(),
         };
         let follow = |instruction: &str| {
             let set = asked.filter(|_| !instruction.starts_with("Take"));
@@ -361,12 +366,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreported_proxy_that_no_request_goes_through_fails_unattended() {
+        for wanted in [Manual, Automatic] {
+            let verdict = unreported(wanted, Direct, None).await;
+            assert!(
+                matches!(verdict, Err(Stop::Failed(_))),
+                "{wanted:?}: {verdict:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resolver_that_answers_for_every_name_does_not_hide_the_pac_script() {
+        let server = FaultServer::start().await.expect("a server");
+        let device = StandIn {
+            port: server.address.port(),
+            actual: Cell::new(Automatic),
+            reported: Unknown,
+            direct: server.url("/ok"),
+        };
+        let verdict = attributed(Automatic, &server, &device).await;
+        assert!(verdict.is_ok(), "{verdict:?}");
+        let verdict = attributed(Manual, &server, &device).await;
+        assert!(matches!(verdict, Err(Stop::Skipped(_))), "{verdict:?}");
+    }
+
+    #[tokio::test]
     async fn a_route_is_the_pac_scripts_only_once_the_script_was_fetched() {
         let server = FaultServer::start().await.expect("a server");
         let device = StandIn {
             port: server.address.port(),
             actual: Cell::new(Automatic),
             reported: Automatic,
+            direct: NOWHERE.into(),
         };
         let client = loopback_client();
         get(&client, &server.url("/ok")).await.expect("an answer");
