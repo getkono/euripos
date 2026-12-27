@@ -1,6 +1,7 @@
 //! The device verification suite: what euripos does on a real device and
 //! network, as scenarios written once and run by an Android app, an Apple app
-//! and a command-line runner. It uses only euripos's public API.
+//! and a command-line runner. It uses only euripos's public API, except for
+//! what the system's resolver answered, which that API does not show.
 //!
 //! See docs/design/verify.md.
 
@@ -178,6 +179,12 @@ mod tests {
             ("facts", r#"{"origin":"ftp://a/"}"#, "origin"),
             ("facts", r#"{"expect":{"weather":"Fine"}}"#, "weather"),
             ("facts", r#"{"break":"closed-while-idle"}"#, "to break"),
+            ("facts", r#"{"records_host":"https://a/"}"#, "records_host"),
+            (
+                "facts",
+                r#"{"recordless_host":"192.0.2.1"}"#,
+                "recordless_host",
+            ),
         ] {
             let report = run_json(scenario, settings, None);
             let report: serde_json::Value = serde_json::from_str(&report).expect("a report");

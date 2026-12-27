@@ -17,6 +17,9 @@ the runner waits for its effect.
   --unattended          skip every step that needs someone
   --origin URL          a server that every network the device joins reaches
   --proxy-port PORT     the loopback port the device's proxy is configured to
+  --records-host HOST   a host with HTTPS records that offer h3
+  --recordless-host HOST
+                        a host with no HTTPS records
   --expect FACT=VALUE   a fact the device is known to have; may repeat
   --step-timeout SECS   how long to wait for a step (120)
   --break CHECK         fail CHECK although it passes, to test the report
@@ -50,6 +53,8 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Arguments, Strin
             "--unattended" => parsed.unattended = true,
             "--origin" => settings.origin = Some(value()?),
             "--proxy-port" => settings.proxy_port = Some(number(&argument, &value()?)?),
+            "--records-host" => settings.records_host = Some(value()?),
+            "--recordless-host" => settings.recordless_host = Some(value()?),
             "--expect" => {
                 let expected = value()?;
                 let (fact, value) = expected
@@ -121,13 +126,18 @@ mod tests {
     fn every_option_reaches_the_settings() {
         let parsed = parse(words(
             "tls --unattended --origin https://a/ --proxy-port 81 --expect ipv4=Available \
-             --step-timeout 3 --break trusted-certificate --out report.json",
+             --records-host a.example --recordless-host b.example --step-timeout 3 --break trusted-certificate --out report.json",
         ))
         .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(parsed.scenario, "tls");
         assert!(parsed.unattended);
         assert_eq!(parsed.settings.origin.as_deref(), Some("https://a/"));
         assert_eq!(parsed.settings.proxy_port, Some(81));
+        assert_eq!(parsed.settings.records_host.as_deref(), Some("a.example"));
+        assert_eq!(
+            parsed.settings.recordless_host.as_deref(),
+            Some("b.example")
+        );
         assert_eq!(parsed.settings.expect["ipv4"], "Available");
         assert_eq!(parsed.settings.step_timeout_secs, 3);
         assert_eq!(
