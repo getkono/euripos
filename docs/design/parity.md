@@ -98,6 +98,36 @@ The encoder is about a hundred lines, so a dependency would cost more API, licen
 
 `multipart::tests` (exact framing and size, escaping, a fresh valid boundary per form, a streaming part leaving the size unknown, a part taking its body's media type unless it sets one); `tests/parity/multipart.rs`: a form with a text field and a file part arrives byte for byte with its media type and boundary.
 
+## User information and ports in the URL
+
+### Problem
+
+`http::Uri` accepts `https://user:password@host/` and any text as the port. HTTP/2 copied the whole authority into `:authority`, password included, and a port that is not a number (`http://host:99999/`) connected to the scheme's default port instead (#115).
+
+### Constraints
+
+- RFC 9110 §4.2.4 and RFC 9113 §8.3.1: neither a target URI in a message nor `:authority` holds user information.
+- RFC 3986 §3.2.3: an empty port (`http://host:/`) means the scheme's default.
+- The request URI is the caller's `http::Uri`, already parsed, so it cannot be refused before `send`.
+
+### Alternatives
+
+1. Each protocol's sender removes the user information as it writes the request, and the origin is refused when its port is not a number from 0 to 65535.
+2. Refuse a URL that holds user information.
+3. Turn the user information into `Authorization` in the same change.
+
+### Choice
+
+1. Any port but an empty one is digits from 0 to 65535, in the request URI and in a proxy's; anything else fails as `ErrorKind::Connect` before a connection is opened. A `Location` with such a port is followed and fails the same way.
+
+### Rationale
+
+Connecting to a port the URL does not name sends the request to another service. The senders already give the request its protocol's form, so removing the user information there covers every request on every route. Refusing it (option 2) breaks a URL that HTTP/1.1 accepts today. Sending it as credentials (option 3) is #160's decision ("Remaining reqwest gaps").
+
+### Validated by
+
+`pool::tests`: an HTTP/2 server receives the authority without user information, a proxy receives the absolute URI without it, and an invalid port fails as `ErrorKind::Connect` while an empty one is the default; `proxy::tests`: an invalid port in a proxy URI fails as `ErrorKind::Connect`.
+
 ## Redirects
 
 ### Problem
@@ -119,15 +149,15 @@ Servers move resources and answer POSTs with `303 See Other`. A plain hyper clie
 
 ### Choice
 
-1. `301`, `302`, `303`, `307` and `308` with an `http` or `https` `Location` are followed, `Location` resolved by RFC 3986 §5.2 (its fragment dropped, since the request URI has none). `303`, and `301` or `302` to a `POST`, become a `GET` (`HEAD` stays `HEAD` on `303`) with no body and without the `Content-*` and `Transfer-Encoding` headers; the others resend the method and body. A body held in memory (bytes, JSON, a form of in-memory parts) is copied before each hop that may need it; a streaming one cannot be, so the `307` or `308` that would need it is returned as the response. When the scheme, host or port changes, `Authorization`, `Proxy-Authorization`, `Cookie` and `Host` are dropped. `300`, `304`, `305`, `306`, a missing `Location`, and one that is not `http` or `https` are returned as the response. More than `max_redirects` hops fail as `ErrorKind::Redirect`; `max_redirects(0)` returns the first redirect as it is. Each hop's response body is dropped unread, and the whole chain runs under the one total timeout.
+1. `301`, `302`, `303`, `307` and `308` with an `http` or `https` `Location` are followed, `Location` resolved by RFC 3986 §5.2 (its fragment dropped, since the request URI has none). A character its path or query may not hold, such as a space, is percent-encoded first, by the URL Standard's percent-encode sets; escapes already there are kept (#115). `303`, and `301` or `302` to a `POST`, become a `GET` (`HEAD` stays `HEAD` on `303`) with no body and without the `Content-*` and `Transfer-Encoding` headers; the others resend the method and body. A body held in memory (bytes, JSON, a form of in-memory parts) is copied before each hop that may need it; a streaming one cannot be, so the `307` or `308` that would need it is returned as the response. When the scheme, host or port changes, `Authorization`, `Proxy-Authorization`, `Cookie` and `Host` are dropped. `300`, `304`, `305`, `306`, a missing `Location`, and one that is not `http` or `https` are returned as the response. More than `max_redirects` hops fail as `ErrorKind::Redirect`; `max_redirects(0)` returns the first redirect as it is. Each hop's response body is dropped unread, and the whole chain runs under the one total timeout.
 
 ### Rationale
 
-Following is what reqwest, curl's `-L` and every browser do, so a caller replacing reqwest expects it; the limit of 10 is reqwest's default and bounds a redirect loop. One integer covers reqwest's `none` and `limited` policies; a custom policy (option 2) is a public trait or closure type to keep stable, and nobody has asked for it. The `ClientBuilder` gains the knob because the right limit is the caller's (an API that never redirects wants `0`); api.md's Configuration table records it. Dropping credentials on an origin change is the safe reading of §15.4's "consider removing": a token for one origin must not reach another, and a cookie the store generated is regenerated for the new origin ("Cookies"). Downgrading `https` to `http` is followed, as reqwest and curl do, with credentials dropped since the origin changed. Dropping an intermediate body unread closes an HTTP/1.1 connection rather than reusing it, unless the redirect has no body and its request's body was sent in full (#113); redirect bodies are small and rare enough that draining them is not worth a new wait. A non-ASCII `Location` is returned rather than percent-encoded: no server in the tests sends one, and RFC 9110 requires ASCII.
+Following is what reqwest, curl's `-L` and every browser do, so a caller replacing reqwest expects it; the limit of 10 is reqwest's default and bounds a redirect loop. One integer covers reqwest's `none` and `limited` policies; a custom policy (option 2) is a public trait or closure type to keep stable, and nobody has asked for it. The `ClientBuilder` gains the knob because the right limit is the caller's (an API that never redirects wants `0`); api.md's Configuration table records it. Dropping credentials on an origin change is the safe reading of §15.4's "consider removing": a token for one origin must not reach another, and a cookie the store generated is regenerated for the new origin ("Cookies"). Downgrading `https` to `http` is followed, as reqwest and curl do, with credentials dropped since the origin changed. Dropping an intermediate body unread closes an HTTP/1.1 connection rather than reusing it, unless the redirect has no body and its request's body was sent in full (#113); redirect bodies are small and rare enough that draining them is not worth a new wait. Servers send file names with spaces unencoded, and browsers and reqwest encode and follow them, so returning such a redirect would surprise a caller. A non-ASCII `Location` is returned rather than percent-encoded: no server in the tests sends one, and RFC 9110 requires ASCII.
 
 ### Validated by
 
-`redirect::tests` (every RFC 3986 §5.4 example an HTTP URI can meet, the method rule per status, unfollowed statuses and locations, credential and body-header stripping); `tests/parity/redirect.rs`: `303` and `302`-to-`POST` arrive as a bodiless `GET`, `307` and `308` resend method and body, a `307` with a streaming body is returned, `Authorization`, `Proxy-Authorization`, `Cookie` and a caller's `Host` do not reach another origin and do reach the same one, a chain past the limit fails as `ErrorKind::Redirect`, and `max_redirects(0)` returns the redirect.
+`redirect::tests` (every RFC 3986 §5.4 example an HTTP URI can meet, the characters encoded in a path and in a query, the method rule per status, unfollowed statuses and locations, credential and body-header stripping); `tests/parity/redirect.rs`: `303` and `302`-to-`POST` arrive as a bodiless `GET`, `307` and `308` resend method and body, a `307` with a streaming body is returned, a `Location` with spaces is followed, `Authorization`, `Proxy-Authorization`, `Cookie` and a caller's `Host` do not reach another origin and do reach the same one, a chain past the limit fails as `ErrorKind::Redirect`, and `max_redirects(0)` returns the redirect.
 
 ## Cookies
 
@@ -221,7 +251,7 @@ Each decoder is pure Rust, so every target builds it with the toolchain it alrea
 | Query helper | Exclude | The query is part of the URI the caller builds; `url` or `serde_urlencoded` encodes it in one line |
 | URL-encoded form body | Add (#159) | Logins and OAuth token requests need it, and a body carries its media type, as JSON and multipart bodies do |
 | Basic and bearer helpers | Exclude | Each is one `Authorization` header, on the request or in the default headers (#121), and there is no request builder to hold a helper |
-| URL user information as `Authorization` | Add (#160) | No protocol turns it into credentials today, so the request goes out unauthenticated: HTTP/1.1 drops it without a word, and HTTP/2 sends it in `:authority`, password included, until #115 removes it there. Only the caller's own URL counts, never a `Location` |
+| URL user information as `Authorization` | Add (#160) | No protocol turns it into credentials today, so the request goes out unauthenticated: the client drops it without a word. Only the caller's own URL counts, never a `Location` |
 | `error_for_status` | Exclude | A `4xx` or `5xx` is a complete response, not a failed exchange. `Response` is the `http` crate's type, so the method would need a public trait; `status().is_success()` does it |
 | URL on errors | Add (#161) | Only the client knows which hop of a redirect chain failed |
 | Default `Accept` | Exclude | A request without it already accepts any media type (RFC 9110 §12.5.1), so `*/*` adds bytes and no meaning; #121 sets one |
