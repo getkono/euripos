@@ -167,7 +167,7 @@ The confirmation delay stays at 550 ms. Without it a moment in which the platfor
 
 A change also evicts connections that did not depend on the default route, such as one to a printer on the local network, which costs a new handshake.
 
-Coverage gaps: the tests that change a real route run on Linux only. On Windows, Apple and Android the pool's part is the same code, and what the platform reports is each monitor's section and the device checks (#51, #55, #58). On Apple, two networks alike in every part of the key are one network to the pool.
+Coverage gaps: the tests that change a real route run on Linux only. On Windows, Apple and Android the pool's part is the same code, and what the platform reports is each monitor's section and the device checks (#218, #55, #58). On Apple, two networks alike in every part of the key are one network to the pool.
 
 ### Validated by
 
@@ -287,7 +287,7 @@ A proxy that changes without a network change is the case reqwest#2674 reports; 
 
 Over the data limit and roaming map to `Constrained` because Microsoft's guidance for those costs is that apps transfer only what the user asks for, the meaning `Constrained` has on every platform. A cost with flags but no level contradicts itself and is reported `Unknown`.
 
-Coverage gaps, tracked in #51: the hosted runners have one virtual wired adapter, an unrestricted cost and no proxy, so the interface kinds and the cost mapping are tested on fixtures, WPAD discovery and a reset on a real network change are not exercised, and the settings watch is tested on a key the test owns rather than through Settings.
+Coverage gaps, tracked in #218: the hosted runners have one virtual wired adapter, an unrestricted cost and no proxy, so the interface kinds and the cost mapping are tested on fixtures, WPAD discovery and a reset on a real network change are not exercised, and the settings watch is tested on a key the test owns rather than through Settings. The commands that close them on a laptop are in [verify.md](verify.md), "Windows session"; none has been run on one yet.
 
 ### Validated by
 

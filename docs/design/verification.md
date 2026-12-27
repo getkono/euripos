@@ -32,7 +32,7 @@ Option 2. No claim in the docs, the README or a release note rests on an answer 
 | Carrier behaviour: 464XLAT, NAT timeouts, proxies in the path | It belongs to the carrier, and no check identifies it | #136 for the facts reported behind 464XLAT |
 | Satellite and ultra-constrained networks | No scenario or device reaches one | #187 for Apple, which reports `UltraConstrained` but has been tested on a fixture only; #105 for Android, which never reports it |
 | Multipath TCP | It is off ([ADR 0003](../adr/0003-apple-network-framework.md)), and nobody is evaluating it | None |
-| `Cellular` on Windows and Linux without a built-in modem | A USB-tethered phone probably appears as Ethernet; this has not been checked | #205 and #51, which need a modem |
+| `Cellular` on Windows and Linux without a built-in modem | A USB-tethered phone probably appears as Ethernet; this has not been checked | #205 and #218, which need a modem |
 
 When there is a way to measure a question, file an issue that names the device or network, the metric and the result that would answer it, and put its number in the last column. The row, and the rule above, stay until the result is recorded; only then is the row replaced with a link to where the answer is.
 
