@@ -209,16 +209,18 @@ mod system {
         // Each service is a line `(1) NAME`, then one that ends in
         // `Device: INTERFACE)`.
         let device = format!("Device: {interface})");
-        let mut name = None;
+        let mut name: Option<&str> = None;
         for line in services.lines() {
-            if line.ends_with(&device) {
-                break;
+            if line.ends_with(&device)
+                && let Some(name) = name
+            {
+                return name.to_owned();
             }
             if let Some((_, service)) = line.split_once(") ") {
-                name = Some(service.to_owned());
+                name = Some(service);
             }
         }
-        name.unwrap_or_else(|| panic!("no service for {interface}:\n{services}"))
+        panic!("no service for {interface}:\n{services}")
     }
 }
 
