@@ -229,18 +229,32 @@ impl Reading {
     }
 
     /// What identifies the network: the interface traffic leaves through,
-    /// its gateways, and those of its `addresses` that name a network, each
-    /// in an order of their own.
+    /// and those of its gateways and its `addresses` that name a network,
+    /// each in an order of their own.
     fn key(&self, addresses: &[IpAddr]) -> (Option<u32>, Vec<IpAddr>, Vec<IpAddr>) {
-        let mut gateways = self.gateways.clone();
-        gateways.sort_unstable();
-        gateways.dedup();
         (
             self.interface.map(|interface| interface.index),
-            gateways,
+            naming_gateways(&self.gateways),
             naming_addresses(addresses),
         )
     }
+}
+
+/// The part of a path's `gateways` that tells its network from another: the
+/// IPv4 ones, or the IPv6 ones where there is no IPv4 one. Sorted, without
+/// duplicates.
+///
+/// An IPv6 router may appear or go beside IPv4, all on one network
+/// (docs/design/network-context.md, "Network identity"). A link-local
+/// gateway counts, as IPv6 routers have no other address on the link; one
+/// for 464XLAT, alike on every IPv6-only network, does not.
+fn naming_gateways(gateways: &[IpAddr]) -> Vec<IpAddr> {
+    let (mut v4, v6): (Vec<_>, Vec<_>) = gateways.iter().partition(|gateway| gateway.is_ipv4());
+    v4.retain(|gateway| !matches!(gateway, IpAddr::V4(address) if is_clat(*address)));
+    let mut naming = if v4.is_empty() { v6 } else { v4 };
+    naming.sort_unstable();
+    naming.dedup();
+    naming
 }
 
 /// The part of an interface's `addresses` that tells its network from
@@ -547,20 +561,16 @@ mod tests {
         let home = wifi().facts(&home_addresses()).network;
         // The same gateways, reported in another order or twice.
         let reordered = Reading {
-            gateways: vec![
-                "fe80::1".parse().unwrap(),
-                "192.0.2.1".parse().unwrap(),
-                "fe80::1".parse().unwrap(),
-            ],
+            gateways: ips(&["192.0.2.2", "192.0.2.1", "192.0.2.2"]),
             ..wifi()
         };
-        let with_v6 = Reading {
-            gateways: vec!["192.0.2.1".parse().unwrap(), "fe80::1".parse().unwrap()],
+        let two_gateways = Reading {
+            gateways: ips(&["192.0.2.1", "192.0.2.2"]),
             ..wifi()
         };
         assert_eq!(
             reordered.facts(&home_addresses()).network,
-            with_v6.facts(&home_addresses()).network
+            two_gateways.facts(&home_addresses()).network
         );
         // Another Wi-Fi network on the same interface, or another interface.
         let other_wifi = Reading {
@@ -582,6 +592,46 @@ mod tests {
             ..wifi()
         };
         assert_eq!(expensive.facts(&home_addresses()).network, home);
+    }
+
+    #[test]
+    fn an_ipv6_gateway_beside_an_ipv4_one_does_not_change_the_network() {
+        let network = |gateways: &[&str]| {
+            let path = Reading {
+                gateways: ips(gateways),
+                ..wifi()
+            };
+            path.facts(&home_addresses()).network
+        };
+        let home = network(&["192.0.2.1"]);
+        assert_eq!(network(&["192.0.2.1", "fe80::1"]), home);
+        assert_eq!(network(&["fe80::2", "192.0.2.1"]), home);
+        // Another IPv4 gateway is another network, whatever IPv6 does.
+        assert_ne!(network(&["198.51.100.1", "fe80::1"]), home);
+    }
+
+    #[test]
+    fn ipv6_gateways_name_the_network_where_there_is_no_ipv4_one() {
+        let network = |gateways: &[&str]| {
+            let path = Reading {
+                gateways: ips(gateways),
+                ipv4: false,
+                ipv6: true,
+                ..wifi()
+            };
+            path.facts(&ips(&["fe80::7", "2001:db8:1::7"])).network
+        };
+        let home = network(&["fe80::1"]);
+        assert_ne!(network(&["fe80::2"]), home);
+        assert_ne!(network(&[]), home);
+        assert_eq!(
+            network(&["fe80::2", "fe80::1", "fe80::2"]),
+            network(&["fe80::1", "fe80::2"])
+        );
+        // A 464XLAT gateway, alike on every IPv6-only network, does not
+        // stand for an IPv4 one.
+        assert_eq!(network(&["192.0.0.1", "fe80::1"]), home);
+        assert_ne!(network(&["192.0.0.1", "fe80::2"]), home);
     }
 
     // Home and a café, both with the gateway 192.0.2.1 on the same interface.
