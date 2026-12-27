@@ -129,8 +129,9 @@ pub enum TimeoutKind {
     /// The whole request, from sending it to the end of the response body,
     /// set by [`ClientBuilder::total_timeout`](crate::ClientBuilder::total_timeout).
     Total,
-    /// The wait for the next piece of the response while none arrives, set
-    /// by [`ClientBuilder::read_stall_timeout`](crate::ClientBuilder::read_stall_timeout).
+    /// A wait for the response with no progress: none of it arrived and no
+    /// more of the request body was sent. Set by
+    /// [`ClientBuilder::read_stall_timeout`](crate::ClientBuilder::read_stall_timeout).
     ReadStall,
 }
 

@@ -17,7 +17,7 @@ use tokio::time::{Instant, Sleep};
 use crate::decompress::Decoder;
 use crate::marker::NotUnwindSafe;
 use crate::pool::Lease;
-use crate::timeout::deadline;
+use crate::timeout::Stall;
 use crate::{Error, ErrorKind, TimeoutKind};
 
 /// A boxed error from a body's source.
@@ -139,9 +139,9 @@ struct Streaming {
     /// The connection the body arrives on, released when the body ends;
     /// `None` once it has ended or failed.
     lease: Option<Lease>,
-    read_stall: Duration,
-    /// Fires when no frame has arrived for `read_stall`.
-    stall: Pin<Box<Sleep>>,
+    /// Fires when the caller has waited the read-stall timeout for a frame,
+    /// with no more of the request sent meanwhile.
+    stall: Stall,
     /// Fires at the end of the request's total timeout.
     total: Pin<Box<Sleep>>,
     /// Set once the body has ended or yielded an error.
@@ -164,7 +164,7 @@ impl Streaming {
         }
         let polled = match Pin::new(&mut self.incoming).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
-                self.stall.as_mut().reset(deadline(self.read_stall));
+                self.stall.stop();
                 // The deadline is checked even when a frame is ready, so a
                 // body that always has bytes waiting still ends at it.
                 if self.total.as_mut().poll(cx).is_ready() {
@@ -184,7 +184,7 @@ impl Streaming {
             Poll::Pending => {
                 if self.total.as_mut().poll(cx).is_ready() {
                     Err(Error::new(ErrorKind::Timeout(TimeoutKind::Total)))
-                } else if self.stall.as_mut().poll(cx).is_ready() {
+                } else if self.stall.poll_stalled(cx).is_ready() {
                     Err(Error::new(ErrorKind::Timeout(TimeoutKind::ReadStall)))
                 } else {
                     return Poll::Pending;
@@ -200,7 +200,7 @@ impl Streaming {
 
 impl Body {
     /// The body of a response arriving on `lease`, bounded by `read_stall`
-    /// between frames and by `total`.
+    /// for each wait for a frame and by `total`.
     pub(crate) fn streaming(
         incoming: Incoming,
         lease: Lease,
@@ -209,9 +209,8 @@ impl Body {
     ) -> Self {
         let mut streaming = Streaming {
             incoming,
+            stall: Stall::new(read_stall, lease.progress()),
             lease: Some(lease),
-            read_stall,
-            stall: Box::pin(tokio::time::sleep_until(deadline(read_stall))),
             total: Box::pin(tokio::time::sleep_until(total)),
             done: false,
         };
