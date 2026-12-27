@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_char, c_void};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -283,7 +284,7 @@ fn interface_addresses(index: u32) -> Option<Vec<IpAddr>> {
     let mut name: [c_char; libc::IF_NAMESIZE] = [0; libc::IF_NAMESIZE];
     // SAFETY: `name` has the `IF_NAMESIZE` bytes the call may write.
     if unsafe { libc::if_indextoname(index, name.as_mut_ptr()) }.is_null() {
-        return Some(Vec::new());
+        return addresses_without_a_name(&io::Error::last_os_error());
     }
     let mut list = std::ptr::null_mut();
     // SAFETY: `list` is where the call stores the list it allocates.
@@ -305,6 +306,13 @@ fn interface_addresses(index: u32) -> Option<Vec<IpAddr>> {
         libc::freeifaddrs(list);
     }
     Some(addresses)
+}
+
+/// The addresses of an interface whose name `if_indextoname` failed to find
+/// with `error`: none where there is no such interface. Apple's looks the name
+/// up with `getifaddrs`, so any other error is a failed read, `None`.
+fn addresses_without_a_name(error: &io::Error) -> Option<Vec<IpAddr>> {
+    (error.raw_os_error() == Some(libc::ENXIO)).then(Vec::new)
 }
 
 /// The kind of interface `nw_interface_type_t` `kind` names.
@@ -383,9 +391,13 @@ fn is_ultra_constrained() -> Option<unsafe extern "C" fn(ffi::nw_path_t) -> bool
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::net::IpAddr;
 
-    use super::{Interface, Reading, ffi, interface_addresses, ip_address, network_source};
+    use super::{
+        Interface, Reading, addresses_without_a_name, ffi, interface_addresses, ip_address,
+        network_source,
+    };
     use crate::monitor::Source;
     use crate::{Constraint, InterfaceKind, IpAvailability, Metering, ProxyConfig};
 
@@ -626,6 +638,14 @@ mod tests {
             "{addresses:?}"
         );
         assert_eq!(interface_addresses(u32::MAX), Some(Vec::new()));
+    }
+
+    #[test]
+    fn only_a_missing_interface_has_no_addresses() {
+        let addresses = |errno| addresses_without_a_name(&io::Error::from_raw_os_error(errno));
+        assert_eq!(addresses(libc::ENXIO), Some(Vec::new()));
+        // The list of interfaces could not be read.
+        assert_eq!(addresses(libc::ENOMEM), None);
     }
 
     #[test]
