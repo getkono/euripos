@@ -262,6 +262,16 @@ fi
 jq -e '[.checks[] | select(.outcome == "failed") | .name] == ["closed-while-idle"] and .outcome == "failed"' "$out"
 '''
 
+# Arguments after the task name go to the script; `scripts/verify-apple --help`
+# lists them, while `--help` after the task name is mise's own.
+[tasks."verify:ios"]
+description = "Build the verification app and run it on the connected iPhone, or with --simulator on a simulator (docs/design/verify.md; macOS only)"
+run = "scripts/verify-apple ios"
+
+[tasks."verify:macos"]
+description = "Build the verification app and run it on this Mac (docs/design/verify.md)"
+run = "scripts/verify-apple macos"
+
 [tasks."test:ios-sim"]
 description = "Run the test binaries on a booted iOS simulator (macOS only)"
 shell = "bash -c"

@@ -1,0 +1,454 @@
+#!/usr/bin/env bash
+# `mise run verify:ios` and `mise run verify:macos`: builds the app of
+# apps/apple, runs the device verification suite in it, does with the Mac's own
+# tools what it can of what the suite asks of a person, and collects the
+# reports (docs/design/verify.md, "Apple app").
+#
+# It runs under macOS's bash, which is 3.2.
+set -euo pipefail
+
+usage="usage: mise run verify:ios [SCENARIO] [OPTIONS]
+       mise run verify:macos [SCENARIO] [OPTIONS]
+
+Runs SCENARIO, or every scenario, in the app on the connected iPhone or on this
+Mac. A step this script cannot take is printed, and the suite waits for its
+effect. Exits with 1 when a check failed, or was skipped although this script
+provides for it.
+
+  --unattended          nobody is there: every scenario runs with the steps that
+                        need someone skipped, then each one whose steps this
+                        script takes runs with them
+  --simulator           run on an iOS simulator in place of an iPhone
+  --device UDID         the iPhone, when more than one is connected
+  --origin URL          a server every network the device joins reaches
+  --proxy-port PORT     the loopback port the device's proxy is configured to
+  --expect FACT=VALUE   a fact the device is known to have; may repeat
+  --step-timeout SECS   how long the suite waits for a step (120)
+  --break CHECK         fail CHECK although it passes, to test the report
+  --out DIR             where the reports go (target/verify-ios, -macos)
+
+An iPhone needs EURIPOS_APPLE_TEAM, the identifier of the team that signs the
+app."
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+refuse() {
+  printf 'error: %s\n\n%s\n' "$*" "$usage" >&2
+  exit 2
+}
+
+# --- Arguments ----------------------------------------------------------------
+
+# Where the app runs: iphone, simulator or macos.
+case "${1:-}" in
+  --help) echo "$usage" && exit 0 ;;
+  ios) on=iphone ;;
+  macos) on=macos ;;
+  *) refuse "the first argument is ios or macos" ;;
+esac
+out="target/verify-$1"
+shift
+scenario=all
+unattended=""
+udid=""
+step_timeout=120
+settings='{}'
+set_json() { settings="$(jq -c "$@" <<<"$settings")"; }
+named=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --help) echo "$usage" && exit 0 ;;
+    --unattended) unattended=1 && shift && continue ;;
+    --simulator)
+      [ "$on" != macos ] || refuse "$1 is for verify:ios"
+      on=simulator && shift && continue
+      ;;
+    -*) [ $# -ge 2 ] || refuse "$1 needs a value" ;;
+    *)
+      [ -z "$named" ] || refuse "unexpected argument $1"
+      scenario="$1" && named=1 && shift && continue
+      ;;
+  esac
+  case "$1" in
+    --proxy-port | --step-timeout)
+      case "$2" in *[!0-9]* | "") refuse "$1 $2: not a number" ;; esac
+      ;;
+  esac
+  case "$1" in
+    --device) udid="$2" ;;
+    --origin) set_json --arg origin "$2" '.origin = $origin' ;;
+    --proxy-port) set_json --argjson port "$2" '.proxy_port = $port' ;;
+    --expect)
+      case "$2" in *=*) ;; *) refuse "$1 $2: not FACT=VALUE" ;; esac
+      set_json --arg fact "${2%%=*}" --arg value "${2#*=}" '.expect[$fact] = $value'
+      ;;
+    --step-timeout) step_timeout="$2" && set_json --argjson seconds "$2" '.step_timeout_secs = $seconds' ;;
+    --break) set_json --arg check "$2" '.break = $check' ;;
+    --out) out="$2" ;;
+    *) refuse "unexpected argument $1" ;;
+  esac
+  shift 2
+done
+
+[ "$(uname)" = Darwin ] || die "this needs a Mac with Xcode"
+mkdir -p "$out"
+out="$(cd "$out" && pwd)"
+cd "$(dirname "$0")/.."
+target="${CARGO_TARGET_DIR:-$PWD/target}"
+work="$target/verify-apple-app"
+mkdir -p "$work"
+bundle=org.getkono.euripos.verify
+
+# --- The device ---------------------------------------------------------------
+
+case "$on" in
+  iphone)
+    [ -n "${EURIPOS_APPLE_TEAM:-}" ] || die "set EURIPOS_APPLE_TEAM to the team that signs the app"
+    if [ -z "$udid" ]; then
+      xcrun devicectl list devices --quiet --json-output "$work/devices.json" >/dev/null
+      udid="$(jq -r '.result.devices[]
+        | select(.hardwareProperties.platform == "iOS"
+          and .connectionProperties.pairingState == "paired"
+          and .connectionProperties.tunnelState != "unavailable")
+        | .hardwareProperties.udid' "$work/devices.json")"
+      case "$udid" in
+        "") die "no paired iPhone is connected" ;;
+        *$'\n'*) die "more than one iPhone is connected; name one with --device: $udid" ;;
+      esac
+    fi
+    triple=aarch64-apple-ios
+    destination="platform=iOS,id=$udid"
+    products=Debug-iphoneos
+    ;;
+  simulator)
+    # One that is booted already, or the first.
+    [ -n "$udid" ] || udid="$(xcrun simctl list devices available --json | jq -r '
+      [.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name | test("iPhone"))]
+      | sort_by(.state != "Booted")[0].udid // empty')"
+    [ -n "$udid" ] || die "no iPhone simulator is installed"
+    xcrun simctl boot "$udid" 2>/dev/null || true
+    xcrun simctl bootstatus "$udid" -b >&2
+    triple=aarch64-apple-ios-sim
+    destination="platform=iOS Simulator,id=$udid"
+    products=Debug-iphonesimulator
+    ;;
+  macos)
+    triple=aarch64-apple-darwin
+    destination="platform=macOS,arch=arm64"
+    products=Debug
+    ;;
+esac
+
+# --- Build --------------------------------------------------------------------
+
+EURIPOS_VERIFY_REVISION="$(git describe --always --abbrev=40 --exclude '*' --dirty)"
+export EURIPOS_VERIFY_REVISION
+# The project's deployment targets, for the C and assembly in the archive.
+IPHONEOS_DEPLOYMENT_TARGET=17.0 MACOSX_DEPLOYMENT_TARGET=14.0 \
+  cargo rustc --locked -p verify --lib --crate-type staticlib --target "$triple"
+# Built anew: Xcode does not see that the archive changed.
+rm -rf "$work/derived"
+xcode() {
+  xcodebuild -quiet -project apps/apple/EuriposVerify.xcodeproj -scheme EuriposVerify \
+    -configuration Debug -destination "$destination" -derivedDataPath "$work/derived" \
+    EURIPOS_VERIFY_LIB="$target/$triple/debug/libeuripos_verify.a" "$@" build >&2
+}
+if [ "$on" = iphone ]; then
+  xcode -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
+    DEVELOPMENT_TEAM="$EURIPOS_APPLE_TEAM"
+else
+  xcode
+fi
+app="$work/derived/Build/Products/$products/EuriposVerify.app"
+case "$on" in
+  iphone) xcrun devicectl device install app --device "$udid" "$app" >&2 ;;
+  simulator) xcrun simctl install "$udid" "$app" ;;
+esac
+
+# launch NAME=VALUE...: runs the app with these variables, its output on
+# standard output, until it ends.
+launch() {
+  local variable prefix=""
+  case "$on" in
+    iphone) prefix=DEVICECTL_CHILD_ ;;
+    simulator) prefix=SIMCTL_CHILD_ ;;
+  esac
+  for variable in "$@"; do export "$prefix$variable"; done
+  case "$on" in
+    iphone)
+      exec xcrun devicectl device process launch --console --terminate-existing \
+        --device "$udid" "$bundle"
+      ;;
+    simulator) exec xcrun simctl launch --console-pty --terminate-running-process "$udid" "$bundle" ;;
+    macos) exec "$app/Contents/MacOS/EuriposVerify" ;;
+  esac
+}
+
+# --- The Mac's settings, and what puts them back --------------------------------
+
+# An administrator needs no password for these on some Macs, and sudo on others.
+network_setup() {
+  if sudo -n true 2>/dev/null; then sudo -n networksetup "$@"; else networksetup "$@"; fi
+}
+
+default_interface() { route -n get default 2>/dev/null | awk '/interface:/ { print $2 }'; }
+wifi="$(networksetup -listallhardwareports | awk '/^Hardware Port: Wi-Fi$/ { getline; print $2 }')"
+wifi_off=""
+
+# The network service of the interface traffic leaves through.
+service_in_use() {
+  local device
+  # An empty one would match a service that has no device, as a VPN's.
+  device="$(default_interface)" && [ -n "$device" ] || return 1
+  networksetup -listnetworkserviceorder | awk -v device="Device: $device)" '
+    /^\([0-9]+\) / { name = $0; sub(/^\([0-9]+\) /, "", name) }
+    index($0, device) { print name }'
+}
+
+# Whether some interface but Wi-Fi has an address and a router to take over.
+other_network() {
+  local device
+  for device in $(networksetup -listallhardwareports | awk '/^Device: / { print $2 }'); do
+    [ "$device" != "$wifi" ] || continue
+    if [ -n "$(ipconfig getoption "$device" router 2>/dev/null)" ]; then return 0; fi
+  done
+  return 1
+}
+
+# Whether turning Wi-Fi off moves this Mac to another network.
+can_move() {
+  [ "$on" = macos ] && [ -n "$wifi" ] && [ "$(default_interface)" = "$wifi" ] && other_network
+}
+
+# The service whose proxies were changed, and the addresses that were kept in
+# its settings, turned off.
+proxied=""
+web_was=""
+pac_was=""
+
+# borrow_proxies: remembers the settings, or fails when a proxy is in use,
+# whose password could not be put back.
+borrow_proxies() {
+  local service web pac
+  service="$(service_in_use)" && [ -n "$service" ] || return 1
+  [ "$proxied" != "$service" ] || return 0
+  web="$(networksetup -getwebproxy "$service")" || return 1
+  pac="$(networksetup -getautoproxyurl "$service")" || return 1
+  if printf '%s\n' "$web" "$pac" | grep '^Enabled: Yes' >/dev/null; then return 1; fi
+  web_was="$(awk '/^Server: / { server = $2 } /^Port: / { port = $2 } END { if (server != "") print server, port }' <<<"$web")"
+  pac_was="$(awk '/^URL: / && $2 != "(null)" { print $2 }' <<<"$pac")"
+  proxied="$service"
+}
+proxies_off() {
+  [ -n "$proxied" ] || return 1
+  network_setup -setwebproxystate "$proxied" off \
+    && network_setup -setautoproxystate "$proxied" off
+}
+
+server=""
+console=""
+restore() {
+  set +e
+  [ -z "$console" ] || kill "$console"
+  [ -z "$server" ] || kill "$server"
+  [ -z "$wifi_off" ] || network_setup -setairportpower "$wifi" on
+  if [ -n "$proxied" ]; then
+    # Setting an address turns it on, so off comes last. Where there was none,
+    # the suite's stays in the settings, turned off.
+    # shellcheck disable=SC2086 # a server and its port
+    [ -z "$web_was" ] || network_setup -setwebproxy "$proxied" $web_was
+    [ -z "$pac_was" ] || network_setup -setautoproxyurl "$proxied" "$pac_was"
+    proxies_off
+  fi
+} >/dev/null 2>&1
+trap restore EXIT
+trap 'exit 130' INT TERM
+
+# --- An origin for a simulator ------------------------------------------------
+
+# Over TLS on this Mac's loopback, which is the simulator's, with a certificate
+# whose authority the simulator is told to trust. Only when nobody is there: an
+# origin on loopback would say nothing of a change of network.
+own_origin=""
+has_origin() { jq -e 'has("origin")' <<<"$settings" >/dev/null; }
+if [ "$on" = simulator ] && [ -n "$unattended" ] && ! has_origin; then
+  cat >"$work/openssl.cnf" <<'CNF'
+[req]
+distinguished_name = name
+[name]
+[authority]
+basicConstraints = critical, CA:true
+keyUsage = critical, keyCertSign
+subjectKeyIdentifier = hash
+[server]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = IP:127.0.0.1
+CNF
+  # Chained, because `set -e` does nothing on the left of `||`. The authority's
+  # key goes last: nothing else is signed with it.
+  (
+    cd "$work" \
+      && openssl req -x509 -config openssl.cnf -extensions authority -newkey rsa:2048 -nodes -sha256 \
+        -days 2 -subj "/CN=euripos verify" -keyout authority.key -out authority.pem \
+      && openssl req -new -config openssl.cnf -newkey rsa:2048 -nodes -sha256 \
+        -subj "/CN=127.0.0.1" -keyout server.key -out server.csr \
+      && openssl x509 -req -in server.csr -CA authority.pem -CAkey authority.key -set_serial "$(date +%s)" \
+        -sha256 -days 2 -extfile openssl.cnf -extensions server -out server.pem \
+      && rm authority.key
+  ) 2>"$work/openssl.log" || die "no certificate for the origin: $(cat "$work/openssl.log")"
+  xcrun simctl keychain "$udid" add-root-cert "$work/authority.pem"
+  rm -f "$work/origin.port"
+  mkfifo "$work/origin.port"
+  python3 -I - "$work/server.pem" "$work/server.key" >"$work/origin.port" 2>"$work/origin.log" <<'PY' &
+import http.server, ssl, sys
+
+class Ok(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ok)
+tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls.load_cert_chain(sys.argv[1], sys.argv[2])
+# The handshake is the connection's thread's, not the accepting one's.
+server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+print(server.server_address[1], flush=True)
+server.serve_forever()
+PY
+  server=$!
+  read -r port <"$work/origin.port" || die "the origin did not start: $(cat "$work/origin.log")"
+  set_json --arg origin "https://127.0.0.1:$port/" '.origin = $origin'
+  own_origin=1
+fi
+
+# --- What the suite asks of a person ------------------------------------------
+
+# takes SCENARIO: whether `act` takes every step of it, with nobody there.
+takes() {
+  [ "$on" != iphone ] || return 1
+  case "$1" in
+    suspend-resume) return 0 ;;
+    # In a subshell, which only asks: what it remembers is forgotten.
+    proxy) (borrow_proxies) ;;
+    network-change) can_move && has_origin ;;
+    *) return 1 ;;
+  esac
+}
+
+# act INSTRUCTION: takes the step, or fails when it is a person's.
+act() {
+  local address
+  [ "$on" != iphone ] || return 1
+  case "$1" in
+    "Move the device to another network"*)
+      if [ -n "$wifi_off" ]; then
+        network_setup -setairportpower "$wifi" on && wifi_off=""
+      else
+        can_move && network_setup -setairportpower "$wifi" off && wifi_off=1
+      fi
+      ;;
+    "Suspend the device"*)
+      # Someone at the Mac can put it to sleep, which is the real thing.
+      [ "$on" = simulator ] || [ -n "$unattended" ] || return 1
+      # After the suite has begun to look at the clock.
+      sleep 1 && kill -STOP "$pid" && sleep 8 && kill -CONT "$pid"
+      ;;
+    # A simulator uses the Mac's proxies.
+    "Set the device's HTTP proxy to "*)
+      address="${1#*proxy to }"
+      borrow_proxies && network_setup -setwebproxy "$proxied" "${address%%,*}" "${address##* }"
+      ;;
+    "Set the device's proxy configuration URL (PAC) to "*)
+      borrow_proxies && network_setup -setautoproxyurl "$proxied" "${1##* }"
+      ;;
+    "Take the suite's proxy "*) proxies_off ;;
+    *) return 1 ;;
+  esac >&2
+}
+
+# --- Run ----------------------------------------------------------------------
+
+failed=0
+
+# run SCENARIO [unattended]: runs it in a new process of the app and collects its
+# report as SCENARIO.json and what the app printed as SCENARIO.log.
+run() {
+  local report="$out/$1.json" log="$out/$1.log" line reported="" required='[]' check
+  echo "== $1${2:+ ($2)}" >&2
+  rm -f "$report" "$log" "$work/console"
+  mkfifo "$work/console"
+  (
+    launch EURIPOS_VERIFY_SCENARIO="$1" EURIPOS_VERIFY_SETTINGS="$settings" \
+      ${2:+EURIPOS_VERIFY_UNATTENDED=1}
+  ) >"$work/console" 2>&1 </dev/null &
+  console=$!
+  exec 3<"$work/console"
+  pid=""
+  # No step is silent for longer than its timeout and a few requests.
+  while [ -z "$reported" ] && IFS= read -r -t $((step_timeout + 180)) line <&3; do
+    line="${line%$'\r'}"
+    printf '%s\n' "$line" >>"$log"
+    case "$line" in
+      "PID: "*) pid="${line#PID: }" ;;
+      "ACTION: "*)
+        if act "${line#ACTION: }"; then echo "DONE: ${line#ACTION: }" >&2; else echo "$line. Waiting..." >&2; fi
+        ;;
+      "REPORT: "*) reported="${line#REPORT: }" ;;
+    esac
+  done
+  if [ -z "$reported" ]; then
+    echo "error: $1: the app ended, or went silent, without a report; the end of $log:" >&2
+    tail -n 40 "$log" >&2 || true
+    failed=1
+  fi
+  exec 3<&-
+  # The app ends by itself, but what attached to it may not.
+  kill "$console" 2>/dev/null || true
+  wait "$console" 2>/dev/null || true
+  console=""
+  [ -n "$reported" ] || return 0
+  if [ "$on" = iphone ]; then
+    xcrun devicectl device copy from --device "$udid" --domain-type appDataContainer \
+      --domain-identifier "$bundle" --source "Library/Application Support/$bundle/report.json" \
+      --destination "$report" >&2
+  else
+    cp "$reported" "$report"
+  fi
+  jq -r '.error // empty, (.checks[] | "\(.outcome)\t\(.name): \(.detail) \(.timings_ms | if . == {} then "" else tostring end)")' "$report"
+  jq -e '.outcome != "failed"' "$report" >/dev/null || failed=1
+  # What this script provides for is not to be skipped.
+  if [ -n "$unattended" ] && [ -z "${2:-}" ]; then
+    required="$(jq -c '[.checks[].name]' "$report")"
+  elif [ -n "$own_origin" ]; then
+    required='["trusted-certificate"]'
+  fi
+  while IFS= read -r check; do
+    echo "error: $check was skipped" >&2
+    failed=1
+  done < <(jq -r --argjson required "$required" \
+    '.checks[] | select(.outcome == "skipped") | .name | select(. as $name | $required | index($name))' "$report")
+}
+
+if [ -z "$unattended" ] || takes "$scenario"; then
+  run "$scenario"
+else
+  run "$scenario" unattended
+  if [ "$scenario" = all ]; then
+    for scenario in network-change suspend-resume proxy; do
+      if takes "$scenario"; then
+        run "$scenario"
+      else
+        echo "== $scenario: its steps stay skipped, this script cannot take them here" >&2
+      fi
+    done
+  fi
+fi
+echo "reports: $out" >&2
+exit "$failed"
