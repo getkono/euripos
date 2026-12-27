@@ -167,7 +167,7 @@ The confirmation delay stays at 550 ms. Without it a moment in which the platfor
 
 A change also evicts connections that did not depend on the default route, such as one to a printer on the local network, which costs a new handshake.
 
-Coverage gaps: the tests that change a real route run on Linux only. On Windows, Apple and Android the pool's part is the same code, and what the platform reports is each monitor's section and the device checks (#51, #55, #58). On Apple, two networks alike in every part of the key are one network to the pool.
+Coverage gaps: the tests that change a real route run on Linux only. On Windows, Apple and Android the pool's part is the same code, and what the platform reports is each monitor's section and the device checks (#218, #55, #58). On Apple, two networks alike in every part of the key are one network to the pool.
 
 ### Validated by
 

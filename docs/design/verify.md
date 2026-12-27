@@ -55,7 +55,7 @@ The proxy checks ask for a host under `.invalid`, which only the proxy answers f
 
 `pac-script` passes only when `/proxy.pac` was fetched from the fault server during the check: Windows reports `Automatic` and uses the fixed proxy when automatic detection is on and finds nothing. A request that went through the proxy without a fetch skips the check. The system may also have cached the script in an earlier run on the same `proxy_port`, which looks the same to the suite, so it is not a failure; configuring the device for another port rules the cache out. Without `proxy_port` each check has a port of its own, and so a script URL that is almost always new.
 
-`metering` and `proxy` take one change as proof, on any network. `windows-settings` also asks for the way back, and fails when the network changed meanwhile, because on Windows a setting and a network change reach the monitor by different signals. `wpad` needs the network to serve only the script's URL, by DHCP option 252: the script and its proxy are the fault server on `proxy_port`. It requires the `proxy` fact to be `Automatic` on both networks, so a script or a proxy left in the device's own settings, which the second network would not end, cannot pass for a discovered one. Direct means that the fault server saw a request in origin form.
+`metering` and `proxy` take one change as proof, on any network. `windows-settings` also asks for the way back, and fails when the network changed meanwhile, because on Windows a setting and a network change reach the monitor by different signals. `wpad` needs the network to serve only the script's URL, by DHCP option 252: the script and its proxy are the fault server on `proxy_port`. It requires the `proxy` fact to be `Automatic` on both networks, so a script or a proxy left in the device's own settings, which the second network would not end, cannot pass for a discovered one. Direct means that the fault server saw a request in origin form and that no connection was made for a name under `.invalid`, which a proxy that loopback bypasses would have answered for.
 
 The origin has answered when its status is a success (2xx), so an error from something in front of it fails the check. A captive portal that answers 200 in place of an `http` origin passes; an `https` origin rules that out.
 
@@ -210,6 +210,7 @@ What a person does on a Windows 11 laptop with Wi-Fi (#218) to close the gaps of
 |---|---|
 | On Wi-Fi | `mise run verify facts --unattended --expect interface=Wifi --out wifi.json` |
 | On a built-in modem, or a USB-tethered phone, with Wi-Fi off | `mise run verify facts --unattended --expect interface=Cellular --out cellular.json` |
+| A move to another network | `mise run verify network-change --origin https://example.com/ --out change.json` |
 | Settings, on Wi-Fi | `mise run verify windows-settings --out settings.json` |
 | WPAD, with a second network at hand | `mise run verify wpad --proxy-port 18080 --step-timeout 300 --out wpad.json` |
 | Requests through a proxy and a PAC script set in Settings | `mise run verify proxy --out proxy.json` |
