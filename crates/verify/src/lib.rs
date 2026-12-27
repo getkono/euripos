@@ -37,8 +37,10 @@ pub fn scenario_names() -> Vec<&'static str> {
 /// Runs `scenario`, or every scenario for [`ALL`], and reports each check.
 ///
 /// `announce` is given each instruction for the person or driver at the
-/// device, on the calling thread; the suite then waits for its effect.
-/// Without it, each check that needs someone is skipped.
+/// device, on the calling thread; the suite then waits for its effect. It
+/// must return promptly, without waiting for the person to act or to dismiss
+/// a dialog: a call that blocks for seconds can pass for a suspend. Without
+/// it, each check that needs someone is skipped.
 ///
 /// Blocks until the scenario ends. A run that cannot start (an unknown
 /// scenario, invalid settings, a call from inside a tokio runtime) is a
@@ -215,5 +217,23 @@ mod tests {
         let told = told.into_inner();
         assert_eq!(told.len(), 1);
         assert!(told[0].contains("Suspend"), "{told:?}");
+    }
+
+    /// A process frozen before the call that gives the instruction returns.
+    ///
+    /// The sleep is an exception to CONTRIBUTING.md, "Tests": the absence is
+    /// the input, so it must last as long as counts as a suspend.
+    #[test]
+    fn a_suspend_right_after_the_instruction_is_seen() {
+        let settings = Settings {
+            step_timeout_secs: 0,
+            ..Settings::default()
+        };
+        let announce = |_: &str| std::thread::sleep(std::time::Duration::from_secs(5));
+        let report = run("suspend-resume", &settings, Some(&announce));
+        // iOS skips the check without an origin.
+        if std::env::consts::OS != "ios" {
+            assert_eq!(report.outcome, Outcome::Passed, "{}", report.to_json());
+        }
     }
 }

@@ -177,7 +177,7 @@ Every knob is API surface to keep and a default a caller may get wrong. Scope Pr
 | `connect_timeout` | reqwest has no default and no separate connect bound; hangs on dead paths ([discussion #1776](https://github.com/seanmonstar/reqwest/discussions/1776)) |
 | `tls_timeout` | A TLS handshake stalled by a middlebox outlives the connect bound; it is reported as its own `TimeoutKind::Tls` |
 | `total_timeout` | The caller's own deadline for one request; the only bound on a slow but live transfer |
-| `read_stall_timeout` | reqwest has no low-speed/stall timeout ([discussion #1776](https://github.com/seanmonstar/reqwest/discussions/1776)); transfers hang after a network switch ([#1775](https://github.com/seanmonstar/reqwest/discussions/1775)) |
+| `read_stall_timeout` | reqwest has no low-speed/stall timeout ([discussion #1776](https://github.com/seanmonstar/reqwest/discussions/1776)); transfers hang after a network switch ([#1775](https://github.com/seanmonstar/reqwest/discussions/1775)). It bounds lack of progress, so a slow but live transfer raises only `total_timeout` |
 
 The reqwest-parity features (#8) add the knobs whose right value only the caller knows, each designed in [parity.md](parity.md):
 
