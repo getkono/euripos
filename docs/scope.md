@@ -23,7 +23,7 @@ CI does not test every floor:
 | iOS 17 | An iOS 18 simulator | No hosted runner has an iOS 17 simulator. `apple:floor` checks only the version the binaries name |
 | macOS 14 | macOS 15 | GitHub no longer hosts macOS 14. `apple:floor` checks only the version the binary names |
 | Windows 10 22H2 | Windows Server 2025 (x86_64), Windows 11 (aarch64) | No hosted runner has Windows 10 |
-| Android API 29 | None | The `android` job starts an API 29 emulator but runs no test on it (#182); the test app is #133 |
+| Android API 29 | An API 29 emulator (x86_64) | The test binaries run outside any app, where the platform verifier and the network callback are unavailable; the test app is #133 |
 
 No check finds a linked Apple or Windows API that is newer than the floor: the runners' systems have it, so the tests pass.
 
