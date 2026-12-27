@@ -1,1 +1,6 @@
 /target
+# What Xcode keeps of a user beside the project of the verification app.
+/apps/apple/EuriposVerify.xcodeproj/project.xcworkspace/
+/apps/apple/EuriposVerify.xcodeproj/xcuserdata/
+# Settings of one machine, such as EURIPOS_APPLE_TEAM.
+/mise.local.toml

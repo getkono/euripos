@@ -104,6 +104,68 @@ One call leaves the apps a background thread and a text view to write. A handle 
 
 `ffi::tests::a_scenario_runs_through_the_c_entry_point`. The JNI entry point is compiled by the `android` CI job and first runs in the app (#133).
 
+## Apple app
+
+### Problem
+
+iOS runs no command-line program, and what an app gets from the system (its bundle, its lifecycle, its settings) is not what a test binary started by `simctl spawn` gets. The checks must run in an app on an iPhone, on a simulator and on a Mac, by one command that also works over SSH (#134).
+
+### Constraints
+
+- The app holds no test logic (CONTRIBUTING.md, "Code layout"). iOS tells only an app its version and model.
+- CI has no iPhone, no signing team and nobody at the device; the team is never committed.
+- Nothing puts a changed setting back but whoever changed it.
+
+### Alternatives
+
+For how the script talks to the app:
+1. Variables in the environment, and lines on standard output.
+2. Launch arguments. AppKit opens one that is no option as a file, and reads an option's value as a property list, which `{}` is.
+3. A UI test, which taps the app's button.
+
+For the Xcode project:
+1. One target for both systems, written by hand and committed.
+2. A generator such as XcodeGen.
+
+For the steps of a run with nobody there:
+1. Skip them all.
+2. Run every scenario with them skipped, then run again each scenario whose steps the script takes itself.
+
+For the `https` origin a simulator needs:
+1. A server the script starts on the Mac's loopback, with an authority the simulator is told to trust.
+2. A public host.
+
+### Choice
+
+Option 1, option 1, option 2 and option 1.
+
+`apps/apple` is one Swift file and one project. The app shows the scenario, the settings and a button, or starts at once when `EURIPOS_VERIFY_SCENARIO` is set; it adds `os_version` and `device` on iOS, shows and prints each instruction, and writes the report to `Library/Application Support/org.getkono.euripos.verify/report.json`. The project takes the suite's archive as the build setting `EURIPOS_VERIFY_LIB` and names the frameworks a static archive cannot. The deployment targets are iOS 17 and macOS 14.
+
+`scripts/verify-apple`, run as `mise run verify:ios` and `mise run verify:macos`, builds both, installs and launches the app (`devicectl` for an iPhone, `simctl` for a simulator, directly on a Mac), and collects one report per run. It takes these steps itself and prints the others for the person:
+
+| Step | iPhone | Simulator | Mac |
+|---|---|---|---|
+| HTTP proxy and PAC script | Person | `networksetup` on the Mac, whose proxies a simulator uses | `networksetup` |
+| Another network | Person | Person | `networksetup` turns Wi-Fi off, then on, when it is in use and another network can take over |
+| Suspend | Person | `SIGSTOP` for 8 s | Person; `SIGSTOP` with `--unattended` |
+| Metering, Low Data Mode | Person | Person | Person |
+
+It leaves the proxy steps to the person when a proxy is in use, whose password it could not put back, or when traffic leaves through no network service of the Mac's, as with some VPNs. It puts back what it changed when it ends. With `--unattended`, steps it cannot take on this Mac stay skipped, and a check in a scenario whose steps it takes fails the run when it is skipped. The authority a simulator is told to trust is deleted from the Mac once it has signed the origin's certificate, and expires in two days.
+
+### Rationale
+
+Each launcher passes on the environment and standard output, so one protocol serves all three. A UI test needs a second target and a signed runner on the iPhone, and gives the script no way to answer a step. A generator is one more tool to install on the Mac for a project of one file.
+
+Skipping every step would leave the proxy and the suspend, which the script can take, unchecked in CI. The suite takes one answer to whether someone is there, for a whole run, so they need runs of their own.
+
+A frozen process is not a sleeping device: `SIGSTOP` closes no socket and stops no radio. It shows that the scenario works in the app, not that iOS lets a connection survive.
+
+### Validated by
+
+CI's `verify-apple` job: `verify:ios --simulator --unattended`, `verify:macos --unattended`, and a broken check that fails the command. The reports are artifacts.
+
+Coverage gaps, left to the session of #139, which has the hardware and a person: a run started from the app's own fields and button; a run without `--unattended` on a Mac or a simulator, with the steps printed for the person; `verify:ios` on an iPhone, with its signing, `devicectl` and prompts; the Wi-Fi step on a Mac, as hosted runners have no Wi-Fi; any run over SSH. On an iPhone the proxy is set in Settings, which puts the app in the background: iOS may suspend it, and the suite's server with it, until the person returns.
+
 ## Runner
 
 ### Problem

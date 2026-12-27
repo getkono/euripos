@@ -30,10 +30,18 @@ mise is the task interface. CI runs these same tasks, so a green `mise run check
 | `mise run commits:check [base]` | Conventional Commits on the branch since `base` |
 | `mise run netlab [options]` | Compares two revisions, `v0.1.0` and `HEAD` by default, over emulated paths on a quiet Linux machine, and writes the results file an `evidence-gated` issue cites ([docs/design/netlab.md](docs/design/netlab.md), "Running a batch") |
 | `mise run verify [scenario] [options]` | The device verification suite on this Linux or Windows machine ([docs/design/verify.md](docs/design/verify.md)) |
+| `mise run verify:ios [scenario] [options]` | The same suite in the app of `apps/apple`, on the connected iPhone, or with `--simulator` on a simulator |
+| `mise run verify:macos [scenario] [options]` | The same app on this Mac |
 | `mise run verify:selftest` | Proves that a broken check fails the verification report |
 | `mise run netlab:smoke` | A short netlab batch on any Linux machine, to test the harness; its result is not citable |
 
 `test:ios-sim` and `test:android` run the test binaries on a simulator or an emulator; CI uses them, and they work locally with Xcode or with an Android NDK and a device on adb.
+
+`verify:ios` and `verify:macos` need a Mac with Xcode 16 or later, `jq`, and `rustup target add` for `aarch64-apple-ios` or, with `--simulator`, `aarch64-apple-ios-sim`; `scripts/verify-apple --help` lists the options. Both are meant to run over SSH too, `verify:macos` while the same user is logged in at the Mac; neither has yet (#139). An iPhone needs:
+
+- Developer Mode on, and the iPhone paired with the Mac (Xcode does both on first connection).
+- `EURIPOS_APPLE_TEAM`, the identifier of the team that signs the app, in the environment or in an uncommitted `mise.local.toml`, and that team's account in Xcode's settings.
+- Over SSH, `security unlock-keychain` first, or signing fails.
 
 `android:dex` compiles the Android monitor's Java (`crates/euripos/src/platform/android/NetworkMonitor.java`) into the `monitor.dex` beside it, which the library embeds. It needs `ANDROID_HOME` with the platform and build-tools that `mise.toml` pins, and the JDK it pins. Commit the dex with the Java that produced it; CI's `android` job rebuilds it and fails when they differ.
 
