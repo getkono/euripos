@@ -66,7 +66,8 @@ pub use body::Body;
 pub use client::{Client, ClientBuilder};
 pub use error::{Error, ErrorKind, TimeoutKind};
 pub use facts::{
-    Constraint, InterfaceKind, IpAvailability, Metering, NetworkFacts, NetworkId, ProxyConfig,
+    Constraint, CostClass, InterfaceKind, IpAvailability, Metering, NetworkFacts, NetworkId,
+    ProxyConfig,
 };
 pub use monitor::NetworkFactsWatcher;
 pub use multipart::{Form, Part};

@@ -142,6 +142,49 @@ A caller deciding whether to transfer needs only the latest facts, so nothing is
 
 `facts::tests::unknown_facts_report_unknown_rather_than_a_likely_value`; in `monitor::tests`, `a_watcher_waits_for_the_first_reading_and_then_reports_each_change`, `a_watcher_reports_a_first_reading_that_knows_nothing`, `a_watcher_leaves_out_readings_whose_facts_are_the_same`, `a_slow_or_late_watcher_gets_the_latest_facts`, `a_dropped_watcher_leaves_the_monitor_and_other_watchers_as_they_were`, `a_watcher_ends_with_the_monitor_after_one_answer` and `a_watcher_needs_no_runtime`; `crates/euripos/tests/network_facts.rs`, `a_watcher_starts_with_the_facts_as_they_are`; `mise run api:cfg` shows the facts are the same on every platform.
 
+## Cost class
+
+### Problem
+
+A caller that adapts to cost has to fold `metering()` and `constraint()` into one answer, and each will treat `Unknown`, `TemporarilyUnmetered` and `UltraConstrained` in its own way. The likely mistake is to read `Unknown` as free.
+
+### Constraints
+
+- Principle 4: unknown metering is never reported as unmetered.
+- Linux never reports a constraint, so an unknown constraint must not hide a metering that is known.
+- It states what the platform reports and chooses no behaviour for the caller; the two facts stay readable.
+
+### Alternatives
+
+1. `NetworkFacts::cost_class() -> CostClass`, computed from the two facts each time it is read.
+2. The same, stored in `NetworkFacts` as a fact of its own.
+3. A `bool`, such as `is_expensive()`.
+4. No API: the documentation tells callers how to combine the two.
+5. A class that also counts a path that keeps resetting or stalling.
+
+### Choice
+
+Option 1: `CostClass { Unmetered, Metered, Constrained, Unknown }`, `#[non_exhaustive]`. The first row that matches decides:
+
+| `constraint()` | `metering()` | `cost_class()` |
+|---|---|---|
+| `Constrained`, `UltraConstrained` | any | `Constrained` |
+| `Unconstrained`, `Unknown` | `Metered` | `Metered` |
+| `Unconstrained`, `Unknown` | `Unmetered`, `TemporarilyUnmetered` | `Unmetered` |
+| `Unconstrained`, `Unknown` | `Unknown` | `Unknown` |
+
+The class cannot change unless one of the two facts does, so `watch_network_facts` reports a change of it as a change of the facts. The reverse does not hold: a caller that acts only on the class compares it with the last one.
+
+### Rationale
+
+This is in scope as a reading of facts, not policy: it holds no threshold or preference, and what to do on each class stays with the caller. A constraint decides first because it is a request to use less whatever the traffic costs. An unknown constraint leaves the class to the metering: reporting `Unknown` there would leave Linux without a known class even where NetworkManager reports the metering, and `constraint()` still says it is unknown.
+
+Computing it (option 2) leaves no second copy that could disagree with the facts. A `bool` (option 3) has no place for unknown. Documentation alone (option 4) leaves each caller to repeat the mistake. Resets and stalls (option 5) are measured by the client rather than reported by the platform, and change on their own schedule; they are the estimator's (#21) and stay separate, since a path can be free and bad. The enum has no order, because `Unknown` has no place in one.
+
+### Validated by
+
+`facts::tests::every_metering_and_constraint_has_its_cost_class` checks all sixteen pairs, and the match in `cost_class` names every variant, so a new one does not compile until it is given a class. `unknown_facts_report_unknown_rather_than_a_likely_value` covers a network nothing is known about.
+
 ## Lifecycle
 
 ### Problem

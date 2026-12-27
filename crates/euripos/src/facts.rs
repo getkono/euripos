@@ -68,6 +68,33 @@ impl NetworkFacts {
         self.constraint
     }
 
+    /// [`metering`](Self::metering) and [`constraint`](Self::constraint) read
+    /// as one answer: how careful to be with traffic on this network.
+    ///
+    /// It depends on those two facts alone, so it never changes while they
+    /// stay the same. The first row that matches decides:
+    ///
+    /// | `constraint()` | `metering()` | `cost_class()` |
+    /// |---|---|---|
+    /// | `Constrained`, `UltraConstrained` | any | [`Constrained`](CostClass::Constrained) |
+    /// | `Unconstrained`, `Unknown` | `Metered` | [`Metered`](CostClass::Metered) |
+    /// | `Unconstrained`, `Unknown` | `Unmetered`, `TemporarilyUnmetered` | [`Unmetered`](CostClass::Unmetered) |
+    /// | `Unconstrained`, `Unknown` | `Unknown` | [`Unknown`](CostClass::Unknown) |
+    ///
+    /// Read the two facts themselves to tell apart what a class joins, such
+    /// as a low data mode from a satellite link.
+    #[must_use]
+    pub fn cost_class(&self) -> CostClass {
+        match (self.constraint, self.metering) {
+            (Constraint::Constrained | Constraint::UltraConstrained, _) => CostClass::Constrained,
+            (Constraint::Unconstrained | Constraint::Unknown, metering) => match metering {
+                Metering::Metered => CostClass::Metered,
+                Metering::Unmetered | Metering::TemporarilyUnmetered => CostClass::Unmetered,
+                Metering::Unknown => CostClass::Unknown,
+            },
+        }
+    }
+
     /// Whether the platform routes IPv4 to the internet.
     #[must_use]
     pub fn ipv4(&self) -> IpAvailability {
@@ -164,6 +191,24 @@ pub enum Constraint {
     Unknown,
 }
 
+/// How careful to be with traffic on a network, derived from its [`Metering`]
+/// and [`Constraint`] by [`NetworkFacts::cost_class`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CostClass {
+    /// Traffic is not metered, at least for now, and no limit is known to be
+    /// asked for. A platform that does not report limits gives this class
+    /// too; [`NetworkFacts::constraint`] is then [`Constraint::Unknown`].
+    Unmetered,
+    /// Traffic is metered, and no limit is known to be asked for.
+    Metered,
+    /// Apps are asked to limit their traffic, whether or not it is metered.
+    Constrained,
+    /// The platform does not say whether traffic is metered, and no limit is
+    /// known to be asked for. Traffic may cost the user money.
+    Unknown,
+}
+
 /// Whether the platform routes one IP version to the internet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -196,7 +241,8 @@ mod tests {
     use std::hash::{DefaultHasher, Hash, Hasher};
 
     use super::{
-        Constraint, InterfaceKind, IpAvailability, Metering, NetworkFacts, NetworkId, ProxyConfig,
+        Constraint, CostClass, InterfaceKind, IpAvailability, Metering, NetworkFacts, NetworkId,
+        ProxyConfig,
     };
 
     #[test]
@@ -206,9 +252,44 @@ mod tests {
         assert_eq!(facts.interface(), InterfaceKind::Unknown);
         assert_eq!(facts.metering(), Metering::Unknown);
         assert_eq!(facts.constraint(), Constraint::Unknown);
+        assert_eq!(facts.cost_class(), CostClass::Unknown);
         assert_eq!(facts.ipv4(), IpAvailability::Unknown);
         assert_eq!(facts.ipv6(), IpAvailability::Unknown);
         assert_eq!(facts.proxy(), ProxyConfig::Unknown);
+    }
+
+    #[test]
+    fn every_metering_and_constraint_has_its_cost_class() {
+        use CostClass as Class;
+        // The class under each metering, in the order of `meterings`.
+        let meterings = [
+            Metering::Unmetered,
+            Metering::TemporarilyUnmetered,
+            Metering::Metered,
+            Metering::Unknown,
+        ];
+        let by_metering = [
+            Class::Unmetered,
+            Class::Unmetered,
+            Class::Metered,
+            Class::Unknown,
+        ];
+        let table = [
+            (Constraint::Unconstrained, by_metering),
+            (Constraint::Unknown, by_metering),
+            (Constraint::Constrained, [Class::Constrained; 4]),
+            (Constraint::UltraConstrained, [Class::Constrained; 4]),
+        ];
+        for (constraint, classes) in table {
+            for (metering, class) in meterings.into_iter().zip(classes) {
+                let facts = NetworkFacts {
+                    metering,
+                    constraint,
+                    ..NetworkFacts::UNKNOWN
+                };
+                assert_eq!(facts.cost_class(), class, "{metering:?}, {constraint:?}");
+            }
+        }
     }
 
     #[test]

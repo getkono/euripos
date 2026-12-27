@@ -23,6 +23,29 @@ impl core::marker::Unpin for euripos::Constraint
 impl core::marker::UnsafeUnpin for euripos::Constraint
 impl core::panic::unwind_safe::RefUnwindSafe for euripos::Constraint
 impl core::panic::unwind_safe::UnwindSafe for euripos::Constraint
+#[non_exhaustive] pub enum euripos::CostClass
+pub euripos::CostClass::Constrained
+pub euripos::CostClass::Metered
+pub euripos::CostClass::Unknown
+pub euripos::CostClass::Unmetered
+impl core::clone::Clone for euripos::CostClass
+pub fn euripos::CostClass::clone(&self) -> Self
+impl core::cmp::Eq for euripos::CostClass
+impl core::cmp::PartialEq for euripos::CostClass
+pub fn euripos::CostClass::eq(&self, &Self) -> bool
+impl core::fmt::Debug for euripos::CostClass
+pub fn euripos::CostClass::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for euripos::CostClass
+pub fn euripos::CostClass::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for euripos::CostClass
+impl core::marker::StructuralPartialEq for euripos::CostClass
+impl core::marker::Freeze for euripos::CostClass
+impl core::marker::Send for euripos::CostClass
+impl core::marker::Sync for euripos::CostClass
+impl core::marker::Unpin for euripos::CostClass
+impl core::marker::UnsafeUnpin for euripos::CostClass
+impl core::panic::unwind_safe::RefUnwindSafe for euripos::CostClass
+impl core::panic::unwind_safe::UnwindSafe for euripos::CostClass
 #[non_exhaustive] pub enum euripos::ErrorKind
 pub euripos::ErrorKind::Body
 pub euripos::ErrorKind::Cancelled
@@ -345,6 +368,7 @@ impl core::panic::unwind_safe::UnwindSafe for euripos::Identity
 pub struct euripos::NetworkFacts
 impl euripos::NetworkFacts
 pub fn euripos::NetworkFacts::constraint(&self) -> euripos::Constraint
+pub fn euripos::NetworkFacts::cost_class(&self) -> euripos::CostClass
 pub fn euripos::NetworkFacts::interface(&self) -> euripos::InterfaceKind
 pub fn euripos::NetworkFacts::ipv4(&self) -> euripos::IpAvailability
 pub fn euripos::NetworkFacts::ipv6(&self) -> euripos::IpAvailability
