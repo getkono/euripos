@@ -149,7 +149,7 @@ Option 1 in each. `monitor::Stay` is part of the pool key (`pool::Dst`). The pro
 
 When the monitor publishes that a known network was replaced or lost, the stay ends:
 
-- No later request finds the connections made during it. Idle ones are closed by the task that closes them at their idle timeout.
+- No later request finds the connections made during it, one sent as soon as a caller reads the new facts included: the stay ends before they can be read. Idle ones are closed by the task that closes them at their idle timeout.
 - A request that has no connection yet stops connecting and starts again on the current network, with the proxy asked for again. None of it was sent.
 - A request in flight keeps its connection while it progresses, as the read stall defines progress. After 3 s without any (`GRACE` in `crates/euripos/src/pool.rs`), or a shorter read-stall timeout, it fails as `ErrorKind::NetworkChanged`. So does one whose connection breaks after the change; a malformed response is still `ErrorKind::Protocol`. The connection closes when the request ends.
 
@@ -171,7 +171,7 @@ Coverage gaps: the tests that change a real route run on Linux only. On Windows,
 
 ### Validated by
 
-`crates/euripos/tests/network_change.rs`, in a network namespace with two uplinks to a server in another: `requests_leave_the_connections_of_a_network_the_device_left` (one connection idle and one with a request in flight; the request fails as `NetworkChanged` and the next one is answered over the second uplink, with every timeout longer than the test's bound), and `a_request_still_connecting_moves_to_the_new_network`. `monitor::tests::a_stay_ends_when_its_network_is_left_and_not_otherwise`. `pool::tests::idle_connections_close_when_their_network_is_left`, `an_idle_connection_closes_when_its_network_is_left_at_once`, `a_request_for_a_network_that_was_left_comes_back_unsent`, `only_a_connection_that_leaves_the_host_belongs_to_a_network`, `an_exchange_fails_a_grace_period_after_its_network_is_left` and `a_connection_that_breaks_once_its_network_is_left_failed_for_that`.
+`crates/euripos/tests/network_change.rs`, in a network namespace with two uplinks to a server in another: `requests_leave_the_connections_of_a_network_the_device_left` (one connection idle and one with a request in flight; the request fails as `NetworkChanged` and the next one is answered over the second uplink, with every timeout longer than the test's bound), and `a_request_still_connecting_moves_to_the_new_network`. `monitor::tests::a_stay_ends_when_its_network_is_left_and_not_otherwise` and `a_stay_is_over_before_a_watcher_is_told_of_the_change`. `pool::tests::idle_connections_close_when_their_network_is_left`, `an_idle_connection_closes_when_its_network_is_left_at_once`, `a_request_for_a_network_that_was_left_comes_back_unsent`, `only_a_connection_that_leaves_the_host_belongs_to_a_network`, `an_exchange_fails_a_grace_period_after_its_network_is_left` and `a_connection_that_breaks_once_its_network_is_left_failed_for_that`.
 
 ## Linux monitor
 

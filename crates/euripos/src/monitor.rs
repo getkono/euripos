@@ -173,16 +173,22 @@ impl Hash for Stay {
     }
 }
 
-/// Publishes `reading`, then ends the stay if it leaves the network published
-/// before it: whoever sees the stay end reads the facts that ended it.
+/// Publishes `reading`, and ends the stay if it leaves the network published
+/// before it.
+///
+/// The stay ends while the facts are locked, so both orders hold: whoever
+/// reads the new facts finds the stay over, and whoever sees the stay end
+/// reads the facts that ended it.
 fn publish(facts: &watch::Sender<Reading>, stay: &watch::Sender<u64>, reading: Reading) {
-    let before = facts.send_replace(reading);
-    let event = NetworkEvent::between(&before, &facts.borrow());
-    if before.facts.network.is_some()
-        && matches!(event, Some(NetworkEvent::Changed(_) | NetworkEvent::Lost))
-    {
-        stay.send_modify(|number| *number += 1);
-    }
+    facts.send_modify(|published| {
+        let before = std::mem::replace(published, reading);
+        let event = NetworkEvent::between(&before, published);
+        if before.facts.network.is_some()
+            && matches!(event, Some(NetworkEvent::Changed(_) | NetworkEvent::Lost))
+        {
+            stay.send_modify(|number| *number += 1);
+        }
+    });
 }
 
 /// The process-wide network monitor.
@@ -495,7 +501,10 @@ async fn absorb_until<S: Source>(source: &mut S, at: Instant) {
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::future::Future;
+    use std::pin::pin;
     use std::rc::Rc;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
     use std::time::Duration;
 
     use tokio::sync::mpsc;
@@ -553,6 +562,41 @@ mod tests {
             biased;
             value = future => Some(value),
             () = std::future::ready(()) => None,
+        }
+    }
+
+    /// A waker that calls a function, on the thread that wakes it.
+    struct OnWake<F>(F);
+
+    impl<F: Fn() + Send + Sync + 'static> OnWake<F> {
+        fn waker(call: F) -> Waker {
+            Waker::from(Arc::new(Self(call)))
+        }
+    }
+
+    impl<F: Fn() + Send + Sync + 'static> Wake for OnWake<F> {
+        fn wake(self: Arc<Self>) {
+            (self.0)();
+        }
+    }
+
+    // No tokio runtime here: whatever polls the future is told to poll again.
+    #[test]
+    fn a_watcher_needs_no_runtime() {
+        let (tx, rx) = tokio::sync::watch::channel(Reading::UNKNOWN);
+        let mut watcher = monitor(rx).watcher();
+        for reading in [on(1), on(2)] {
+            let (wake, woken) = std::sync::mpsc::channel();
+            let waker = OnWake::waker(move || wake.send(()).unwrap());
+            let mut cx = Context::from_waker(&waker);
+            let mut next = pin!(watcher.next());
+            assert_eq!(next.as_mut().poll(&mut cx), Poll::Pending);
+            tx.send_replace(reading.clone());
+            assert_eq!(woken.try_recv(), Ok(()));
+            assert_eq!(
+                next.as_mut().poll(&mut cx),
+                Poll::Ready(Some(reading.facts))
+            );
         }
     }
 
@@ -668,6 +712,26 @@ mod tests {
         publish(&facts, &number, on(2));
         assert!(!none.is_over(), "there was no network to leave");
         assert_ne!(Stay::current(&now), second, "a return is another stay");
+    }
+
+    // A request sent on the news of a change must not find a connection of
+    // the network just left.
+    #[test]
+    fn a_stay_is_over_before_a_watcher_is_told_of_the_change() {
+        let (facts, seen) = tokio::sync::watch::channel(on(1));
+        let (number, now) = tokio::sync::watch::channel(0);
+        let mut watcher = super::NetworkFactsWatcher::new(seen);
+        for reading in [on(2), lost()] {
+            let stay = Stay::current(&now);
+            let (wake, over_when_woken) = std::sync::mpsc::channel();
+            let waker = OnWake::waker(move || wake.send(stay.is_over()).unwrap());
+            let mut next = pin!(watcher.next());
+            let polled = next.as_mut().poll(&mut Context::from_waker(&waker));
+            assert_eq!(polled, Poll::Pending);
+            publish(&facts, &number, reading);
+            assert_eq!(over_when_woken.try_recv(), Ok(true));
+            assert!(next.poll(&mut Context::from_waker(&waker)).is_ready());
+        }
     }
 
     /// A platform whose readings and signals the test sets.

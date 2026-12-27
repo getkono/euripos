@@ -140,7 +140,7 @@ A caller deciding whether to transfer needs only the latest facts, so nothing is
 
 ### Validated by
 
-`facts::tests::unknown_facts_report_unknown_rather_than_a_likely_value`; in `monitor::tests`, `a_watcher_waits_for_the_first_reading_and_then_reports_each_change`, `a_watcher_reports_a_first_reading_that_knows_nothing`, `a_watcher_leaves_out_readings_whose_facts_are_the_same`, `a_slow_or_late_watcher_gets_the_latest_facts`, `a_dropped_watcher_leaves_the_monitor_and_other_watchers_as_they_were` and `a_watcher_ends_with_the_monitor_after_one_answer`; `crates/euripos/tests/network_facts.rs`, `a_watcher_starts_with_the_facts_as_they_are`; `mise run api:cfg` shows the facts are the same on every platform.
+`facts::tests::unknown_facts_report_unknown_rather_than_a_likely_value`; in `monitor::tests`, `a_watcher_waits_for_the_first_reading_and_then_reports_each_change`, `a_watcher_reports_a_first_reading_that_knows_nothing`, `a_watcher_leaves_out_readings_whose_facts_are_the_same`, `a_slow_or_late_watcher_gets_the_latest_facts`, `a_dropped_watcher_leaves_the_monitor_and_other_watchers_as_they_were`, `a_watcher_ends_with_the_monitor_after_one_answer` and `a_watcher_needs_no_runtime`; `crates/euripos/tests/network_facts.rs`, `a_watcher_starts_with_the_facts_as_they_are`; `mise run api:cfg` shows the facts are the same on every platform.
 
 ## Lifecycle
 
