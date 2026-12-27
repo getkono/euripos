@@ -70,6 +70,8 @@ mod linux {
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
     use std::process::{Child, Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::Duration;
 
@@ -148,13 +150,54 @@ mod linux {
         assert_eq!(check(&report, "pac-script")["outcome"], "skipped");
     }
 
+    /// The `configured-proxy` check of an unattended run whose first request
+    /// fails: the device's proxy closes its first connection unanswered, and
+    /// serves each later one with `serve`, given the suite's proxy.
+    fn configured_proxy_on_retry(serve: fn(TcpStream, SocketAddr)) -> Value {
+        let port = free_port();
+        let suite = format!("127.0.0.1:{port}").parse().expect("an address");
+        let failed = Arc::new(AtomicBool::new(false));
+        let device = origin(move |tcp| {
+            if failed.swap(true, Ordering::Relaxed) {
+                serve(tcp, suite);
+            }
+        });
+        let output = verify(&["proxy", "--unattended", "--proxy-port", &port])
+            .env("http_proxy", format!("http://{device}"))
+            .env_remove("no_proxy")
+            .env_remove("NO_PROXY")
+            .output()
+            .expect("the runner starts");
+        check(&report(&output), "configured-proxy").clone()
+    }
+
+    #[test]
+    fn a_retried_request_the_proxy_answers_passes() {
+        let check = configured_proxy_on_retry(|mut client, suite| {
+            let mut proxy = TcpStream::connect(suite).expect("the suite's proxy");
+            let mut requests = client.try_clone().expect("a handle");
+            let mut upstream = proxy.try_clone().expect("a handle");
+            thread::spawn(move || std::io::copy(&mut requests, &mut upstream));
+            let _ = std::io::copy(&mut proxy, &mut client);
+        });
+        assert_eq!(check["outcome"], "passed", "{check}");
+        // The first request did fail.
+        let detail = check["detail"].as_str().expect("a detail");
+        assert!(detail.contains("second try"), "{check}");
+    }
+
+    #[test]
+    fn a_retried_request_something_else_answers_fails() {
+        let check = configured_proxy_on_retry(|mut client, _| answer(&mut client));
+        assert_eq!(check["outcome"], "failed", "{check}");
+        assert_eq!(check["detail"], "the answer is not the proxy's: ok");
+    }
+
     /// `SSL_CERT_FILE` is what the platform verifier reads its roots from
     /// on Linux, so the test's certificate is one the device trusts.
     #[cfg(feature = "crypto-ring")]
     #[test]
     fn a_certificate_the_device_trusts_is_accepted() {
-        use std::sync::Arc;
-
         use rustls::pki_types::PrivatePkcs8KeyDer;
         use rustls::{ServerConfig, ServerConnection, StreamOwned};
 

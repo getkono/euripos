@@ -126,7 +126,7 @@ A connection made on a network the device has left is usually dead, and nothing 
 - A client used on several runtimes, or on one that is not driven, never hands such a connection out (`docs/baseline.md`, "Idle connections").
 - The old network may still work: a cable plugged in beside Wi-Fi, or a VPN that starts, changes the default route and breaks nothing.
 - No timer while no connection is idle and no request is in flight.
-- Whether to send a failed request again is the retry policy's decision (#7). Suspend and resume (#16) and Apple's viability events (#53) will evict through the same path.
+- Whether to send a failed request again is the retry policy's decision (#7). Apple's viability events (#53) will evict through the same path. `Client::suspend` and `Client::resume` do not: they drop the pool's entries and end no stay, so a request in flight does not fail for them ([api.md](api.md), "Lifecycle").
 
 ### Alternatives
 
@@ -157,7 +157,7 @@ A network that becomes known where none was, at startup or after a loss, ends no
 
 ### Rationale
 
-A return to the same network has the same `NetworkId` (option 2), so connections from before the trip would be handed out again unless something had closed them meanwhile, which a runtime nobody drives does not do. The number is right whichever task ran. It also gives a resume or a lost viability one thing to do: end the stay.
+A return to the same network has the same `NetworkId` (option 2), so connections from before the trip would be handed out again unless something had closed them meanwhile, which a runtime nobody drives does not do. The number is right whichever task ran. It also gives a lost viability one thing to do: end the stay.
 
 Failing at once (option 3) would break every transfer when a cable is plugged in, and a fixed limit (option 2) every one longer than it, where a client that knew nothing of the network would have finished. Progress tells the two cases apart without asking the platform whether the old network still works. Three seconds lets TCP send a lost packet again twice (after 1 s, then 2 s; RFC 6298 §2). It is not tuned. The cost is a response the server takes longer than 3 s to start, on an old network that still works: it fails, and the caller sees that the network changed.
 

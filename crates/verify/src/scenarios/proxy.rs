@@ -100,8 +100,16 @@ async fn platform(
         }
     }
     let Some(announce) = announce else {
+        // Finding the proxy may have outlasted the first try. A second one
+        // is judged like it, and names the error if there is one.
         let (_, body) = get(&client, UNRESOLVABLE).await?;
-        return failed(format!("the answer is not the proxy's: {body}"));
+        if body != VIA_PROXY {
+            return failed(format!("the answer is not the proxy's: {body}"));
+        }
+        attributed(configuration, &server)?;
+        return Ok(passed(format!(
+            "a request went through the {configuration:?} proxy, on the second try"
+        )));
     };
     let remove = async || {
         announce(&format!(

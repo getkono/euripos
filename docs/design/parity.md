@@ -265,7 +265,7 @@ Each decoder is pure Rust, so every target builds it with the toolchain it alrea
 | Certificate revocation lists | Defer | Revocation is the platform verifier's concern. Reopened by a private CA (#120) that publishes a list |
 | TLS key log | Defer | It writes out the keys to every connection, so it needs a design that keeps it out of a shipped app. Reopened by a debugging need a proxy with its own root (#120) cannot meet |
 | Accept invalid certificates or host names | Exclude | It removes what TLS is for, and tends to ship by accident. A private or test CA is a custom root (#120) |
-| `upgrade()` for WebSocket | Defer | An upgraded connection outlives the total timeout and the pool, so what a network change (#6) and a suspend (#16) do to it comes first. Reopened when both have landed |
+| `upgrade()` for WebSocket | Defer | An upgraded connection outlives the total timeout and the pool. A suspend would leave it alone, as it does a request in flight ([api.md](api.md), "Lifecycle"). The rule for a network change, to fail after three seconds without progress, does not fit a WebSocket, which may be silent and healthy for longer. Reopened by an app that needs a WebSocket on the client's route, proxy and trust; its design settles that rule first |
 | `https_only` | Add (#163) | The client follows redirects itself, so only it can refuse one that leaves `https` |
 | HTTP/1 only | Defer | ALPN already falls back to HTTP/1.1. Reopened by a server that offers HTTP/2 and serves it wrongly |
 | HTTP/2 without TLS | Exclude | It serves traffic inside a cluster, not an app on a changing network; `http` stays HTTP/1.1 ([baseline.md](../baseline.md), "Transport") |

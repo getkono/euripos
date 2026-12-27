@@ -255,6 +255,63 @@ impl Client {
         }
     }
 
+    /// Tell the client that the app is about to be suspended: that it went to
+    /// the background, where the system may freeze it and close its
+    /// connections.
+    ///
+    /// Idle connections are closed, and until [`resume`](Self::resume) none is
+    /// kept: with no request in flight, the client has no connection and no
+    /// timer. This returns at once and needs no runtime, but the connections
+    /// close on the runtime their requests were sent on, so let it run a
+    /// moment before the process is frozen. Clones share one state: suspending
+    /// one suspends all. On a client that is already suspended this does
+    /// nothing, and suspends do not add up: one `resume` ends them.
+    ///
+    /// Requests are not stopped:
+    ///
+    /// - One in flight, its response body included, goes on under the client's
+    ///   timeouts, and its connection closes when it ends. To end it sooner,
+    ///   drop its future or its body.
+    /// - One sent while suspended is sent as usual, on a new connection or one
+    ///   that another request sent since then is using.
+    ///
+    /// Call this when the app enters the background: when an iOS app has
+    /// entered the background, or no activity of an Android app is started any
+    /// longer. An app that is never suspended, on a server for example, need
+    /// not call it.
+    ///
+    /// ```no_run
+    /// use euripos::Client;
+    ///
+    /// /// What the app's own platform layer calls.
+    /// fn on_visibility_change(client: &Client, visible: bool) {
+    ///     if visible {
+    ///         client.resume();
+    ///     } else {
+    ///         client.suspend();
+    ///     }
+    /// }
+    /// ```
+    pub fn suspend(&self) {
+        self.pool.set_suspended(true);
+    }
+
+    /// Tell the client that the app is running again after
+    /// [`suspend`](Self::suspend).
+    ///
+    /// Later requests use new connections, never one made before this call: it
+    /// may have died while the app was frozen, with nothing to say so. A
+    /// request that is still in flight goes on, on the connection it has; if
+    /// that one died, the request fails when the system reports it or a
+    /// timeout ends it.
+    ///
+    /// Call this before the app sends its first request in the foreground. It
+    /// opens no connection. On a client that is not suspended it does nothing,
+    /// and its connections are kept.
+    pub fn resume(&self) {
+        self.pool.set_suspended(false);
+    }
+
     /// What the platform reports about the network the client is using now.
     ///
     /// A fact the platform does not report is `Unknown`. The first call in a
@@ -970,6 +1027,41 @@ mod tests {
             get(&client, &server).await;
             assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
             assert_eq!(text(unread.into_body()).await, "hello");
+        }
+
+        /// A suspended client still shares a connection between the requests
+        /// it has in flight, and keeps none after them; one a request holds
+        /// across a suspend or a resume takes no later request.
+        #[tokio::test]
+        async fn an_h2_connection_is_not_shared_across_a_suspend_or_a_resume() {
+            let server = server(&[b"h2"]).await;
+            let client = client(&server);
+            let unread = async || {
+                let uri = format!("https://localhost:{}/", server.address.port());
+                let request = Request::get(uri).body(()).expect("request");
+                client.send(request).await.expect("a response")
+            };
+            let accepted = || server.accepted.load(Ordering::SeqCst);
+
+            let before = unread().await;
+            assert_eq!(accepted(), 1);
+            client.suspend();
+            let during = unread().await;
+            assert_eq!(accepted(), 2);
+            get(&client, &server).await;
+            assert_eq!(accepted(), 2, "one is in use");
+            assert_eq!(text(during.into_body()).await, "hello");
+            let during = unread().await;
+            assert_eq!(accepted(), 3, "an idle one was kept");
+
+            client.resume();
+            get(&client, &server).await;
+            assert_eq!(accepted(), 4);
+            for old in [before, during] {
+                assert_eq!(text(old.into_body()).await, "hello");
+            }
+            get(&client, &server).await;
+            assert_eq!(accepted(), 4);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
