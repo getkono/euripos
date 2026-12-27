@@ -347,15 +347,16 @@ shell = "bash -c"
 run = '''
 set -euo pipefail
 target="${usage_target?}"
-cargo ndk --platform "$EURIPOS_ANDROID_API" -t "$target" test --workspace --locked --no-run --message-format=json \
-  | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true) | .executable // empty' \
-  > target/android-tests.txt
-# The list is read on fd 3 and adb gets no stdin: `adb shell` otherwise reads
-# the rest of the list and every binary after the first is skipped.
-while read -r exe <&3; do
-  remote="/data/local/tmp/$(basename "$exe")"
-  adb push "$exe" "$remote" >/dev/null </dev/null
-  adb shell -n "chmod 755 $remote && $remote; echo exit=\$?" | tee target/android-test.log
-  grep -q '^exit=0' target/android-test.log
-done 3< target/android-tests.txt
+log="${CARGO_TARGET_DIR:-target}/android-test.log"
+mkdir -p "$(dirname "$log")"
+# cargo-ndk makes itself cargo's runner: it pushes each test binary to the
+# device, runs it there and passes its exit status on. `--all-targets` leaves
+# the doc tests out, so every result below is a test binary's.
+cargo ndk --platform "$EURIPOS_ANDROID_API" -t "$target" test --workspace --all-targets --locked --no-fail-fast | tee "$log"
+# A run that reaches no test exits 0 as well.
+awk '/^test result: / { binaries++; passed += $4 }
+  END {
+    printf "%d test runs, %d tests passed on the device\n", binaries, passed
+    exit passed == 0
+  }' "$log" || { echo "no test ran on the device" >&2; exit 1; }
 '''
