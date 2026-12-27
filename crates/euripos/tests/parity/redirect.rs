@@ -78,6 +78,21 @@ async fn a_303_is_followed_with_a_get_and_no_body() {
 }
 
 #[tokio::test]
+async fn a_location_with_spaces_is_encoded_and_followed() {
+    let address = serve(|request: Received| async move {
+        match request.uri().path() {
+            "/start" => redirect(302, "/my file.pdf?page=1 2"),
+            _ => respond(200, request.uri().to_string()),
+        }
+    })
+    .await;
+    let request = Request::get(url(address, "/start"))
+        .body(Body::default())
+        .expect("request");
+    assert_eq!(send(request).await, "/my%20file.pdf?page=1%202");
+}
+
+#[tokio::test]
 async fn a_302_turns_a_post_into_a_get() {
     let address = redirecting(302).await;
     assert_eq!(

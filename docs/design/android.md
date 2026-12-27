@@ -30,13 +30,13 @@ For the callback's Java:
 
 ### Choice
 
-Option 1 in each. The JVM and `Context` are read from `ndk-context` on first use: by `Client::network_facts`, which starts the monitor, and by the first `https` request, which initialises the verifier. `ndk-context` panics when asked before the app initialised it, and has no way to ask without; the panic is caught, so an app that never initialises it gets `Unknown` facts and an `ErrorKind::Tls` error. Built with `panic = "abort"`, the same app aborts with `android context was not initialized`. The answer is kept for the process's life, a missing JVM included: an app that initialises `ndk-context` only after its first `network_facts` call or `https` request keeps `Unknown` facts, unbound sockets and `ErrorKind::Tls` until it restarts.
+Option 1 in each. The JVM and `Context` are read from `ndk-context` on first use: by the first request or `Client::network_facts`, which starts the monitor, and by the first `https` request, which initialises the verifier. `ndk-context` panics when asked before the app initialised it, and has no way to ask without; the panic is caught, so an app that never initialises it gets `Unknown` facts and an `ErrorKind::Tls` error. Built with `panic = "abort"`, the same app aborts with `android context was not initialized`. The answer is kept for the process's life, a missing JVM included: an app that initialises `ndk-context` only after its first request or `network_facts` call keeps `Unknown` facts, unbound sockets and `ErrorKind::Tls` until it restarts.
 
 `NetworkMonitor.java` beside the platform module is compiled by `mise run android:dex` into `monitor.dex` (about 5 KB), which the library includes. The monitor loads it with an `InMemoryDexClassLoader` whose parent is the app's class loader, binds the class's one native method with `RegisterNatives`, and calls its `start`. The build pins the JDK, the SDK platform and the build-tools, and is reproducible; CI's `android` job rebuilds the dex and fails when the committed one differs from it.
 
 What the embedding app provides:
 - `ndk_context::initialize_android_context(vm, context)` before the first request or `network_facts` call, with the process's `JavaVM` and a global reference to its `Context`. Apps built on `android-activity` already have it.
-- `android.permission.INTERNET` and `android.permission.ACCESS_NETWORK_STATE` in its manifest. Without the second the monitor does not start and the facts are `Unknown`.
+- `android.permission.INTERNET` and `android.permission.ACCESS_NETWORK_STATE` in its manifest. Without the second the monitor does not start and the facts are `Unknown`; a later Data Saver or proxy broadcast can also crash the app, from its first request on (#135).
 - rustls-platform-verifier's Kotlin component in its Gradle build, as [that crate's Android section](https://github.com/rustls/rustls-platform-verifier#android) describes. Without it, certificate verification fails as `ErrorKind::Tls`.
 
 ### Rationale
@@ -132,7 +132,7 @@ Option 1. The socket connector creates each socket, asks the platform to bind it
 
 ### Rationale
 
-Binding the socket makes the network it uses the one the facts named when it was made, which the pool (#6) keys on. Binding the process (option 2) would change the network every other library in the app uses. A refused binding is reported rather than retried unbound, because an unbound socket would land on a network the client has not yet read. Until a caller starts the monitor (`Client::network_facts`, and the pool once #6 lands) nothing is reported, and sockets go out unbound, as before.
+Binding the socket makes the network it uses the one the facts named when it was made, which the pool (#6) keys on. Binding the process (option 2) would change the network every other library in the app uses. A refused binding is reported rather than retried unbound, because an unbound socket would land on a network the client has not yet read. The first request, or `Client::network_facts`, starts the monitor. Until its first report nothing is known and sockets go out unbound, so the first connection of a process may be (#135).
 
 ### Validated by
 

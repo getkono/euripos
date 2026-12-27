@@ -11,7 +11,7 @@ use crate::cookies::Jar;
 use crate::decompress;
 use crate::marker::NotUnwindSafe;
 use crate::monitor::NetworkMonitor;
-use crate::pool::{Dst, Pool};
+use crate::pool::{Dst, Pool, Sent};
 use crate::timeout::{Timeouts, deadline, until};
 use crate::tls::{self, Trust};
 use crate::{Body, Certificate, Error, ErrorKind, Identity, NetworkFacts, TimeoutKind};
@@ -73,14 +73,22 @@ impl Client {
     /// the same total and read-stall timeouts. The returned future owns
     /// everything it needs, so it can be spawned.
     ///
+    /// The first request in a process starts watching the network. When the
+    /// device moves to another network, or loses the one it is on, later
+    /// requests use new connections, and one in flight fails as
+    /// [`ErrorKind::NetworkChanged`](crate::ErrorKind::NetworkChanged) once
+    /// it has gone three seconds without progress. A connection to this host
+    /// itself is not affected.
+    ///
     /// # Errors
     ///
     /// Resolves to an [`Error`] whose [`kind`](Error::kind) says whether the
     /// connection, the TLS handshake, a timeout, the protocol, a network
     /// change, the request body or too many redirects failed the request,
     /// that the proxy refused its credentials, or that it was cancelled. A
-    /// URI with no `http` or `https` origin, or a proxy in the environment
-    /// that names no `http` proxy, fails as
+    /// URI with no `http` or `https` origin or with a port that is not a
+    /// number from 0 to 65535, or a proxy in the environment that names no
+    /// `http` proxy, fails as
     /// [`ErrorKind::Connect`](crate::ErrorKind::Connect).
     ///
     /// # Panics
@@ -159,8 +167,14 @@ impl Client {
             // The platform may take a while to say which proxy to use (a
             // PAC script to fetch and run), all within the total timeout.
             let (response, lease) = until(total, TimeoutKind::Total, async {
-                let routes = dst.routes(&self.proxy).await?;
-                self.pool.send(routes, request).await
+                loop {
+                    let stay = self.pool.stay();
+                    let routes = dst.clone().routes(&self.proxy, stay).await?;
+                    match self.pool.send(routes, request).await? {
+                        Sent::Answered(response, lease) => return Ok((response, lease)),
+                        Sent::Moved(unsent) => request = unsent,
+                    }
+                }
             })
             .await?;
             if let Some(jar) = &self.cookies {
@@ -206,8 +220,8 @@ impl Client {
     /// What the platform reports about the network the client is using now.
     ///
     /// A fact the platform does not report is `Unknown`. The first call in a
-    /// process starts watching the network, which may block it for up to
-    /// half a second; later calls return at once.
+    /// process waits for the first reading of the network, for up to half a
+    /// second; later calls return at once.
     #[must_use]
     pub fn network_facts(&self) -> NetworkFacts {
         NetworkMonitor::global().map_or(NetworkFacts::UNKNOWN, NetworkMonitor::facts)
@@ -555,9 +569,13 @@ mod tests {
                         let Ok(tls) = acceptor.accept(tcp).await else {
                             return;
                         };
-                        let service = hyper::service::service_fn(|_request| async {
-                            Ok::<_, Error>(Response::new(Body::from("hello")))
-                        });
+                        let service =
+                            hyper::service::service_fn(|request: Request<_>| async move {
+                                if request.uri().path() == "/hang" {
+                                    std::future::pending::<()>().await;
+                                }
+                                Ok::<_, Error>(Response::new(Body::from("hello")))
+                            });
                         let _ = auto::Builder::new(TokioExecutor::new())
                             .serve_connection(TokioIo::new(tls), service)
                             .await;
@@ -623,6 +641,36 @@ mod tests {
             let concurrent = futures_join(&client, &server).await;
             assert!(concurrent.iter().all(|got| got.0 == Version::HTTP_2));
             assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+        }
+
+        /// The connection may be dead, with nothing to say so: the next request
+        /// does not wait on it too, while one already on it goes on.
+        #[tokio::test]
+        async fn an_h2_connection_a_request_stalled_on_is_not_reused() {
+            let server = server(&[b"h2"]).await;
+            let stall = Duration::from_millis(200);
+            let client = client_with(
+                &server,
+                Client::builder().no_proxy().read_stall_timeout(stall),
+            );
+            let uri = format!("https://localhost:{}/", server.address.port());
+            let request = Request::get(&uri).body(()).expect("request");
+            let unread = client.send(request).await.expect("a response");
+            let request = Request::get(format!("{uri}hang"))
+                .body(())
+                .expect("request");
+            let error = client
+                .send(request)
+                .await
+                .expect_err("it is never answered");
+            assert_eq!(
+                error.kind(),
+                crate::ErrorKind::Timeout(crate::TimeoutKind::ReadStall)
+            );
+            assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+            get(&client, &server).await;
+            assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
+            assert_eq!(text(unread.into_body()).await, "hello");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

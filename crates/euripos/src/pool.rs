@@ -10,6 +10,11 @@
 //! A connection idle for [`POOL_IDLE`] is closed. See docs/baseline.md,
 //! "Connection pool" and "Idle connections".
 //!
+//! A connection belongs to the stay on a network it was made in ([`Stay`]):
+//! once that ends it is not handed out again, an idle one is closed, and a
+//! request in flight on one fails unless it keeps progressing. See
+//! docs/design/network-context.md, "Connections across a network change".
+//!
 //! A request through a proxy (docs/design/proxy.md) is keyed by its origin
 //! and the proxy: an `http` one is sent to the proxy in absolute form, and an
 //! `https` one through a tunnel the connector opens with `CONNECT`.
@@ -19,10 +24,11 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
@@ -43,10 +49,11 @@ use tokio_rustls::client::TlsStream;
 use tower_layer::layer_fn;
 use tower_service::Service;
 
+use crate::monitor::{NetworkMonitor, Stay};
 use crate::proxy::{Hop, Setting};
 use crate::timeout::{POOL_IDLE, Progress, Stall, Timeouts, deadline, until};
 use crate::tls::{Trust, negotiated_h2};
-use crate::{Body, Error, ErrorKind, TimeoutKind, platform};
+use crate::{Body, Error, ErrorKind, TimeoutKind, platform, proxy};
 
 type BoxError = Box<dyn StdError + Send + Sync>;
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -59,8 +66,13 @@ const STALE_RETRIES: usize = 3;
 /// was not processed.
 const UNPROCESSED_RETRIES: usize = 3;
 
-/// An origin and the proxy it is reached through: the pool key, and what
-/// the connector connects to.
+/// How long a request whose connection's network is gone may go without
+/// progress. A lost packet of a connection that still works is sent again
+/// after one second, and after two more (RFC 6298 §2).
+const GRACE: Duration = Duration::from_secs(3);
+
+/// An origin, the proxy it is reached through and the stay on a network it is
+/// reached in: the pool key, and what the connector connects to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Dst {
     tls: bool,
@@ -69,6 +81,9 @@ pub(crate) struct Dst {
     port: u16,
     /// The proxy, when the origin is reached through one.
     proxy: Option<Hop>,
+    /// The stay a connection to it belongs to. `None` where the platform does
+    /// not report the network, or the connection does not leave the host.
+    stay: Option<Stay>,
 }
 
 impl Dst {
@@ -91,31 +106,66 @@ impl Dst {
         if host.is_empty() {
             return Err(invalid_uri("the request URI has no host"));
         }
+        // `Uri` accepts brackets around the user information too, which
+        // leaves half a pair in the host.
+        if host.contains(['[', ']']) {
+            return Err(invalid_uri("the request URI's host is not valid"));
+        }
         Ok(Self {
             tls,
             host: host.to_ascii_lowercase(),
-            port: authority.port_u16().unwrap_or(if tls { 443 } else { 80 }),
+            port: proxy::port(authority)?.unwrap_or(if tls { 443 } else { 80 }),
             proxy: None,
+            stay: None,
         })
     }
 
-    /// The origin reached by each route `setting` gives it, in the order to
-    /// try them. Never empty.
-    pub(crate) async fn routes(self, setting: &Setting) -> Result<Vec<Self>, Error> {
+    /// The origin reached by each route `setting` gives it during `stay`, in
+    /// the order to try them. Never empty.
+    pub(crate) async fn routes(
+        self,
+        setting: &Setting,
+        stay: Option<Stay>,
+    ) -> Result<Vec<Self>, Error> {
         let routes = setting.routes(self.tls, &self.host, self.port).await?;
         Ok(routes
             .into_iter()
             .map(|proxy| Self {
+                // A proxy on this host still sends the request on over the
+                // network.
+                stay: stay
+                    .clone()
+                    .filter(|_| proxy.is_some() || !is_loopback(&self.host)),
                 proxy,
                 ..self.clone()
             })
             .collect())
     }
 
+    /// Whether the network a connection to it was made on is gone.
+    fn is_left(&self) -> bool {
+        self.stay.as_ref().is_some_and(Stay::is_over)
+    }
+
     /// Whether requests to the origin are sent to a proxy whole, rather
     /// than to the origin or through a tunnel.
     fn forwarded(&self) -> bool {
         self.proxy.is_some() && !self.tls
+    }
+}
+
+/// Whether `host` names this host.
+fn is_loopback(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Resolves once `stay` is over; never, when there is none.
+async fn left(stay: Option<Stay>) {
+    match stay {
+        Some(stay) => stay.over().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -127,17 +177,27 @@ fn invalid_uri(reason: &'static str) -> Error {
 /// The pool and the requests sent through it.
 pub(crate) struct Pool {
     send: Box<SendFn>,
+    network: Arc<StayFn>,
     /// How many origins the pool holds an entry for.
     #[cfg(test)]
     origins: Box<dyn Fn() -> usize + Send + Sync>,
 }
 
-/// Sends a request to an origin by the first of its routes that connects,
-/// resolving to the response head and the connection it holds until its
-/// body ends.
-type SendFn = dyn Fn(Vec<Dst>, Request<Body>) -> BoxFuture<Result<(Response<Incoming>, Lease), Error>>
-    + Send
-    + Sync;
+/// Sends a request to an origin by the first of its routes that connects.
+type SendFn = dyn Fn(Vec<Dst>, Request<Body>) -> BoxFuture<Result<Sent, Error>> + Send + Sync;
+
+/// The stay on a network that is current when it is called.
+type StayFn = dyn Fn() -> Option<Stay> + Send + Sync;
+
+/// What came of a request given to the pool.
+#[derive(Debug)]
+pub(crate) enum Sent {
+    /// The response head, and the connection it holds until its body ends.
+    Answered(Response<Incoming>, Lease),
+    /// The request, none of which was processed: the network its routes were
+    /// chosen on is gone, and the next one may need others.
+    Moved(Request<Body>),
+}
 
 impl fmt::Debug for Pool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -147,8 +207,13 @@ impl fmt::Debug for Pool {
 
 impl Pool {
     pub(crate) fn new(timeouts: Timeouts, trust: Trust) -> Self {
+        Self::on(timeouts, trust, Arc::new(NetworkMonitor::stay))
+    }
+
+    /// A pool on the network `network` reports.
+    fn on(timeouts: Timeouts, trust: Trust, network: Arc<StayFn>) -> Self {
         let connector = Connector { timeouts, trust };
-        let origins = Origins::new(move || {
+        let make = move || {
             let service = negotiate::builder()
                 .connect(connector.clone())
                 .inspect(|connection: &Connection| connection.h2)
@@ -157,7 +222,7 @@ impl Pool {
                 }))
                 .upgrade(layer_fn(|connect| {
                     shared(Http2 { connect }, |http2: &Http2Sender| {
-                        !http2.sender.is_closed()
+                        !http2.sender.is_closed() && !http2.stalled.load(Ordering::Acquire)
                     })
                 }))
                 .build();
@@ -173,7 +238,8 @@ impl Pool {
                     http2: service.upgrade_mut().is_open(),
                 }
             })
-        });
+        };
+        let origins = Origins::new(make, network.clone());
         #[cfg(test)]
         let count = {
             let origins = origins.clone();
@@ -192,35 +258,18 @@ impl Pool {
                         let Some(dst) = routes.pop_front() else {
                             return Err(Error::with_source(ErrorKind::Connect, "no route to try"));
                         };
-                        let mut attempt = 0;
-                        let checkout = loop {
-                            // `in_flight` is dropped after `origin`, which may
-                            // hold a connection to give back.
-                            let (in_flight, mut origin) = Origins::enter(&origins, &dst);
-                            if let Err(error) = poll_fn(|cx| origin.poll_ready(cx)).await {
-                                break Err(into_error(error));
-                            }
-                            let mut connection = match origin.call(dst.clone()).await {
-                                Ok(connection) => connection,
-                                Err(error) => break Err(into_error(error)),
-                            };
-                            if let Err(error) = poll_fn(|cx| connection.poll_ready(cx)).await {
-                                // Nothing has been sent on it: another connection
-                                // may serve the request.
-                                if attempt < STALE_RETRIES {
-                                    attempt += 1;
-                                    continue;
-                                }
-                                break Err(into_error(error));
-                            }
-                            break Ok((connection, in_flight));
+                        let checkout = tokio::select! {
+                            biased;
+                            () = left(dst.stay.clone()) => return Ok(Sent::Moved(request)),
+                            checkout = checkout(&origins, &dst) => checkout,
                         };
                         match checkout {
                             Ok((connection, in_flight)) => {
                                 let http1 =
                                     connection.fallback_ref().map(|http1| http1.inner().marks());
-                                let http2 = connection.upgraded_ref().map(|h2| h2.progress.clone());
-                                let lease = Lease::new(connection, in_flight, http1, http2);
+                                let http2 = connection.upgraded_ref().map(Http2Sender::marks);
+                                let stay = dst.stay.clone();
+                                let lease = Lease::new(connection, in_flight, stay, http1, http2);
                                 break (dst, lease);
                             }
                             // Nothing has been sent: the next route may connect.
@@ -248,15 +297,22 @@ impl Pool {
                     {
                         return Err(Error::new(ErrorKind::ProxyAuthRequired));
                     }
-                    return Ok((response, lease));
+                    return Ok(Sent::Answered(response, lease));
                 }
             })
         };
         Self {
             send: Box::new(send),
+            network,
             #[cfg(test)]
             origins: count,
         }
+    }
+
+    /// The stay on a network the client is in now, for the routes of a
+    /// request sent now.
+    pub(crate) fn stay(&self) -> Option<Stay> {
+        (self.network)()
     }
 
     /// Sends `request` by the first of `routes` that connects, trying them
@@ -265,7 +321,7 @@ impl Pool {
         &self,
         routes: Vec<Dst>,
         request: Request<Body>,
-    ) -> BoxFuture<Result<(Response<Incoming>, Lease), Error>> {
+    ) -> BoxFuture<Result<Sent, Error>> {
         (self.send)(routes, request)
     }
 }
@@ -275,6 +331,7 @@ impl Pool {
 struct Origins<S> {
     entries: HashMap<Dst, Origin<S>>,
     make: Box<dyn Fn() -> Origin<S> + Send>,
+    network: Arc<StayFn>,
     /// Runs [`reap`] while a connection is idle, on each runtime that left one
     /// idle: a runtime may stop, or be kept without being driven, while
     /// another goes on. One may have been lost with its runtime.
@@ -282,10 +339,14 @@ struct Origins<S> {
 }
 
 impl<S: Clone + Send + 'static> Origins<S> {
-    fn new(make: impl Fn() -> Origin<S> + Send + 'static) -> Arc<Mutex<Self>> {
+    fn new(
+        make: impl Fn() -> Origin<S> + Send + 'static,
+        network: Arc<StayFn>,
+    ) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             entries: HashMap::new(),
             make: Box::new(make),
+            network,
             reapers: HashMap::new(),
         }))
     }
@@ -318,16 +379,16 @@ impl<S: Clone + Send + 'static> Origins<S> {
             origin.in_flight -= 1;
             origin.unused_since = now;
         }
-        let Some(since) = origins.prune(dst, now) else {
+        if origins.prune(dst, now).is_none() {
             return;
-        };
+        }
         // A reaper already on this runtime wakes no later than this
         // connection's time: every connection has the same timeout.
         let id = runtime.id();
         let reapers = &mut origins.reapers;
         if reapers.get(&id).is_none_or(JoinHandle::is_finished) {
             reapers.retain(|_, reaper| !reaper.is_finished());
-            let reaper = reap(Arc::downgrade(this), id, since + POOL_IDLE);
+            let reaper = reap(Arc::downgrade(this), id);
             reapers.insert(id, runtime.spawn(reaper));
         }
     }
@@ -335,7 +396,15 @@ impl<S: Clone + Send + 'static> Origins<S> {
     /// Drops the connections to `dst` that no request may use any more, and
     /// its entry when that leaves it unused. Returns since when the longest
     /// idle of the others has been.
+    ///
+    /// An entry whose network is gone goes even while a request to it is in
+    /// flight: no later one looks for it, and that request's connection, with
+    /// no entry to go back to, closes when it ends.
     fn prune(&mut self, dst: &Dst, now: Instant) -> Option<Instant> {
+        if dst.is_left() {
+            self.entries.remove(dst);
+            return None;
+        }
         let origin = self.entries.get_mut(dst)?;
         let since = origin.prune(now);
         if since.is_none() && origin.in_flight == 0 {
@@ -347,7 +416,10 @@ impl<S: Clone + Send + 'static> Origins<S> {
     /// [`prune`](Self::prune) for every origin.
     fn prune_all(&mut self, now: Instant) -> Option<Instant> {
         let mut oldest = None;
-        self.entries.retain(|_, origin| {
+        self.entries.retain(|dst, origin| {
+            if dst.is_left() {
+                return false;
+            }
             let since = origin.prune(now);
             oldest = earliest(oldest, since);
             since.is_some() || origin.in_flight > 0
@@ -356,29 +428,34 @@ impl<S: Clone + Send + 'static> Origins<S> {
     }
 }
 
-/// Closes the idle connections of `origins` as their time comes, the first
-/// at `next`, and ends when none is idle. It runs on the runtime `id`.
+/// Closes the idle connections of `origins` as their time comes, or when
+/// their network is gone, and ends when none is idle. It runs on the runtime
+/// `id`.
 ///
-/// It wakes for the longest idle connection only, so a client with no idle
-/// connection has no timer, and one that stops sending wakes only while
-/// connections it left open remain.
-async fn reap<S: Clone + Send + 'static>(
-    origins: Weak<Mutex<Origins<S>>>,
-    id: runtime::Id,
-    mut next: Instant,
-) {
+/// It wakes for the longest idle connection and a network change only, so a
+/// client with no idle connection has no timer, and one that stops sending
+/// wakes only while connections it left open remain.
+async fn reap<S: Clone + Send + 'static>(origins: Weak<Mutex<Origins<S>>>, id: runtime::Id) {
     loop {
-        tokio::time::sleep_until(next).await;
-        let Some(origins) = origins.upgrade() else {
-            return;
+        let (stay, next) = {
+            let Some(origins) = origins.upgrade() else {
+                return;
+            };
+            let mut origins = lock(&origins);
+            // Taken before the connections are looked at: a change after this
+            // ends the wait below, and one before it is seen here.
+            let stay = (origins.network)();
+            let Some(since) = origins.prune_all(Instant::now()) else {
+                // Under the lock, so the next idle connection starts another.
+                origins.reapers.remove(&id);
+                return;
+            };
+            (stay, since + POOL_IDLE)
         };
-        let mut origins = lock(&origins);
-        let Some(since) = origins.prune_all(Instant::now()) else {
-            // Under the lock, so the next idle connection starts another.
-            origins.reapers.remove(&id);
-            return;
-        };
-        next = since + POOL_IDLE;
+        tokio::select! {
+            () = tokio::time::sleep_until(next) => {}
+            () = left(stay) => {}
+        }
     }
 }
 
@@ -457,6 +534,35 @@ impl<S: Clone + Send + 'static> Drop for InFlight<S> {
     }
 }
 
+/// Checks a connection to `dst` out of `origins`, making one if none is idle,
+/// and counts the request it is for in.
+async fn checkout<S, C>(
+    origins: &Arc<Mutex<Origins<S>>>,
+    dst: &Dst,
+) -> Result<(C, InFlight<S>), Error>
+where
+    S: Service<Dst, Response = C, Error = BoxError> + Clone + Send + 'static,
+    C: Service<Request<Body>, Error = BoxError>,
+{
+    let mut attempt = 0;
+    loop {
+        // `in_flight` is dropped after `origin`, which may hold a connection
+        // to give back.
+        let (in_flight, mut origin) = Origins::enter(origins, dst);
+        poll_fn(|cx| origin.poll_ready(cx))
+            .await
+            .map_err(into_error)?;
+        let mut connection = origin.call(dst.clone()).await.map_err(into_error)?;
+        match poll_fn(|cx| connection.poll_ready(cx)).await {
+            Ok(()) => return Ok((connection, in_flight)),
+            // Nothing has been sent on it: another connection may serve the
+            // request.
+            Err(_) if attempt < STALE_RETRIES => attempt += 1,
+            Err(error) => return Err(into_error(error)),
+        }
+    }
+}
+
 /// Whether a route that failed to connect with `error` gives way to the
 /// next one, as a browser moves down a PAC script's list: the proxy or the
 /// origin could not be reached, the tunnel broke, or the connection did not
@@ -522,9 +628,9 @@ enum Exchanged {
 }
 
 /// Sends `request` on `lease` and waits for the response head, for as long as
-/// no `read_stall` passes without more of the request being sent. A request
-/// the server did not process comes back when `again` holds, with the lease
-/// dropped, so a closed connection is not checked out again.
+/// the lease's [`Wait`] allows. A request the server did not process comes back
+/// when `again` holds, with the lease dropped, so a closed connection is not
+/// checked out again.
 ///
 /// The lease marks an HTTP/1.1 connection unusable if this future is dropped
 /// before the response arrives. docs/baseline.md ("Default timeouts")
@@ -542,13 +648,11 @@ async fn exchange(
     } else {
         None
     };
-    let mut stall = Stall::new(read_stall, lease.progress());
+    let mut wait = lease.wait(read_stall);
     let mut call = lease.call(request);
     let sent = poll_fn(|cx| match call.as_mut().poll(cx) {
         Poll::Ready(sent) => Poll::Ready(Ok(sent)),
-        Poll::Pending => stall
-            .poll_stalled(cx)
-            .map(|()| Err(Error::new(ErrorKind::Timeout(TimeoutKind::ReadStall)))),
+        Poll::Pending => wait.poll_failed(cx).map(Err),
     })
     .await?;
     let error = match sent {
@@ -558,7 +662,7 @@ async fn exchange(
     let (error, unsent) = unsent(error);
     match unsent.or_else(|| copy.filter(|_| refused(&*error))) {
         Some(request) if again => Ok(Exchanged::Unprocessed(request)),
-        _ => Err(into_error(error)),
+        _ => Err(wait.explain(into_error(error))),
     }
 }
 
@@ -649,23 +753,28 @@ pub(crate) struct Lease {
     abandoned: Option<Arc<AtomicBool>>,
     upload: Option<Arc<Upload>>,
     progress: Arc<Progress>,
+    /// The mark of an HTTP/2 connection that stalled.
+    stalled: Option<Arc<AtomicBool>>,
+    stay: Option<Stay>,
     clean: bool,
 }
 
 impl Lease {
-    /// `http1` is the marks of an HTTP/1.1 `connection`, and `http2` where an
-    /// HTTP/2 one records the progress of the exchange's request.
+    /// `stay` is the one `connection` belongs to, `http1` the marks of an
+    /// HTTP/1.1 connection, and `http2` those of an HTTP/2 one.
     fn new<C, S>(
         connection: C,
         in_flight: InFlight<S>,
+        stay: Option<Stay>,
         http1: Option<(Arc<AtomicBool>, Arc<Upload>)>,
-        http2: Option<Arc<Progress>>,
+        http2: Option<(Arc<AtomicBool>, Arc<Progress>)>,
     ) -> Self
     where
         CheckedOut<C, S>: Exchange + 'static,
         S: Clone + Send + 'static,
     {
         let (abandoned, upload) = http1.unzip();
+        let (stalled, http2) = http2.unzip();
         let progress = upload
             .as_ref()
             .map(|upload| upload.progress.clone())
@@ -679,13 +788,21 @@ impl Lease {
             abandoned,
             upload,
             progress,
+            stalled,
+            stay,
             clean: false,
         }
     }
 
-    /// When the request sent on this lease last progressed.
-    pub(crate) fn progress(&self) -> Arc<Progress> {
-        self.progress.clone()
+    /// A clock for the waits of the exchange on this lease, each of which may
+    /// go `read_stall` without progress.
+    pub(crate) fn wait(&self, read_stall: Duration) -> Wait {
+        Wait::new(
+            read_stall,
+            self.progress.clone(),
+            self.stalled.clone(),
+            self.stay.clone(),
+        )
     }
 
     fn call(&mut self, request: Request<Body>) -> BoxFuture<Result<Response<Incoming>, BoxError>> {
@@ -704,6 +821,102 @@ impl Lease {
     pub(crate) fn release(mut self) {
         self.clean = self.upload.as_ref().is_none_or(|upload| upload.is_sent());
     }
+}
+
+/// Bounds how long an exchange waits for the server without progress: for the
+/// read-stall timeout, and once the connection's network is gone for
+/// [`GRACE`].
+pub(crate) struct Wait {
+    stall: Stall,
+    read_stall: Duration,
+    progress: Arc<Progress>,
+    stalled: Option<Arc<AtomicBool>>,
+    /// Resolves when the connection's network is gone; `None` once it has.
+    left: Option<Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
+    stay: Option<Stay>,
+}
+
+impl Wait {
+    fn new(
+        read_stall: Duration,
+        progress: Arc<Progress>,
+        stalled: Option<Arc<AtomicBool>>,
+        stay: Option<Stay>,
+    ) -> Self {
+        Self {
+            stall: Stall::new(read_stall, progress.clone()),
+            read_stall,
+            progress,
+            stalled,
+            left: Some(Box::pin(left(stay.clone()))),
+            stay,
+        }
+    }
+
+    /// What was waited for arrived: the clock stops until the next wait.
+    pub(crate) fn stop(&mut self) {
+        self.stall.stop();
+    }
+
+    /// Ready, with the error the exchange fails with, once the wait, which
+    /// this call starts if none is running, has gone too long without
+    /// progress. No later request uses the connection.
+    pub(crate) fn poll_failed(&mut self, cx: &mut Context<'_>) -> Poll<Error> {
+        if let Some(left) = &mut self.left
+            && left.as_mut().poll(cx).is_ready()
+        {
+            self.left = None;
+            self.stall = Stall::new(self.read_stall.min(GRACE), self.progress.clone());
+        }
+        ready!(self.stall.poll_stalled(cx));
+        if let Some(stalled) = &self.stalled {
+            stalled.store(true, Ordering::Release);
+        }
+        Poll::Ready(Error::new(if self.left.is_none() {
+            ErrorKind::NetworkChanged
+        } else {
+            ErrorKind::Timeout(TimeoutKind::ReadStall)
+        }))
+    }
+
+    /// `error`, which ended the exchange: a connection that broke once its
+    /// network was gone failed because of that.
+    pub(crate) fn explain(&self, error: Error) -> Error {
+        let left = self.stay.as_ref().is_some_and(Stay::is_over);
+        if left && error.kind() == ErrorKind::Protocol && broke(&error) {
+            Error::with_source(ErrorKind::NetworkChanged, error)
+        } else {
+            error
+        }
+    }
+}
+
+/// Whether `error` says that the connection broke, rather than that the
+/// server sent something wrong on it.
+fn broke(error: &Error) -> bool {
+    // hyper and rustls report malformed data as an I/O error of these kinds.
+    let lost = |error: &io::Error| {
+        !matches!(
+            error.kind(),
+            io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+        )
+    };
+    let mut cause = error.source();
+    while let Some(current) = cause {
+        if current.downcast_ref().is_some_and(lost)
+            || current
+                .downcast_ref::<hyper::Error>()
+                .is_some_and(|error| error.is_incomplete_message() || error.is_closed())
+            || current
+                .downcast_ref::<h2::Error>()
+                .and_then(h2::Error::get_io)
+                .is_some_and(lost)
+        {
+            return true;
+        }
+        cause = current.source();
+    }
+    false
 }
 
 impl Drop for Lease {
@@ -1279,6 +1492,7 @@ where
             Ok(Http2Sender {
                 sender,
                 progress: Arc::default(),
+                stalled: Arc::default(),
             })
         })
     }
@@ -1449,6 +1663,18 @@ impl Service<Request<Body>> for Http1Sender {
 struct Http2Sender {
     sender: http2::SendRequest<Metered>,
     progress: Arc<Progress>,
+    /// Set when a request on the connection stalled, after which no other
+    /// starts on it: the connection may be dead, with nothing to say so. Those
+    /// already on it go on.
+    stalled: Arc<AtomicBool>,
+}
+
+impl Http2Sender {
+    /// What a [`Lease`] of this connection marks it by, and where it records
+    /// the progress of its request.
+    fn marks(&self) -> (Arc<AtomicBool>, Arc<Progress>) {
+        (self.stalled.clone(), self.progress.clone())
+    }
 }
 
 impl Clone for Http2Sender {
@@ -1456,6 +1682,7 @@ impl Clone for Http2Sender {
         Self {
             sender: self.sender.clone(),
             progress: Arc::default(),
+            stalled: self.stalled.clone(),
         }
     }
 }
@@ -1469,8 +1696,11 @@ impl Service<Request<Body>> for Http2Sender {
         self.sender.poll_ready(cx).map_err(Into::into)
     }
 
-    fn call(&mut self, request: Request<Body>) -> Self::Future {
-        // HTTP/2 takes the scheme and authority from the absolute URI.
+    fn call(&mut self, mut request: Request<Body>) -> Self::Future {
+        // HTTP/2 takes the scheme and authority from the absolute URI. The
+        // user information is not put back when the request is not sent: no
+        // other connection would send it either.
+        strip_userinfo(&mut request);
         let request = request.map(|body| Metered {
             body,
             progress: self.progress.clone(),
@@ -1509,20 +1739,25 @@ fn absolute_form(mut request: Request<Body>, auth: Option<&HeaderValue>) -> Requ
             .headers_mut()
             .insert(header::PROXY_AUTHORIZATION, auth.clone());
     }
+    strip_userinfo(&mut request);
+    request
+}
+
+/// Removes the user information from `request`'s absolute URI: neither an
+/// absolute-form target nor HTTP/2's `:authority` may hold it (RFC 9110
+/// §4.2.4, RFC 9113 §8.3.1).
+fn strip_userinfo(request: &mut Request<Body>) {
     let uri = request.uri();
     if let (Some(scheme), Some(authority)) = (uri.scheme(), uri.authority())
-        && authority.as_str().contains('@')
+        && let Some((_, host)) = authority.as_str().rsplit_once('@')
     {
         let path = uri.path_and_query().map_or("/", |path| path.as_str());
-        let host = match authority.port() {
-            Some(port) => format!("{}:{port}", authority.host()),
-            None => authority.host().to_owned(),
-        };
+        // Never fails: `Dst::from_uri` refused a host that is not valid
+        // without the user information.
         if let Ok(target) = Uri::try_from(format!("{scheme}://{host}{path}")) {
             *request.uri_mut() = target;
         }
     }
-    request
 }
 
 /// Sets `Host` to the request URI's authority unless the caller set one.
@@ -1553,9 +1788,10 @@ fn host_header(authority: &Authority, scheme: Option<&Scheme>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoxError, Dst, Form, Hop, Http1Io, Http1Sender, Io, Origin, Origins, POOL_IDLE, Pool,
-        Refused, Setting, TokioExecutor, TokioIo, Unused, absolute_form, fails_over, http1,
-        origin_form, platform, shared, unsent,
+        BoxError, Dst, Form, GRACE, Hop, Http1Io, Http1Sender, Http2Sender, Io, Lease, Origin,
+        Origins, POOL_IDLE, Pool, Progress, Refused, Sent, Setting, Stay, StayFn, TokioExecutor,
+        TokioIo, Unused, Wait, absolute_form, fails_over, http1, http2, origin_form, platform,
+        shared, unsent,
     };
     use crate::timeout::Timeouts;
     use crate::tls::Trust;
@@ -1566,6 +1802,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Context, Poll};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower_service::Service;
 
@@ -1700,6 +1937,7 @@ mod tests {
                 host: "example.com".into(),
                 port: 443,
                 proxy: None,
+                stay: None,
             }
         );
         let dst = Dst::from_uri(&Uri::from_static("http://[::1]:8080/")).expect("origin");
@@ -1710,13 +1948,14 @@ mod tests {
                 host: "::1".into(),
                 port: 8080,
                 proxy: None,
+                stay: None,
             }
         );
     }
 
     /// The one route `setting` gives `dst`.
     async fn route(dst: &Dst, setting: Setting) -> Dst {
-        let mut routes = dst.clone().routes(&setting).await.expect("routed");
+        let mut routes = dst.clone().routes(&setting, None).await.expect("routed");
         assert_eq!(routes.len(), 1);
         routes.remove(0)
     }
@@ -1802,8 +2041,17 @@ mod tests {
                     port,
                     auth: None,
                 }),
+                stay: None,
             })
             .collect()
+    }
+
+    /// The response, and the connection it holds.
+    fn answered(sent: Result<Sent, Error>) -> (http::Response<hyper::body::Incoming>, Lease) {
+        match sent.expect("a response") {
+            Sent::Answered(response, lease) => (response, lease),
+            Sent::Moved(_) => panic!("the network changed"),
+        }
     }
 
     async fn body(pool: &Pool, routes: Vec<Dst>, origin: std::net::SocketAddr) -> String {
@@ -1811,7 +2059,7 @@ mod tests {
         let request = Request::get(format!("http://{origin}/"))
             .body(Body::empty())
             .expect("request");
-        let (response, lease) = pool.send(routes, request).await.expect("a response");
+        let (response, lease) = answered(pool.send(routes, request).await);
         let mut incoming = response.into_body();
         let mut bytes = Vec::new();
         while let Some(frame) =
@@ -1853,10 +2101,7 @@ mod tests {
         let request = Request::get(format!("http://{first}/"))
             .body(Body::empty())
             .expect("request");
-        let response = pool
-            .send(routes(first, &[None]), request)
-            .await
-            .expect("a response");
+        let response = answered(pool.send(routes(first, &[None]), request).await);
         assert_eq!(origins(&pool), 1, "a request is in flight");
         drop(response);
         assert_eq!(origins(&pool), 0, "its connection was abandoned");
@@ -1875,13 +2120,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_expired_connection_is_dropped_at_the_next_checkout() {
         let made = AtomicUsize::new(0);
-        let origins = Origins::new(move || {
-            let number = made.fetch_add(1, Ordering::SeqCst);
-            Origin::new(number, |_, _| Unused {
-                http1_since: None,
-                http2: true,
-            })
-        });
+        let origins = Origins::new(
+            move || {
+                let number = made.fetch_add(1, Ordering::SeqCst);
+                Origin::new(number, |_, _| Unused {
+                    http1_since: None,
+                    http2: true,
+                })
+            },
+            Arc::new(|| None),
+        );
         let dst = Dst::from_uri(&Uri::from_static("https://example.com/")).expect("origin");
         let advance = tokio::time::advance;
 
@@ -1969,8 +2217,8 @@ mod tests {
             pool.send(vec![Dst::from_uri(&origin).expect("origin")], request)
         };
 
-        let used = send().await.expect("a response");
-        drop(send().await.expect("a response"));
+        let used = answered(send().await);
+        drop(answered(send().await));
         pause();
         sleep(POOL_IDLE * 2).await;
         assert!(endings.try_recv().is_err(), "a request was using it");
@@ -1987,6 +2235,230 @@ mod tests {
             "{elapsed:?}"
         );
         assert_eq!(origins(&pool), 0);
+    }
+
+    /// A network the test leaves by adding to the number it sends.
+    fn network() -> (tokio::sync::watch::Sender<u64>, Arc<StayFn>) {
+        let (number, now) = tokio::sync::watch::channel(0);
+        (number, Arc::new(move || Some(Stay::current(&now))))
+    }
+
+    /// The connections of a network that was left close at once; one to this
+    /// host stays, and so do those of the next network.
+    #[tokio::test]
+    async fn idle_connections_close_when_their_network_is_left() {
+        let (number, network) = network();
+        let pool = Pool::on(Timeouts::default(), Trust::platform(), network);
+        let origin = answering("origin").await;
+        let proxy = answering("proxy").await.port();
+        // A reaper that starts for the connection to this host closes the
+        // other one too.
+        body(&pool, routes(origin, &[None]), origin).await;
+        let proxied = async || {
+            let mut routes = routes(origin, &[Some(proxy)]);
+            routes[0].stay = pool.stay();
+            assert_eq!(body(&pool, routes, origin).await, "proxy");
+        };
+        for _ in 0..2 {
+            proxied().await;
+            assert_eq!(origins(&pool), 2);
+            number.send_modify(|number| *number += 1);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while origins(&pool) == 2 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("it does not wait for the idle timeout");
+            assert_eq!(origins(&pool), 1);
+        }
+    }
+
+    /// As above, when the network is left before the task that closes them
+    /// first runs.
+    #[tokio::test]
+    async fn an_idle_connection_closes_when_its_network_is_left_at_once() {
+        let (number, network) = network();
+        let pool = Pool::on(Timeouts::default(), Trust::platform(), network);
+        let origin = answering("origin").await;
+        let mut routes = routes(origin, &[None]);
+        routes[0].stay = pool.stay();
+        body(&pool, routes, origin).await;
+        assert_eq!(origins(&pool), 1);
+        number.send_modify(|number| *number += 1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while origins(&pool) > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("it does not wait for the idle timeout");
+    }
+
+    /// A request given routes of a network that was left comes back for new
+    /// ones, though a connection is waiting for it.
+    #[tokio::test]
+    async fn a_request_for_a_network_that_was_left_comes_back_unsent() {
+        let (number, network) = network();
+        let pool = Pool::on(Timeouts::default(), Trust::platform(), network);
+        let origin = answering("origin").await;
+        let mut routes = routes(origin, &[None]);
+        routes[0].stay = pool.stay();
+        body(&pool, routes.clone(), origin).await;
+        number.send_modify(|number| *number += 1);
+        let request = Request::get("http://example.com/")
+            .body(Body::empty())
+            .expect("request");
+        match pool.send(routes, request).await.expect("no failure") {
+            Sent::Moved(request) => assert_eq!(request.uri(), "http://example.com/"),
+            Sent::Answered(..) => panic!("it was sent"),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_connection_that_leaves_the_host_belongs_to_a_network() {
+        let (_number, network) = network();
+        for (uri, leaves) in [
+            ("http://example.com/", true),
+            ("http://192.0.2.1/", true),
+            ("http://localhost.example.com/", true),
+            ("http://LOCALHOST/", false),
+            ("http://app.localhost/", false),
+            ("http://127.0.0.2/", false),
+            ("http://[::1]/", false),
+        ] {
+            let dst = || Dst::from_uri(&uri.parse().expect("uri")).expect("origin");
+            let direct = dst().routes(&Setting::Direct, network()).await;
+            assert_eq!(direct.expect("routed")[0].stay.is_some(), leaves, "{uri}");
+            // A proxy on this host sends it on over the network.
+            let proxy = crate::Proxy::new("http://127.0.0.1:3128").expect("proxy");
+            let proxied = dst().routes(&Setting::Fixed(proxy), network()).await;
+            assert!(proxied.expect("routed")[0].stay.is_some(), "{uri}");
+        }
+    }
+
+    /// How long `wait` takes to fail from now, and as what.
+    async fn failure(wait: &mut Wait) -> (Duration, ErrorKind) {
+        let start = tokio::time::Instant::now();
+        let error = std::future::poll_fn(|cx| wait.poll_failed(cx)).await;
+        // tokio's timer rounds up to its next millisecond.
+        let elapsed = Duration::from_secs(start.elapsed().as_secs());
+        (elapsed, error.kind())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exchange_fails_a_grace_period_after_its_network_is_left() {
+        const READ_STALL: Duration = Duration::from_secs(30);
+        let second = Duration::from_secs(1);
+        let (number, network) = network();
+        let progress = Arc::<Progress>::default();
+        let wait = |read_stall| Wait::new(read_stall, progress.clone(), None, network());
+
+        let mut stays = wait(READ_STALL);
+        assert_eq!(
+            failure(&mut stays).await,
+            (READ_STALL, ErrorKind::Timeout(TimeoutKind::ReadStall))
+        );
+
+        // The network is left while the first of these waits, and before the
+        // other two start to.
+        let mut leaves = wait(READ_STALL);
+        let mut progresses = wait(READ_STALL);
+        let mut short = wait(second);
+        let leave = async {
+            tokio::time::sleep(second * 10).await;
+            number.send_modify(|number| *number += 1);
+        };
+        let (failed, ()) = tokio::join!(failure(&mut leaves), leave);
+        assert_eq!(failed, (second * 10 + GRACE, ErrorKind::NetworkChanged));
+
+        let progressing = async {
+            tokio::time::sleep(second * 2).await;
+            progress.record();
+        };
+        let (failed, ()) = tokio::join!(failure(&mut progresses), progressing);
+        assert_eq!(failed, (second * 2 + GRACE, ErrorKind::NetworkChanged));
+        assert_eq!(
+            failure(&mut short).await,
+            (second, ErrorKind::NetworkChanged)
+        );
+    }
+
+    /// The error of an HTTP/2 connection whose I/O fails as `kind`.
+    fn h2_error(kind: std::io::ErrorKind) -> h2::Error {
+        use std::io::Result;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct Failing(std::io::ErrorKind);
+
+        impl tokio::io::AsyncRead for Failing {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<Result<()>> {
+                Poll::Ready(Err(self.0.into()))
+            }
+        }
+
+        impl tokio::io::AsyncWrite for Failing {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &[u8],
+            ) -> Poll<Result<usize>> {
+                Poll::Ready(Err(self.0.into()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime")
+            .block_on(h2::client::handshake(Failing(kind)))
+            .err()
+            .expect("the preface cannot be written")
+    }
+
+    #[test]
+    fn a_connection_that_breaks_once_its_network_is_left_failed_for_that() {
+        let (number, network) = network();
+        let wait = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async { Wait::new(POOL_IDLE, Arc::default(), None, network()) });
+        let broken = || {
+            let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+            Error::with_source(ErrorKind::Protocol, reset)
+        };
+        assert_eq!(wait.explain(broken()).kind(), ErrorKind::Protocol);
+        number.send_modify(|number| *number += 1);
+        assert_eq!(wait.explain(broken()).kind(), ErrorKind::NetworkChanged);
+        let invalid = Error::with_source(ErrorKind::Protocol, "an invalid header");
+        assert_eq!(wait.explain(invalid).kind(), ErrorKind::Protocol);
+        // hyper's chunked decoder and rustls report malformed data as the
+        // first two.
+        for (kind, explained) in [
+            (std::io::ErrorKind::InvalidInput, ErrorKind::Protocol),
+            (std::io::ErrorKind::InvalidData, ErrorKind::Protocol),
+            (std::io::ErrorKind::BrokenPipe, ErrorKind::NetworkChanged),
+        ] {
+            let http1 = Error::with_source(ErrorKind::Protocol, std::io::Error::from(kind));
+            assert_eq!(wait.explain(http1).kind(), explained, "HTTP/1.1, {kind}");
+            let http2 = Error::with_source(ErrorKind::Protocol, h2_error(kind));
+            assert_eq!(wait.explain(http2).kind(), explained, "HTTP/2, {kind}");
+        }
+        let body = Error::with_source(ErrorKind::Body, std::io::Error::other("the caller's"));
+        assert_eq!(wait.explain(body).kind(), ErrorKind::Body);
     }
 
     // A PAC script's list, in order: a proxy that refuses the connection
@@ -2021,7 +2493,6 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::{TcpListener, TcpStream};
         use std::sync::mpsc::channel;
-        use std::time::Duration;
 
         const BOUND: Duration = Duration::from_secs(10);
 
@@ -2201,6 +2672,7 @@ mod tests {
                     port,
                     auth: None,
                 }),
+                stay: None,
             })
             .collect();
         let request = Request::get("https://example.com/")
@@ -2264,11 +2736,79 @@ mod tests {
         assert!(!request.headers().contains_key(header::PROXY_AUTHORIZATION));
     }
 
+    /// RFC 9113 §8.3.1: `:authority` never holds user information.
+    #[tokio::test]
+    async fn http2_sends_the_authority_without_userinfo() {
+        use hyper::service::service_fn;
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let service = service_fn(|request: Request<hyper::body::Incoming>| async move {
+                http::Response::builder()
+                    .header(header::LOCATION, request.uri().to_string())
+                    .body(Body::empty())
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server), service)
+                .await;
+        });
+        let (sender, driver) = http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+            .await
+            .expect("handshake");
+        tokio::spawn(driver);
+        let sender = Http2Sender {
+            sender,
+            progress: Arc::default(),
+            stalled: Arc::default(),
+        };
+        for (uri, sent) in [
+            (
+                "https://user:secret@example.com:8443/a?b",
+                "https://example.com:8443/a?b",
+            ),
+            ("https://user@[::1]", "https://[::1]/"),
+            ("https://example.com/a", "https://example.com/a"),
+        ] {
+            let request = Request::get(uri).body(Body::empty()).expect("request");
+            let response = sender.clone().call(request).await.expect("a response");
+            assert_eq!(response.headers()[header::LOCATION], sent);
+        }
+    }
+
     #[test]
     fn a_uri_without_an_http_origin_cannot_connect() {
-        for uri in ["/relative", "ftp://example.com/"] {
+        for uri in [
+            "/relative",
+            "ftp://example.com/",
+            "http://[user:secret@host]/",
+        ] {
             let error = Dst::from_uri(&uri.parse().expect("uri")).expect_err(uri);
             assert_eq!(error.kind(), ErrorKind::Connect);
+        }
+    }
+
+    #[test]
+    fn an_invalid_port_cannot_connect_and_an_empty_one_is_the_default() {
+        for uri in [
+            "http://example.com:99999/",
+            "https://example.com:65536/",
+            "http://example.com:http/",
+            "http://example.com:+80/",
+            "http://user:80@example.com:99999/",
+            "http://[::1]:99999/",
+            "http://[::1]8080/",
+        ] {
+            let error = Dst::from_uri(&uri.parse().expect("uri")).expect_err(uri);
+            assert_eq!(error.kind(), ErrorKind::Connect, "{uri}");
+        }
+        for (uri, port) in [
+            ("http://example.com:/", 80),
+            ("https://[::1]:/", 443),
+            ("https://user:99999@example.com/", 443),
+            ("http://user:secret@example.com:65535/", 65535),
+        ] {
+            let dst = Dst::from_uri(&uri.parse().expect("uri")).expect(uri);
+            assert_eq!(dst.port, port, "{uri}");
         }
     }
 
