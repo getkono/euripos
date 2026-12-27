@@ -19,6 +19,7 @@ use tokio::time::Instant;
 
 use crate::NetworkId;
 use crate::monitor::{NetworkMonitor, Stay};
+use crate::platform::RoundTrip;
 
 /// How long until a sample counts half as much as a new one: the value
 /// Chromium's estimator uses. This and the constants below are placeholders
@@ -220,18 +221,22 @@ impl Estimator {
             .map_or_else(NetworkQuality::new, Memory::quality)
     }
 
-    /// Adds a sample a connection made during `stay` measured.
+    /// Adds a sample a connection made during `stay` measured, and returns
+    /// whether it did.
     ///
     /// It is dropped where the network has no identity, since two unknown
-    /// networks are not one, and where the connection's network is gone.
-    pub(crate) fn record(&self, stay: &Stay, sample: Sample) {
+    /// networks are not one, and where the connection's network is gone. The
+    /// network is the one the monitor published last, which for a moment
+    /// after a change is the one the device left (docs/design/estimator.md,
+    /// "Known limits").
+    pub(crate) fn record(&self, stay: &Stay, sample: Sample) -> bool {
         // In this order: a stay is over before the facts that ended it can be
-        // read, so one that is not over yet was on the network just read.
+        // read, so one that is not over yet belongs to the network just read.
         let Some(network) = (self.current)() else {
-            return;
+            return false;
         };
         if stay.is_over() {
-            return;
+            return false;
         }
         let quality = self.update(network, |memory, now| match sample {
             Sample::Rtt(rtt) => add(&mut memory.rtt, rtt.as_secs_f64(), now),
@@ -244,6 +249,7 @@ impl Estimator {
             throughput = ?quality.throughput,
             "network quality sampled"
         );
+        true
     }
 
     /// Takes each estimate of `prior` for `network` that there is none of yet.
@@ -472,18 +478,25 @@ pub(crate) struct Observed<IO> {
     /// report the network: there is nothing to measure.
     meter: Option<Arc<Meter>>,
     /// Reads the platform's round-trip time of `io`.
-    rtt: fn(&IO) -> Option<Duration>,
+    rtt: fn(&IO) -> Option<RoundTrip>,
     /// When it was last read.
     rtt_at: Option<Instant>,
+    /// [`RoundTrip::acked`] of the last one the estimator took.
+    rtt_acked: Option<u64>,
 }
 
 impl<IO> Observed<IO> {
-    pub(crate) fn new(io: IO, meter: Option<Arc<Meter>>, rtt: fn(&IO) -> Option<Duration>) -> Self {
+    pub(crate) fn new(
+        io: IO,
+        meter: Option<Arc<Meter>>,
+        rtt: fn(&IO) -> Option<RoundTrip>,
+    ) -> Self {
         Self {
             io,
             meter,
             rtt,
             rtt_at: None,
+            rtt_acked: None,
         }
     }
 }
@@ -511,7 +524,14 @@ impl<IO: AsyncRead + Unpin> AsyncRead for Observed<IO> {
                 .is_none_or(|at| now.saturating_duration_since(at) >= RTT_INTERVAL)
             {
                 this.rtt_at = Some(now);
-                meter.record((this.rtt)(&this.io).map(Sample::Rtt));
+                // While a connection only receives, its round-trip time stays
+                // the one measured before: that is not another sample.
+                if let Some(rtt) = (this.rtt)(&this.io)
+                    && this.rtt_acked != Some(rtt.acked)
+                    && meter.estimator.record(&meter.stay, Sample::Rtt(rtt.time))
+                {
+                    this.rtt_acked = Some(rtt.acked);
+                }
             }
         }
         read
@@ -551,7 +571,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for Observed<IO> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
@@ -561,6 +581,7 @@ mod tests {
     use super::{Estimator, HALF_LIFE, Meter, NETWORKS, NetworkQuality, Observed, Sample};
     use crate::NetworkId;
     use crate::monitor::Stay;
+    use crate::platform::RoundTrip;
 
     fn network(number: usize) -> NetworkId {
         NetworkId::from_key(&number)
@@ -676,7 +697,7 @@ mod tests {
     fn connection(
         estimator: &Arc<Estimator>,
         stay: Stay,
-        rtt: fn(&DuplexStream) -> Option<Duration>,
+        rtt: fn(&DuplexStream) -> Option<RoundTrip>,
     ) -> (Observed<DuplexStream>, DuplexStream, Arc<Meter>) {
         let (near, far) = duplex(1 << 20);
         let meter = Meter::new(estimator.clone(), stay);
@@ -792,7 +813,10 @@ mod tests {
         let (estimator, stay, _number) = estimator();
         let (mut near, mut far, _meter) = connection(&estimator, stay, |_| {
             READS.fetch_add(1, Ordering::Relaxed);
-            Some(millis(40))
+            Some(RoundTrip {
+                time: millis(40),
+                acked: 1,
+            })
         });
         receive(&mut near, &mut far, 1, 1, millis(1)).await;
         assert_eq!(estimator.quality(network(0)).rtt(), Some(millis(40)));
@@ -802,6 +826,49 @@ mod tests {
         assert_eq!(READS.load(Ordering::Relaxed), 2);
         advance(Duration::from_mins(1)).await;
         assert_eq!(READS.load(Ordering::Relaxed), 2, "an idle one is not read");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_trip_time_counts_once_until_it_is_measured_again() {
+        static ACKED: AtomicU64 = AtomicU64::new(1);
+        let (estimator, stay, _number) = estimator();
+        let (mut near, mut far, _meter) = connection(&estimator, stay.clone(), |_| {
+            Some(RoundTrip {
+                time: millis(100),
+                acked: ACKED.load(Ordering::Relaxed),
+            })
+        });
+        receive(&mut near, &mut far, 1, 1, millis(1)).await;
+        // A download that sends nothing for as long as a half-life.
+        receive(&mut near, &mut far, 60, 1, HALF_LIFE / 60).await;
+        estimator.record(&stay, Sample::Rtt(millis(400)));
+        // (100 / 2 + 400) / (1 / 2 + 1)
+        assert_eq!(estimator.quality(network(0)).rtt(), Some(millis(300)));
+
+        ACKED.store(2, Ordering::Relaxed);
+        receive(&mut near, &mut far, 1, 1, Duration::from_secs(1)).await;
+        let rtt = estimator.quality(network(0)).rtt().expect("an estimate");
+        assert!(rtt < millis(300), "{rtt:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_trip_time_dropped_before_the_network_is_known_is_read_again() {
+        static KNOWN: AtomicBool = AtomicBool::new(false);
+        let (_number, now) = watch::channel(0);
+        let estimator = Arc::new(Estimator::on(|| {
+            KNOWN.load(Ordering::Relaxed).then(|| network(0))
+        }));
+        let (mut near, mut far, _meter) = connection(&estimator, Stay::current(&now), |_| {
+            Some(RoundTrip {
+                time: millis(40),
+                acked: 1,
+            })
+        });
+        receive(&mut near, &mut far, 1, 1, millis(1)).await;
+        KNOWN.store(true, Ordering::Relaxed);
+        assert_eq!(estimator.quality(network(0)).rtt(), None);
+        receive(&mut near, &mut far, 1, 1, Duration::from_secs(1)).await;
+        assert_eq!(estimator.quality(network(0)).rtt(), Some(millis(40)));
     }
 
     #[tokio::test]

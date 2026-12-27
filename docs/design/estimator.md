@@ -46,13 +46,13 @@ For a network with no identity:
 
 Option 1 in each. `crates/euripos/src/estimator.rs` holds it.
 
-**Input.** `Estimator::record(&Stay, Sample)` takes a `Sample::Rtt` or a `Sample::Throughput` from any transport. It drops a sample when the current network has no identity or the stay the connection was made in is over, so a connection that outlives its network adds nothing to the next one.
+**Input.** `Estimator::record(&Stay, Sample)` takes a `Sample::Rtt` or a `Sample::Throughput` from any transport. It drops a sample when the current network has no identity or the stay the connection was made in is over, so a connection that outlives its network adds nothing to the next one. "Known limits" has the exception.
 
 **TCP.** `Observed` wraps the stream the platform opened, below TLS and below a proxy's tunnel, and passes every call on unchanged. It measures only a connection that belongs to a stay: one to this host has none, and is not measured.
 
 | Estimate | Sample | Rules |
 |---|---|---|
-| Round-trip time | `platform::round_trip_time`: the kernel's smoothed value on Linux and Android, none elsewhere | Read when bytes arrive, at the first ones and then at most once a second. None from a peer on this host, such as a local proxy |
+| Round-trip time | `platform::round_trip_time`: the kernel's smoothed value on Linux and Android, none elsewhere | Read when bytes arrive, at the first ones and then at most once a second. It is a sample only if the peer has acknowledged sent bytes (`tcpi_bytes_acked`) since the last one taken from the connection. None from a peer on this host, such as a local proxy |
 | Throughput | Bytes received on the connection from a response's head to the end of its body, TLS records included, over the time until the last of them | At least 64 KiB over 50 ms to 10 s. The stream waited for the network at least half of that time. A longer body gives a sample each second. Responses that share an HTTP/2 connection are one run |
 
 **Per network.** Each estimate is a mean in which a sample counts half as much for every 60 s since it was taken. Time alone does not change it. A client remembers the 16 networks it measured or was given last. Clones share the estimates; separate clients do not.
@@ -76,7 +76,17 @@ Option 1 in each. `crates/euripos/src/estimator.rs` holds it.
 
 A connection to this host pays one branch per read. The stripped minimal client grows by 27,928 bytes on `x86_64-unknown-linux-gnu` (5,854,400 to 5,882,328, 0.5%), inside its budget ([ADR 0001](../adr/0001-crypto-provider.md)).
 
+**Known limits.**
+
+- *Just after a network change.* The current network is the one the monitor published last. It publishes another only after the platform has been quiet for 50 ms (1 s at most) and a second reading 500 ms later agrees. Until then a connection opened on the new network belongs to the old stay, and what it measures counts for the network the device left. That is normally the first round-trip time of each such connection, and the throughput of a response that arrives in that time. Nothing removes them: they halve with time like any other sample. Once the change is published, the stay is over and the connection adds nothing to either network.
+- *A connection that only receives.* The kernel measures a round trip when sent bytes are acknowledged, so a long HTTP/1.1 download adds one round-trip time and then none until the connection sends again. The estimate can be as old as the last request.
+- *Linux before 4.1*, which some devices updated to Android 10 may still run, does not report the acknowledged bytes. Each connection then gives one round-trip time.
+
 ### Rationale
+
+The kernel keeps reporting its last round-trip time while a connection only receives. Taken each second, that one measurement would count as a new one each time, defeat the decay, and outweigh what other connections measure. `tcpi_bytes_acked` moves exactly when sent bytes are acknowledged. Watching for the client's own writes instead would take the old value when bytes already under way arrive before the acknowledgement, and `tcpi_last_ack_recv` moves with received data too.
+
+Samples from just after a network change could be held until the monitor has had time to publish it. Then no estimate would be there right after a request, on every network, to keep out a few samples on one the device has left; and a monitor that is slower still would let them through.
 
 The transport times its own packets. A request's time to its head (option 2) includes the server's, and the time to connect (option 3) includes name resolution and addresses that did not answer. Reported as a round trip, either is a guess, so a platform that has only those reports none. Windows could supply one through `SIO_TCP_INFO`; no issue asks for it.
 
@@ -93,7 +103,7 @@ Dropping samples of an unnamed network (option 1) keeps two unknown networks fro
 `estimator::tests`, on a paused clock and an in-memory stream:
 - the mean: `a_sample_counts_half_after_each_half_life`, `a_sample_from_a_network_that_is_gone_or_has_no_name_is_dropped`, `the_network_left_alone_the_longest_is_forgotten`;
 - the throughput: `throughput_is_the_rate_a_response_arrives_at`, `a_long_response_is_sampled_while_it_arrives`, `responses_that_share_a_connection_are_measured_together`, `a_response_that_tells_no_rate_is_left_out`, `a_reader_slower_than_the_network_is_not_measured`;
-- the round-trip time: `the_round_trip_time_is_read_once_a_second_while_bytes_arrive`, and `platform::tcp_info::tests::a_peer_on_this_host_has_no_round_trip_time`;
+- the round-trip time: `the_round_trip_time_is_read_once_a_second_while_bytes_arrive`, `a_round_trip_time_counts_once_until_it_is_measured_again`, `a_round_trip_time_dropped_before_the_network_is_known_is_read_again`, and in `platform::tcp_info::tests` `a_peer_on_this_host_has_no_round_trip_time` and `only_an_acknowledgement_of_sent_bytes_counts_as_a_new_measurement`, against the kernel;
 - `a_connection_with_no_network_to_measure_is_not_measured`.
 
 `crates/euripos/tests/estimator.rs` sends real requests over HTTP/1.1, and over HTTP/2 in a tunnel, on the host's own network identity. On a host with no network these tests end early.

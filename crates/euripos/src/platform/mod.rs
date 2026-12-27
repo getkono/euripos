@@ -163,10 +163,21 @@ impl crate::monitor::Source for Unobservable {
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(crate) type Stream = tokio::net::TcpStream;
 
+/// The system's round-trip time of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RoundTrip {
+    pub(crate) time: std::time::Duration,
+    /// How many sent bytes the peer had acknowledged. Only an acknowledgement
+    /// of sent bytes measures a round trip, so while this stays the same
+    /// `time` is the same measurement. Always the same where the system does
+    /// not report it.
+    pub(crate) acked: u64,
+}
+
 /// The system's round-trip time to the peer of `stream`, where the platform
 /// has one to read (docs/design/estimator.md). `TODO(#103)`: Apple's.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub(crate) fn round_trip_time(_stream: &Stream) -> Option<std::time::Duration> {
+pub(crate) fn round_trip_time(_stream: &Stream) -> Option<RoundTrip> {
     None
 }
 
