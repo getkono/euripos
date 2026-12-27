@@ -60,20 +60,28 @@ pub(crate) fn follow(
 
 /// Removes from `headers`, the caller's headers for a request redirected
 /// from `from` to `to`, those that must not follow it (RFC 9110 §15.4):
-/// credentials and `Host` when the origin changes, and the body's headers
-/// when the body is not sent again.
+/// credentials, values marked sensitive and `Host` when the origin changes,
+/// and the body's headers when the body is not sent again.
 pub(crate) fn strip(headers: &mut HeaderMap, from: &Uri, to: &Uri, keep_body: bool) {
     let same_origin = matches!(
         (Dst::from_uri(from), Dst::from_uri(to)),
         (Ok(from), Ok(to)) if from == to
     );
     if !same_origin {
+        let sensitive: Vec<_> = headers
+            .iter()
+            .filter(|(_, value)| value.is_sensitive())
+            .map(|(name, _)| name.clone())
+            .collect();
         for name in [
             header::AUTHORIZATION,
             header::PROXY_AUTHORIZATION,
             header::COOKIE,
             header::HOST,
-        ] {
+        ]
+        .into_iter()
+        .chain(sensitive)
+        {
             headers.remove(name);
         }
     }
@@ -375,6 +383,11 @@ mod tests {
             headers.insert(header::HOST, location("a"));
             headers.insert(header::CONTENT_TYPE, location("text/plain"));
             headers.insert(header::ACCEPT, location("*/*"));
+            // One sensitive value takes the whole header with it.
+            let mut key = location("secret");
+            key.set_sensitive(true);
+            headers.insert("x-api-key", location("public"));
+            headers.append("x-api-key", key);
             headers
         };
         let from: Uri = "https://a/x".parse().expect("a URI");
@@ -394,7 +407,9 @@ mod tests {
             ] {
                 assert_eq!(stripped.contains_key(&name), kept, "{name} to {to}");
             }
+            assert_eq!(stripped.contains_key("x-api-key"), kept, "to {to}");
             assert!(stripped.contains_key(header::CONTENT_TYPE));
+            assert!(stripped.contains_key(header::ACCEPT));
         }
         let mut stripped = headers();
         strip(&mut stripped, &from, &from, false);

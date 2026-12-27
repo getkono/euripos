@@ -279,6 +279,7 @@ impl euripos::ClientBuilder
 pub fn euripos::ClientBuilder::build(self) -> euripos::Client
 pub fn euripos::ClientBuilder::connect_timeout(self, core::time::Duration) -> Self
 pub fn euripos::ClientBuilder::cookie_store(self, bool) -> Self
+pub fn euripos::ClientBuilder::default_headers(self, http::header::map::HeaderMap) -> Self
 pub fn euripos::ClientBuilder::extra_root_certificates(self, impl core::iter::traits::collect::IntoIterator<Item = euripos::Certificate>) -> Self
 pub fn euripos::ClientBuilder::identity(self, euripos::Identity) -> Self
 pub fn euripos::ClientBuilder::max_redirects(self, u32) -> Self
@@ -290,6 +291,7 @@ pub fn euripos::ClientBuilder::proxy(self, euripos::Proxy) -> Self
 pub fn euripos::ClientBuilder::read_stall_timeout(self, core::time::Duration) -> Self
 pub fn euripos::ClientBuilder::tls_timeout(self, core::time::Duration) -> Self
 pub fn euripos::ClientBuilder::total_timeout(self, core::time::Duration) -> Self
+pub fn euripos::ClientBuilder::user_agent(self, http::header::value::HeaderValue) -> Self
 impl core::default::Default for euripos::ClientBuilder
 pub fn euripos::ClientBuilder::default() -> Self
 impl core::fmt::Debug for euripos::ClientBuilder

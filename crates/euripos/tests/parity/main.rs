@@ -5,6 +5,7 @@
 mod body;
 mod cookies;
 mod decompress;
+mod headers;
 mod json;
 mod multipart;
 mod redirect;
