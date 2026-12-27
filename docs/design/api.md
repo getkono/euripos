@@ -185,6 +185,38 @@ Computing it (option 2) leaves no second copy that could disagree with the facts
 
 `facts::tests::every_metering_and_constraint_has_its_cost_class` checks all sixteen pairs, and the match in `cost_class` names every variant, so a new one does not compile until it is given a class. `unknown_facts_report_unknown_rather_than_a_likely_value` covers a network nothing is known about.
 
+## Network quality
+
+### Problem
+
+A caller that sizes its transfers, picks an image quality or decides how long to wait needs to know how fast the network is, and the client has measured it. An app that starts again on a known network should not begin from nothing.
+
+### Constraints
+
+- Principle 4: an estimate nothing measured is unknown.
+- An estimate belongs to a network, and the network may change between two calls.
+- A `NetworkId` means nothing to another process.
+- Estimates will be added.
+
+### Alternatives
+
+1. `Client::network_quality(&self, NetworkId) -> NetworkQuality` and `Client::seed_network_quality(&self, NetworkId, &NetworkQuality)`.
+2. `Client::network_quality(&self)`, for the current network.
+3. The estimates as facts of `NetworkFacts`.
+4. A store the app implements and gives to the builder.
+
+### Choice
+
+Option 1. `NetworkQuality` has private fields, the getters `rtt() -> Option<Duration>` and `throughput() -> Option<u64>` (bytes per second), and `new`, `with_rtt` and `with_throughput` to build one from saved values. It is `Clone` but not `Copy`. Both methods return at once and need no runtime. What the estimates are is designed in [estimator.md](estimator.md).
+
+### Rationale
+
+Naming the network lets a caller save what it measured on the network it just left, and rules out giving a prior to the wrong one. Option 2 has to wait for the first reading of the network, as `network_facts` does, and is one call away: `client.network_quality(client.network_facts().network()?)`. The facts (option 3) are what the platform reports, once per process; an estimate is one client's measurement, and would make `watch_network_facts` report a change with each sample. A store (option 4) is weighed in [estimator.md](estimator.md), "Priors". An estimate is an `Option` because `None` has no likely value to be mistaken for.
+
+### Validated by
+
+`crates/euripos/tests/estimator.rs`; the snapshot records the signatures.
+
 ## Lifecycle
 
 ### Problem

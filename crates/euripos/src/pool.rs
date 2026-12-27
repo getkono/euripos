@@ -53,6 +53,7 @@ use tokio_rustls::client::TlsStream;
 use tower_layer::layer_fn;
 use tower_service::Service;
 
+use crate::estimator::{self, Estimator, Meter, Observed, Receiving};
 use crate::monitor::{NetworkMonitor, Stay};
 use crate::proxy::{Hop, Setting};
 use crate::timeout::{POOL_IDLE, Progress, Stall, Timeouts, deadline, until};
@@ -156,6 +157,14 @@ impl Dst {
     fn forwarded(&self) -> bool {
         self.proxy.is_some() && !self.tls
     }
+
+    /// Whether `status` is a proxy's refusal of a request sent to it whole.
+    ///
+    /// Such a proxy answers for itself only when it refuses the request; no
+    /// origin sends a `407` (RFC 9110 §15.5.8).
+    fn refused(&self, status: StatusCode) -> bool {
+        self.forwarded() && status == StatusCode::PROXY_AUTHENTICATION_REQUIRED
+    }
 }
 
 /// Whether `host` names this host.
@@ -183,6 +192,7 @@ pub(crate) struct Pool {
     send: Box<SendFn>,
     network: Arc<StayFn>,
     set_suspended: Box<dyn Fn(bool) + Send + Sync>,
+    estimator: Arc<Estimator>,
     /// How many origins the pool holds an entry for.
     #[cfg(test)]
     origins: Box<dyn Fn() -> usize + Send + Sync>,
@@ -217,7 +227,8 @@ impl Pool {
 
     /// A pool on the network `network` reports.
     pub(crate) fn on(timeouts: Timeouts, trust: Trust, network: Arc<StayFn>) -> Self {
-        let connector = Connector { timeouts, trust };
+        let connector = Connector::new(timeouts, trust);
+        let estimator = connector.estimator.clone();
         let make = move || {
             let service = negotiate::builder()
                 .connect(connector.clone())
@@ -303,13 +314,9 @@ impl Pool {
                                 continue;
                             }
                         };
-                    // A proxy that forwards the request answers for itself only
-                    // when it refuses it; no origin sends a `407` (RFC 9110
-                    // §15.5.8). The lease is dropped unreleased, so the
-                    // connection is closed.
-                    if dst.forwarded()
-                        && response.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED
-                    {
+                    // The lease is dropped unreleased, so the connection is
+                    // closed.
+                    if dst.refused(response.status()) {
                         return Err(Error::new(ErrorKind::ProxyAuthRequired));
                     }
                     return Ok(Sent::Answered(response, lease));
@@ -320,6 +327,7 @@ impl Pool {
             send: Box::new(send),
             network,
             set_suspended,
+            estimator,
             #[cfg(test)]
             origins: count,
         }
@@ -329,6 +337,11 @@ impl Pool {
     /// request sent now.
     pub(crate) fn stay(&self) -> Option<Stay> {
         (self.network)()
+    }
+
+    /// What the pool's connections measured of each network.
+    pub(crate) fn estimator(&self) -> &Estimator {
+        &self.estimator
     }
 
     /// Suspends the pool, or resumes it. See [`Origins::set_suspended`].
@@ -726,7 +739,10 @@ async fn exchange(
     })
     .await?;
     let error = match sent {
-        Ok(response) => return Ok(Exchanged::Answered(response, lease)),
+        Ok(response) => {
+            lease.receiving = lease.meter.as_ref().map(Meter::receive);
+            return Ok(Exchanged::Answered(response, lease));
+        }
         Err(error) => error,
     };
     let (error, unsent) = unsent(error);
@@ -820,6 +836,9 @@ fn try_clone(request: &Request<Body>) -> Option<Request<Body>> {
 /// unusable, so it is closed rather than handed to the next request
 /// mid-exchange.
 pub(crate) struct Lease {
+    /// Held from the response's head to its end. Dropped before `connection`,
+    /// which the next request may have at once.
+    receiving: Option<Receiving>,
     connection: Box<dyn Exchange>,
     /// Whether the connection was made for an earlier request.
     reused: bool,
@@ -829,8 +848,14 @@ pub(crate) struct Lease {
     /// The mark of an HTTP/2 connection that stalled.
     stalled: Option<Arc<AtomicBool>>,
     stay: Option<Stay>,
+    /// What measures the connection.
+    meter: Option<Arc<Meter>>,
     clean: bool,
 }
+
+/// What a [`Lease`] keeps of the connection it is for: its mark, the record of
+/// its request's progress, and what measures it.
+type Marks<T> = ((Arc<AtomicBool>, Arc<T>), Option<Arc<Meter>>);
 
 impl Lease {
     /// `stay` is the one `connection` belongs to, `http1` the marks of an
@@ -840,13 +865,15 @@ impl Lease {
         reused: bool,
         in_flight: InFlight<S>,
         stay: Option<Stay>,
-        http1: Option<(Arc<AtomicBool>, Arc<Upload>)>,
-        http2: Option<(Arc<AtomicBool>, Arc<Progress>)>,
+        http1: Option<Marks<Upload>>,
+        http2: Option<Marks<Progress>>,
     ) -> Self
     where
         CheckedOut<C, S>: Exchange + 'static,
         S: Clone + Send + 'static,
     {
+        let (http1, http1_meter) = http1.unzip();
+        let (http2, http2_meter) = http2.unzip();
         let (abandoned, upload) = http1.unzip();
         let (stalled, http2) = http2.unzip();
         let progress = upload
@@ -865,6 +892,8 @@ impl Lease {
             progress,
             stalled,
             stay,
+            meter: http1_meter.or(http2_meter).flatten(),
+            receiving: None,
             clean: false,
         }
     }
@@ -1042,6 +1071,17 @@ where
 struct Connector {
     timeouts: Timeouts,
     trust: Trust,
+    estimator: Arc<Estimator>,
+}
+
+impl Connector {
+    fn new(timeouts: Timeouts, trust: Trust) -> Self {
+        Self {
+            timeouts,
+            trust,
+            estimator: Arc::default(),
+        }
+    }
 }
 
 impl Service<Dst> for Connector {
@@ -1054,7 +1094,12 @@ impl Service<Dst> for Connector {
     }
 
     fn call(&mut self, dst: Dst) -> Self::Future {
-        let Self { timeouts, trust } = self.clone();
+        let Self {
+            timeouts,
+            trust,
+            estimator,
+        } = self.clone();
+        let meter = dst.stay.clone().map(|stay| Meter::new(estimator, stay));
         Box::pin(async move {
             let (host, port) = match &dst.proxy {
                 Some(proxy) => (proxy.host.as_str(), proxy.port),
@@ -1062,6 +1107,7 @@ impl Service<Dst> for Connector {
             };
             let tcp = until(deadline(timeouts.connect), TimeoutKind::Connect, async {
                 let tcp = platform::connect(host, port).await?;
+                let tcp = Observed::new(tcp, meter.clone(), platform::round_trip_time);
                 match &dst.proxy {
                     Some(proxy) if dst.tls => tunnel(tcp, &dst, proxy).await.map(Raw::Tunnel),
                     _ => Ok(Raw::Tcp(tcp)),
@@ -1074,7 +1120,9 @@ impl Service<Dst> for Connector {
                         Some(proxy) => Form::Absolute(proxy.auth.clone()),
                         None => Form::Origin,
                     };
+                    estimator::protocol_chosen(false, false);
                     return Ok(Connection {
+                        meter,
                         io: Io::Tcp(tcp),
                         form,
                         h2: false,
@@ -1101,7 +1149,9 @@ impl Service<Dst> for Connector {
                     (Io::Tunnel(Box::new(tls)), h2)
                 }
             };
+            estimator::protocol_chosen(true, h2);
             Ok(Connection {
+                meter,
                 io,
                 form: Form::Origin,
                 h2,
@@ -1118,7 +1168,7 @@ impl Service<Dst> for Connector {
 /// A `407` fails as [`ErrorKind::ProxyAuthRequired`]; any other refusal, or
 /// a broken exchange, as [`ErrorKind::Connect`]. Only a broken exchange
 /// gives way to the next route ([`fails_over`]).
-async fn tunnel(tcp: platform::Stream, dst: &Dst, proxy: &Hop) -> Result<Tunnel, Error> {
+async fn tunnel(tcp: Stream, dst: &Dst, proxy: &Hop) -> Result<Tunnel, Error> {
     fn connect(error: impl Into<BoxError>) -> Error {
         Error::with_source(ErrorKind::Connect, error)
     }
@@ -1151,19 +1201,24 @@ async fn tunnel(tcp: platform::Stream, dst: &Dst, proxy: &Hop) -> Result<Tunnel,
     }
 }
 
+/// A connection the platform opened, measured as it is read.
+type Stream = Observed<platform::Stream>;
+
 /// A tunnel through a proxy to an origin.
 type Tunnel = TokioIo<Upgraded>;
 
 /// A connection before TLS: to the origin or to a proxy, or a tunnel
 /// through a proxy.
 enum Raw {
-    Tcp(platform::Stream),
+    Tcp(Stream),
     Tunnel(Tunnel),
 }
 
 /// An open connection, the form HTTP/1.1 requests take on it, and whether
 /// ALPN chose HTTP/2 on it.
 struct Connection {
+    /// What measures it, when there is a network to measure.
+    meter: Option<Arc<Meter>>,
     io: Io,
     form: Form,
     h2: bool,
@@ -1181,8 +1236,8 @@ enum Form {
 
 /// The byte stream under a connection.
 enum Io {
-    Tcp(platform::Stream),
-    Tls(Box<TlsStream<platform::Stream>>),
+    Tcp(Stream),
+    Tls(Box<TlsStream<Stream>>),
     Tunnel(Box<TlsStream<Tunnel>>),
 }
 
@@ -1526,6 +1581,7 @@ where
             Ok(Http1Sender {
                 sender,
                 form: connection.form,
+                meter: connection.meter,
                 abandoned: Arc::default(),
                 upload,
                 used: false,
@@ -1567,6 +1623,7 @@ where
             });
             Ok(Http2Sender {
                 sender,
+                meter: connection.meter,
                 reused: false,
                 progress: Arc::default(),
                 stalled: Arc::default(),
@@ -1663,6 +1720,7 @@ where
 /// Sends requests over one HTTP/1.1 connection, one at a time.
 struct Http1Sender {
     sender: http1::SendRequest<Uploading>,
+    meter: Option<Arc<Meter>>,
     form: Form,
     /// Set when a request was abandoned mid-exchange, after which the
     /// connection is never reused.
@@ -1677,8 +1735,9 @@ struct Http1Sender {
 
 impl Http1Sender {
     /// What a [`Lease`] of this connection marks it by.
-    fn marks(&self) -> (Arc<AtomicBool>, Arc<Upload>) {
-        (self.abandoned.clone(), self.upload.clone())
+    fn marks(&self) -> Marks<Upload> {
+        let marks = (self.abandoned.clone(), self.upload.clone());
+        (marks, self.meter.clone())
     }
 
     /// Whether the connection was not made for the request that has it: an
@@ -1748,6 +1807,7 @@ impl Service<Request<Body>> for Http1Sender {
 /// Each clone is checked out for one request, whose progress it records.
 struct Http2Sender {
     sender: http2::SendRequest<Metered>,
+    meter: Option<Arc<Meter>>,
     /// Whether this is a clone: [`Shared`] gives the original to the request
     /// it made the connection for, and clones to the others.
     reused: bool,
@@ -1761,8 +1821,9 @@ struct Http2Sender {
 impl Http2Sender {
     /// What a [`Lease`] of this connection marks it by, and where it records
     /// the progress of its request.
-    fn marks(&self) -> (Arc<AtomicBool>, Arc<Progress>) {
-        (self.stalled.clone(), self.progress.clone())
+    fn marks(&self) -> Marks<Progress> {
+        let marks = (self.stalled.clone(), self.progress.clone());
+        (marks, self.meter.clone())
     }
 }
 
@@ -1770,6 +1831,7 @@ impl Clone for Http2Sender {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
+            meter: self.meter.clone(),
             reused: true,
             progress: Arc::default(),
             stalled: self.stalled.clone(),
@@ -1878,10 +1940,10 @@ fn host_header(authority: &Authority, scheme: Option<&Scheme>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoxError, Dst, Form, GRACE, Hop, Http1Io, Http1Sender, Http2Sender, Io, Lease, Origin,
-        Origins, POOL_IDLE, Pool, Progress, Refused, Sent, Setting, Stay, StayFn, TokioExecutor,
-        TokioIo, Unused, Wait, absolute_form, fails_over, http1, http2, origin_form, platform,
-        shared, unsent,
+        BoxError, Dst, Form, GRACE, Hop, Http1Io, Http1Sender, Http2Sender, Io, Lease, Observed,
+        Origin, Origins, POOL_IDLE, Pool, Progress, Refused, Sent, Setting, Stay, StayFn,
+        TokioExecutor, TokioIo, Unused, Wait, absolute_form, fails_over, http1, http2, origin_form,
+        platform, shared, unsent,
     };
     use crate::timeout::Timeouts;
     use crate::tls::Trust;
@@ -1903,7 +1965,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let mut io = Http1Io {
-            io: Io::Tcp(platform::connect("127.0.0.1", port).await.unwrap()),
+            io: Io::Tcp(Observed::new(
+                platform::connect("127.0.0.1", port).await.unwrap(),
+                None,
+                platform::round_trip_time,
+            )),
             write_limit: 4,
             upload: Arc::default(),
         };
@@ -2680,6 +2746,7 @@ mod tests {
                 drop(driver);
                 let mut sender = Http1Sender {
                     sender,
+                    meter: None,
                     form,
                     abandoned: Arc::default(),
                     upload: Arc::default(),
@@ -2849,6 +2916,7 @@ mod tests {
         tokio::spawn(driver);
         let sender = Http2Sender {
             sender,
+            meter: None,
             reused: false,
             progress: Arc::default(),
             stalled: Arc::default(),

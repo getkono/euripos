@@ -40,7 +40,8 @@
 //!
 //! Errors are classified by [`ErrorKind`], and what the platform reports about
 //! the network is read as [`NetworkFacts`], where every fact may be `Unknown`.
-//! [`Client::watch_network_facts`] follows them as they change.
+//! [`Client::watch_network_facts`] follows them as they change, and
+//! [`Client::network_quality`] says what the client measured on a network.
 //! Nothing in this API differs between platforms.
 
 mod body;
@@ -49,6 +50,7 @@ mod cookies;
 mod decompress;
 mod dns;
 mod error;
+mod estimator;
 mod facts;
 mod json;
 mod marker;
@@ -65,6 +67,7 @@ mod tls;
 pub use body::Body;
 pub use client::{Client, ClientBuilder};
 pub use error::{Error, ErrorKind, TimeoutKind};
+pub use estimator::NetworkQuality;
 pub use facts::{
     Constraint, CostClass, InterfaceKind, IpAvailability, Metering, NetworkFacts, NetworkId,
     ProxyConfig,

@@ -254,8 +254,10 @@ pub struct euripos::Client
 impl euripos::Client
 pub fn euripos::Client::builder() -> euripos::ClientBuilder
 pub fn euripos::Client::network_facts(&self) -> euripos::NetworkFacts
+pub fn euripos::Client::network_quality(&self, euripos::NetworkId) -> euripos::NetworkQuality
 pub fn euripos::Client::new() -> Self
 pub fn euripos::Client::resume(&self)
+pub fn euripos::Client::seed_network_quality(&self, euripos::NetworkId, &euripos::NetworkQuality)
 pub fn euripos::Client::send<B>(&self, http::request::Request<B>) -> impl core::future::future::Future<Output = core::result::Result<http::response::Response<euripos::Body>, euripos::Error>> + core::marker::Send + 'static where B: core::convert::Into<euripos::Body>
 pub fn euripos::Client::suspend(&self)
 pub fn euripos::Client::watch_network_facts(&self) -> euripos::NetworkFactsWatcher
@@ -425,6 +427,32 @@ impl core::marker::Unpin for euripos::NetworkId
 impl core::marker::UnsafeUnpin for euripos::NetworkId
 impl core::panic::unwind_safe::RefUnwindSafe for euripos::NetworkId
 impl core::panic::unwind_safe::UnwindSafe for euripos::NetworkId
+pub struct euripos::NetworkQuality
+impl euripos::NetworkQuality
+pub fn euripos::NetworkQuality::new() -> Self
+pub fn euripos::NetworkQuality::rtt(&self) -> core::option::Option<core::time::Duration>
+pub fn euripos::NetworkQuality::throughput(&self) -> core::option::Option<u64>
+pub fn euripos::NetworkQuality::with_rtt(self, core::time::Duration) -> Self
+pub fn euripos::NetworkQuality::with_throughput(self, u64) -> Self
+impl core::clone::Clone for euripos::NetworkQuality
+pub fn euripos::NetworkQuality::clone(&self) -> Self
+impl core::cmp::Eq for euripos::NetworkQuality
+impl core::cmp::PartialEq for euripos::NetworkQuality
+pub fn euripos::NetworkQuality::eq(&self, &Self) -> bool
+impl core::default::Default for euripos::NetworkQuality
+pub fn euripos::NetworkQuality::default() -> Self
+impl core::fmt::Debug for euripos::NetworkQuality
+pub fn euripos::NetworkQuality::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for euripos::NetworkQuality
+pub fn euripos::NetworkQuality::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for euripos::NetworkQuality
+impl core::marker::Freeze for euripos::NetworkQuality
+impl core::marker::Send for euripos::NetworkQuality
+impl core::marker::Sync for euripos::NetworkQuality
+impl core::marker::Unpin for euripos::NetworkQuality
+impl core::marker::UnsafeUnpin for euripos::NetworkQuality
+impl core::panic::unwind_safe::RefUnwindSafe for euripos::NetworkQuality
+impl core::panic::unwind_safe::UnwindSafe for euripos::NetworkQuality
 pub struct euripos::Part
 impl euripos::Part
 pub fn euripos::Part::content_type(self, http::header::value::HeaderValue) -> Self
