@@ -254,6 +254,7 @@ pub fn euripos::ClientBuilder::cookie_store(self, bool) -> Self
 pub fn euripos::ClientBuilder::extra_root_certificates(self, impl core::iter::traits::collect::IntoIterator<Item = euripos::Certificate>) -> Self
 pub fn euripos::ClientBuilder::identity(self, euripos::Identity) -> Self
 pub fn euripos::ClientBuilder::max_redirects(self, u32) -> Self
+pub fn euripos::ClientBuilder::max_retries(self, u32) -> Self
 pub fn euripos::ClientBuilder::new() -> Self
 pub fn euripos::ClientBuilder::no_proxy(self) -> Self
 pub fn euripos::ClientBuilder::only_root_certificates(self, impl core::iter::traits::collect::IntoIterator<Item = euripos::Certificate>) -> Self
@@ -307,6 +308,25 @@ impl core::marker::Unpin for euripos::Form
 impl core::marker::UnsafeUnpin for euripos::Form
 impl !core::panic::unwind_safe::RefUnwindSafe for euripos::Form
 impl !core::panic::unwind_safe::UnwindSafe for euripos::Form
+pub struct euripos::Idempotent
+impl core::clone::Clone for euripos::Idempotent
+pub fn euripos::Idempotent::clone(&self) -> Self
+impl core::cmp::Eq for euripos::Idempotent
+impl core::cmp::PartialEq for euripos::Idempotent
+pub fn euripos::Idempotent::eq(&self, &Self) -> bool
+impl core::fmt::Debug for euripos::Idempotent
+pub fn euripos::Idempotent::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for euripos::Idempotent
+pub fn euripos::Idempotent::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for euripos::Idempotent
+impl core::marker::StructuralPartialEq for euripos::Idempotent
+impl core::marker::Freeze for euripos::Idempotent
+impl core::marker::Send for euripos::Idempotent
+impl core::marker::Sync for euripos::Idempotent
+impl core::marker::Unpin for euripos::Idempotent
+impl core::marker::UnsafeUnpin for euripos::Idempotent
+impl core::panic::unwind_safe::RefUnwindSafe for euripos::Idempotent
+impl core::panic::unwind_safe::UnwindSafe for euripos::Idempotent
 pub struct euripos::Identity
 impl euripos::Identity
 pub fn euripos::Identity::from_pem(&[u8], &[u8]) -> core::result::Result<Self, euripos::Error>

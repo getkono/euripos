@@ -11,9 +11,10 @@
 //! [`Body::chunk`]), JSON ([`Body::from_json`], [`Body::json`]),
 //! `multipart/form-data` ([`Form`]), HTTP proxies with Basic credentials
 //! ([`Proxy`]), private root certificates and client certificates
-//! ([`Certificate`], [`Identity`]), and response decompression behind the
-//! `gzip`, `brotli` and `zstd` features. Requests and responses are the
-//! [`http`] crate's types, re-exported so the versions always match:
+//! ([`Certificate`], [`Identity`]), retries of idempotent requests, off by
+//! default ([`ClientBuilder::max_retries`]), and response decompression
+//! behind the `gzip`, `brotli` and `zstd` features. Requests and responses
+//! are the [`http`] crate's types, re-exported so the versions always match:
 //!
 //! ```no_run
 //! use std::time::Duration;
@@ -56,6 +57,7 @@ mod platform;
 mod pool;
 mod proxy;
 mod redirect;
+mod retry;
 mod timeout;
 mod tls;
 
@@ -67,6 +69,7 @@ pub use facts::{
 };
 pub use multipart::{Form, Part};
 pub use proxy::Proxy;
+pub use retry::Idempotent;
 pub use tls::{Certificate, Identity};
 
 /// The [`http`](https://docs.rs/http/1) crate, whose `Request` and `Response`

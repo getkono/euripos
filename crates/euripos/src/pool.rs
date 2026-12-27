@@ -211,7 +211,7 @@ impl Pool {
     }
 
     /// A pool on the network `network` reports.
-    fn on(timeouts: Timeouts, trust: Trust, network: Arc<StayFn>) -> Self {
+    pub(crate) fn on(timeouts: Timeouts, trust: Trust, network: Arc<StayFn>) -> Self {
         let connector = Connector { timeouts, trust };
         let make = move || {
             let service = negotiate::builder()
@@ -893,7 +893,7 @@ impl Wait {
 
 /// Whether `error` says that the connection broke, rather than that the
 /// server sent something wrong on it.
-fn broke(error: &Error) -> bool {
+pub(crate) fn broke(error: &Error) -> bool {
     // hyper and rustls report malformed data as an I/O error of these kinds.
     let lost = |error: &io::Error| {
         !matches!(
