@@ -58,8 +58,8 @@ pub(crate) async fn discovered(context: &Context<'_>) -> Verdict {
     .await
 }
 
-/// Which way the requests `get` makes reach `server`, whose script sends every
-/// URL through it. The server tells a proxied request by its form.
+/// Which way the requests `get` makes reach `server`, whose script sends both
+/// URLs asked for through it. The server tells a proxied request by its form.
 async fn route(
     server: &FaultServer,
     get: impl AsyncFn(&str) -> Result<(StatusCode, String), Error>,

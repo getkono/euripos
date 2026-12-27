@@ -8,7 +8,8 @@
 //! - `/then-reset` answers `ok` and resets the connection once it is idle.
 //! - `/reset` resets the connection in place of an answer.
 //! - `/stall` sends half of a response and no more.
-//! - `/proxy.pac` answers a PAC script that names this server as the proxy.
+//! - `/proxy.pac` answers a PAC script that names this server as the proxy
+//!   for every host but [`SCRIPT_DIRECT`].
 //!
 //! In absolute form it is a proxy that answers [`VIA_PROXY`] itself, once
 //! the request carries the credentials it was started with, if any.
@@ -29,6 +30,10 @@ use tokio_rustls::TlsAcceptor;
 
 /// What the proxy answers.
 pub(crate) const VIA_PROXY: &str = "via proxy";
+
+/// The one host the PAC script sends direct, which tells the script from a
+/// fixed proxy. No resolver knows it (RFC 6761 §6.4).
+pub(crate) const SCRIPT_DIRECT: &str = "direct.euripos-verify.invalid";
 
 /// How long a connection stays open after an answer it closes behind, so
 /// that the client has put it back in its pool.
@@ -243,7 +248,8 @@ async fn serve(
                 (
                     "200 OK",
                     format!(
-                        "function FindProxyForURL(url, host) {{ return \"PROXY {address}\"; }}"
+                        "function FindProxyForURL(url, host) \
+                         {{ return host == \"{SCRIPT_DIRECT}\" ? \"DIRECT\" : \"PROXY {address}\"; }}"
                     ),
                 )
             }
