@@ -350,5 +350,5 @@ With the runs in the file, a comparison can be made again when the rule changes.
 On the lab machine, after a reboot, with nothing else running:
 
 1. `mise run netlab` compares `v0.1.0` with `HEAD` on every profile and workload over HTTP/2. It says how long that takes before it starts, and what is missing if a tool is. `sudo` asks for a password once.
-2. Options go after the task name: `--baseline REV`, `--candidate REV`, `--aa` (no candidate), `--repetitions N`, `--profiles`, `--protocols` and `--workloads` with comma-separated names, `--cores CLIENT,PATH,SERVER`, `--out FILE`.
+2. Options go after the task name: `--baseline REV`, `--candidate REV`, `--aa` (no candidate), `--repetitions N`, `--profiles`, `--protocols` and `--workloads` with comma-separated names, `--cores CLIENT,PATH,SERVER`, `--out FILE`. `--protocols h2,http/1.1` runs every selected profile and workload over each protocol, which doubles the cells and the stated duration: the default batch goes from about 33 minutes to about 66. `--protocols http/1.1` alone takes as long as HTTP/2 alone.
 3. It prints the report as Markdown and exits 0 only when the batch is citable. Attach the results file to the issue that cites it.
