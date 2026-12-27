@@ -1,4 +1,4 @@
-//! The fixed netem profiles and the workloads run on each
+//! The fixed netem profiles, and the protocols and workloads run on each
 //! (docs/design/netlab.md, "Fixed profiles and workloads").
 
 use std::time::Duration;
@@ -70,6 +70,44 @@ impl Profile {
             (kbit / 8).max(5_000),
             kbit * 100 / 8
         )
+    }
+}
+
+/// The HTTP version of a cell. The origin decides it: there is one origin per
+/// protocol, and a client that offers both versions picks this one there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Protocol {
+    #[serde(rename = "h2")]
+    Http2,
+    #[serde(rename = "http/1.1")]
+    Http1,
+}
+
+impl Protocol {
+    pub(crate) const ALL: [Self; 2] = [Self::Http2, Self::Http1];
+
+    /// Its ALPN name, which the option, the results file and the report use.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Http2 => "h2",
+            Self::Http1 => "http/1.1",
+        }
+    }
+
+    /// What this protocol's origin offers by ALPN, preferred first.
+    pub(crate) fn offered(self) -> &'static [Self] {
+        match self {
+            Self::Http2 => &[Self::Http2, Self::Http1],
+            Self::Http1 => &[Self::Http1],
+        }
+    }
+
+    /// The port of this protocol's origin.
+    pub(crate) fn port(self) -> u16 {
+        match self {
+            Self::Http2 => 8443,
+            Self::Http1 => 8444,
+        }
     }
 }
 
@@ -149,7 +187,7 @@ impl Workload {
 
 #[cfg(test)]
 mod tests {
-    use super::{Profile, Workload, profiles};
+    use super::{Profile, Protocol, Workload, profiles};
 
     #[test]
     fn delay_and_jitter_never_share_a_qdisc_with_the_rate() {
@@ -172,6 +210,15 @@ mod tests {
             "rate 20000kbit burst 5000 limit 250000"
         );
         assert_eq!(Profile::tbf(750), "rate 750kbit burst 5000 limit 9375");
+    }
+
+    #[test]
+    fn a_protocol_is_recorded_by_its_name_and_has_its_own_origin() {
+        for protocol in Protocol::ALL {
+            let recorded = serde_json::to_value(protocol).expect("serialize");
+            assert_eq!(recorded, protocol.name());
+        }
+        assert_ne!(Protocol::Http2.port(), Protocol::Http1.port());
     }
 
     #[test]

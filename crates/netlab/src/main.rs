@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! netlab run [--baseline REV] [--candidate REV | --aa] [--repetitions N]
-//!            [--profiles NAME,...] [--workloads NAME,...]
+//!            [--profiles NAME,...] [--protocols NAME,...] [--workloads NAME,...]
 //!            [--cores CLIENT,PATH,SERVER] [--out FILE] [--smoke]
 //! netlab compare BASELINE.json[:SIDE] CANDIDATE.json[:SIDE]
 //! ```
@@ -33,12 +33,13 @@ use std::process::ExitCode;
 
 use batch::{Options, REPETITIONS};
 use machine::Cores;
+use profile::Protocol;
 use results::{BASELINE, CANDIDATE, Results, compare_sides, verdict_line};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "usage: netlab run [--baseline REV] [--candidate REV | --aa] [--repetitions N] \
-    [--profiles NAME,...] [--workloads NAME,...] [--cores CLIENT,PATH,SERVER] [--out FILE] [--smoke]\n\
+    [--profiles NAME,...] [--protocols NAME,...] [--workloads NAME,...] [--cores CLIENT,PATH,SERVER] [--out FILE] [--smoke]\n\
     \x20      netlab compare BASELINE.json[:SIDE] CANDIDATE.json[:SIDE]";
 
 fn main() -> ExitCode {
@@ -79,6 +80,7 @@ fn parse(args: &[&str]) -> Result<Options> {
         candidate: Some("HEAD".into()),
         repetitions: REPETITIONS,
         profiles: Vec::new(),
+        protocols: vec![Protocol::Http2.name().into()],
         workloads: Vec::new(),
         cores: None,
         smoke: false,
@@ -97,6 +99,7 @@ fn parse(args: &[&str]) -> Result<Options> {
                     "--candidate" => options.candidate = Some(value.into()),
                     "--repetitions" => options.repetitions = value.parse()?,
                     "--profiles" => options.profiles = list(value),
+                    "--protocols" => options.protocols = list(value),
                     "--workloads" => options.workloads = list(value),
                     "--cores" => options.cores = Some(Cores::parse(value)?),
                     "--out" => options.out = Some(value.into()),
@@ -206,17 +209,20 @@ mod tests {
             ("v0.1.0", Some("HEAD"))
         );
         assert_eq!((options.repetitions, options.smoke), (10, false));
+        assert_eq!(options.protocols, ["h2"]);
     }
 
     #[test]
     fn options_are_read_and_bad_ones_refused() {
-        let line = "--aa --baseline x --repetitions 3 --profiles lan,lte --cores 1,2,3 --smoke";
+        let line = "--aa --baseline x --repetitions 3 --profiles lan,lte --protocols h2,http/1.1 \
+            --cores 1,2,3 --smoke";
         let options = parse(&line.split(' ').collect::<Vec<_>>()).expect("options");
         assert_eq!(
             (options.candidate, options.repetitions, options.smoke),
             (None, 3, true)
         );
         assert_eq!(options.profiles, ["lan", "lte"]);
+        assert_eq!(options.protocols, ["h2", "http/1.1"]);
         for bad in [
             &["--repetitions", "0"][..],
             &["--cores", "1"],

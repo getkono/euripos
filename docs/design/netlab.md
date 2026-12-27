@@ -38,6 +38,7 @@ A difference between two results means something only if the two runs differed i
 | Client | euripos at a revision; the baseline (`v0.1.0`); unmodified hyper-util; reqwest; the platform's native client (below) |
 | Revision pair | the two git revisions of an A/B run, for example `v0.1.0` and `HEAD` |
 | Path | a fixed netem profile (#83) or a replayed PathTrace trace that passed calibration (#5) |
+| Protocol | HTTP/2 or HTTP/1.1, chosen by the origin the client is sent to ("Fixed profiles and workloads") |
 | Workload | `download`, `small`, `upload`, and a long poll as a late-answering download ([baseline.md](../baseline.md)) |
 | Network facts | interface kind, metering, constraint, set through the platform's own source (NetworkManager on Linux), never through a test-only hook |
 
@@ -74,7 +75,7 @@ Repeated runs of one client on one path differ. A difference smaller than that s
 
 ### Choice
 
-1. *Initial values:* 10 runs per cell after one discarded warm-up run, with the two sides interleaved (A B A B …) so drift during a batch falls on both. The statistic is the median across runs of each measured variable. A difference is the difference of the two medians, with a 95% bootstrap confidence interval (10 000 resamples). A difference is a **win** or a **regression** when its interval excludes zero *and* it is at least 2% of the baseline's median for a latency or throughput metric, or at least 1 percentage point for completion rate. Anything else is reported as **no difference**. A result names the metric, path, workload and both revisions.
+1. *Initial values:* 10 runs per cell after one discarded warm-up run, with the two sides interleaved (A B A B …) so drift during a batch falls on both. The statistic is the median across runs of each measured variable. A difference is the difference of the two medians, with a 95% bootstrap confidence interval (10 000 resamples). A difference is a **win** or a **regression** when its interval excludes zero *and* it is at least 2% of the baseline's median for a latency or throughput metric, or at least 1 percentage point for completion rate. Anything else is reported as **no difference**. A result names the metric, path, protocol, workload and both revisions.
 
 ### Rationale
 
@@ -243,7 +244,14 @@ A comparison needs paths that are the same in every batch, and workloads long en
 | `upload` | POSTs of 256 KiB, one after another |
 | `long-poll` | 2 GETs answered after 1 s |
 
-All are HTTPS; the server offers HTTP/2 and HTTP/1.1, and the client picks HTTP/2. HTTP/1.1 is not measured yet.
+All are HTTPS. The server process holds one origin per protocol, with the same certificate and answers, and a cell's protocol says which one its client is sent to:
+
+| Protocol | Port | Offered by ALPN |
+|---|---|---|
+| `h2` | 8443 | `h2`, then `http/1.1` |
+| `http/1.1` | 8444 | `http/1.1` |
+
+The client programs run unchanged, those of `v0.1.0` included: they offer both versions and the origin settles which one is used. netlab does not observe what a client negotiated, so a revision that no longer offered HTTP/2 would run its `h2` cells over HTTP/1.1.
 
 The queues are emptied before each run, and netem's loss is seeded with the number of the repetition, so both sides of one repetition draw from the same loss sequence. Slots are not seeded. The kernel's per-destination TCP metrics are off, so a run inherits nothing from the one before it. Offloads are off, so netem delays and drops packets and not batches of them.
 
@@ -251,11 +259,13 @@ The queues are emptied before each run, and netem's loss is seeded with the numb
 
 On a 60 ms, 20 Mbit/s path, a 2 MB TCP download over option 2 with 5 ms of jitter was reordered 448 times by the kernel's `TCPSACKReorder` counter, and over option 1 with 10 ms slots twice. Wi-Fi and cellular links deliver in order, so option 2 would measure loss recovery that no phone runs. Option 3 is what #5 rules out.
 
+An option of the client program would choose the protocol only from the revision that added it, and `v0.1.0` has none.
+
 The profiles are round figures for a kind of path, not measurements of one; #5's replayed traces are.
 
 ### Validated by
 
-`crates/netlab`'s unit tests hold the `tc` arguments; `mise run netlab:smoke` runs two profiles end to end.
+`crates/netlab`'s unit tests hold the `tc` arguments and check that a client offering both protocols negotiates each origin's own; `mise run netlab:smoke` runs two profiles end to end, and with `--protocols h2,http/1.1` both protocols.
 
 ## Harness
 
@@ -316,20 +326,20 @@ An `evidence-gated` issue cites a result, and a reader has to be able to check w
 
 | Field | Holds |
 |---|---|
-| `format` | `1`; another version is refused |
+| `format` | `2`; another version is refused |
 | `started_at` | Unix time in seconds |
 | `citable`, `not_citable_because` | whether it may be cited, and each reason it may not |
 | `notes` | facts that do not disqualify it |
 | `environment` | the controlled variables, by name |
 | `sides` | for `a`, `control` and `b`: the revision, its commit and its `Cargo.lock` hash |
-| `cells` | per profile and workload: the profile, the client's arguments, and each side's runs, the client's object beside its bytes on the wire |
-| `comparisons` | `control` and `b` against `a`: per cell and metric, the medians, their difference, its interval and the verdict |
+| `cells` | per profile, protocol and workload: the profile, the protocol by its ALPN name, the client's arguments, and each side's runs, the client's object beside its bytes on the wire |
+| `comparisons` | `control` and `b` against `a`: per cell (profile, protocol and workload) and metric, the medians, their difference, its interval and the verdict |
 
-`netlab compare FILE[:SIDE] FILE[:SIDE]` compares two sides, of one file or of two. It refuses sides whose environments or cells differ and names what differs. Sides of two batches were not interleaved, so their comparison is not citable. A metric some run did not measure (no request completed) is reported as not measured.
+`netlab compare FILE[:SIDE] FILE[:SIDE]` compares two sides, of one file or of two. It refuses sides whose environments or cells differ, a cell's protocol included, and names what differs. Sides of two batches were not interleaved, so their comparison is not citable. A metric some run did not measure (no request completed) is reported as not measured.
 
 ### Rationale
 
-With the runs in the file, a comparison can be made again when the rule changes. The bootstrap is seeded, so the same file always gives the same report.
+With the runs in the file, a comparison can be made again when the rule changes. A file of format 1 does not record its protocol, so it is refused like any other version rather than converted. The bootstrap is seeded, so the same file always gives the same report.
 
 ### Validated by
 
@@ -339,6 +349,6 @@ With the runs in the file, a comparison can be made again when the rule changes.
 
 On the lab machine, after a reboot, with nothing else running:
 
-1. `mise run netlab` compares `v0.1.0` with `HEAD` on every profile and workload. It says how long that takes before it starts, and what is missing if a tool is. `sudo` asks for a password once.
-2. Options go after the task name: `--baseline REV`, `--candidate REV`, `--aa` (no candidate), `--repetitions N`, `--profiles` and `--workloads` with comma-separated names, `--cores CLIENT,PATH,SERVER`, `--out FILE`.
+1. `mise run netlab` compares `v0.1.0` with `HEAD` on every profile and workload over HTTP/2. It says how long that takes before it starts, and what is missing if a tool is. `sudo` asks for a password once.
+2. Options go after the task name: `--baseline REV`, `--candidate REV`, `--aa` (no candidate), `--repetitions N`, `--profiles`, `--protocols` and `--workloads` with comma-separated names, `--cores CLIENT,PATH,SERVER`, `--out FILE`.
 3. It prints the report as Markdown and exits 0 only when the batch is citable. Attach the results file to the issue that cites it.

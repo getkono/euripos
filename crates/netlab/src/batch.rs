@@ -8,9 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::Result;
 use crate::command::{check_tools, output};
 use crate::guard::Guard;
-use crate::lab::{Lab, ORIGIN};
+use crate::lab::{Lab, origin};
 use crate::machine::{Cores, IDLE_SAMPLE, Machine};
-use crate::profile::{Profile, Workload, profiles};
+use crate::profile::{Profile, Protocol, Workload, profiles};
 use crate::results::{BASELINE, CANDIDATE, CONTROL, Cell, Results, Run};
 use crate::revision::{Side, build};
 
@@ -30,6 +30,7 @@ pub(crate) struct Options {
     /// Runs per cell and side after the discarded warm-up.
     pub(crate) repetitions: u32,
     pub(crate) profiles: Vec<String>,
+    pub(crate) protocols: Vec<String>,
     pub(crate) workloads: Vec<String>,
     pub(crate) cores: Option<Cores>,
     /// Run on a machine the preflight refuses, for a result nobody may cite.
@@ -55,10 +56,44 @@ fn select<T>(
         .collect())
 }
 
-fn duration_of(cells: &[(Profile, Workload)], runs: u32) -> Duration {
+/// What one cell varies.
+type Case = (Profile, Protocol, Workload);
+
+/// Every case the options select, in the order they are measured.
+fn cases(options: &Options) -> Result<Vec<Case>> {
+    let profiles = select(
+        "profile",
+        profiles(),
+        |profile| profile.name.clone(),
+        &options.profiles,
+    )?;
+    let protocols = select(
+        "protocol",
+        Protocol::ALL.to_vec(),
+        |protocol| protocol.name().into(),
+        &options.protocols,
+    )?;
+    let workloads = select(
+        "workload",
+        Workload::ALL.to_vec(),
+        |workload| workload.name().into(),
+        &options.workloads,
+    )?;
+    let mut cases = Vec::new();
+    for profile in &profiles {
+        for &protocol in &protocols {
+            for &workload in &workloads {
+                cases.push((profile.clone(), protocol, workload));
+            }
+        }
+    }
+    Ok(cases)
+}
+
+fn duration_of(cells: &[Case], runs: u32) -> Duration {
     let once: Duration = cells
         .iter()
-        .map(|(profile, workload)| workload.expected(profile) + drain(profile) + RUN_OVERHEAD)
+        .map(|(profile, _, workload)| workload.expected(profile) + drain(profile) + RUN_OVERHEAD)
         .sum();
     once * runs
 }
@@ -71,18 +106,7 @@ fn drain(profile: &Profile) -> Duration {
 
 /// Runs a batch and returns its results and where they were written.
 pub(crate) fn run(options: &Options) -> Result<(Results, PathBuf)> {
-    let profiles = select(
-        "profile",
-        profiles(),
-        |profile| profile.name.clone(),
-        &options.profiles,
-    )?;
-    let workloads = select(
-        "workload",
-        Workload::ALL.to_vec(),
-        |workload| workload.name().into(),
-        &options.workloads,
-    )?;
+    let cells = cases(options)?;
     check_tools(options.smoke)?;
     if let Some(out) = &options.out {
         check_writable(out)?;
@@ -110,14 +134,6 @@ pub(crate) fn run(options: &Options) -> Result<(Results, PathBuf)> {
         }
         Err(error) => return Err(error),
     };
-    let cells: Vec<(Profile, Workload)> = profiles
-        .iter()
-        .flat_map(|profile| {
-            workloads
-                .iter()
-                .map(|workload| (profile.clone(), *workload))
-        })
-        .collect();
     let sides_count = u32::try_from(programs.len())?;
     let expected = duration_of(&cells, (options.repetitions + 1) * sides_count) + IDLE_SAMPLE;
     eprintln!(
@@ -227,20 +243,22 @@ fn build_sides(
 
 fn measure_all(
     lab: &Lab,
-    cells: &[(Profile, Workload)],
+    cells: &[Case],
     programs: &Programs,
     repetitions: u32,
 ) -> Result<Vec<Cell>> {
     let mut measured = Vec::new();
-    for (index, (profile, workload)) in cells.iter().enumerate() {
+    for (index, cell) in cells.iter().enumerate() {
+        let (profile, protocol, workload) = cell;
         eprintln!(
-            "netlab: {}/{} {} {}",
+            "netlab: {}/{} {} {} {}",
             index + 1,
             cells.len(),
             profile.name,
+            protocol.name(),
             workload.name()
         );
-        measured.push(measure(lab, profile, *workload, programs, repetitions)?);
+        measured.push(measure(lab, cell, programs, repetitions)?);
     }
     Ok(measured)
 }
@@ -248,12 +266,11 @@ fn measure_all(
 /// Runs every side of one cell in turn, `repetitions` times after a warm-up.
 fn measure(
     lab: &Lab,
-    profile: &Profile,
-    workload: Workload,
+    (profile, protocol, workload): &Case,
     programs: &Programs,
     repetitions: u32,
 ) -> Result<Cell> {
-    let args = workload.args(profile, ORIGIN);
+    let args = workload.args(profile, &origin(*protocol));
     let limit = workload.expected(profile) * 10 + Duration::from_secs(60);
     let mut runs = BTreeMap::<String, Vec<Run>>::new();
     for repetition in 0..=repetitions {
@@ -273,6 +290,7 @@ fn measure(
     }
     Ok(Cell {
         profile: profile.clone(),
+        protocol: *protocol,
         workload: workload.name().into(),
         args,
         runs,
@@ -281,8 +299,8 @@ fn measure(
 
 #[cfg(test)]
 mod tests {
-    use super::{check_writable, duration_of, select, throttling, too_few_runs};
-    use crate::profile::{Workload, profiles};
+    use super::{Options, cases, check_writable, duration_of, select, throttling, too_few_runs};
+    use crate::profile::{Protocol, Workload, profiles};
 
     #[test]
     fn names_select_and_unknown_ones_are_refused() {
@@ -300,6 +318,41 @@ mod tests {
         assert_eq!(pick(&["lte", "lan"]).expect("two"), 2);
         let error = pick(&["lte", "moon"]).expect_err("refused").to_string();
         assert!(error.contains("no profile `moon`"), "{error}");
+    }
+
+    #[test]
+    fn a_batch_covers_every_selected_protocol() {
+        let select = |protocols: &[&str]| {
+            cases(&Options {
+                baseline: String::new(),
+                candidate: None,
+                repetitions: 1,
+                profiles: vec!["lte".into()],
+                protocols: protocols.iter().map(|&name| name.into()).collect(),
+                workloads: vec!["small".into(), "upload".into()],
+                cores: None,
+                smoke: false,
+                out: None,
+            })
+        };
+        let both = select(&["http/1.1", "h2"]).expect("both");
+        let covered: Vec<_> = both
+            .iter()
+            .map(|&(_, protocol, workload)| (protocol, workload))
+            .collect();
+        assert_eq!(
+            covered,
+            [
+                (Protocol::Http2, Workload::Small),
+                (Protocol::Http2, Workload::Upload),
+                (Protocol::Http1, Workload::Small),
+                (Protocol::Http1, Workload::Upload),
+            ]
+        );
+        let one = select(&["h2"]).expect("one");
+        assert_eq!(duration_of(&both, 1), duration_of(&one, 1) * 2);
+        let error = select(&["h3"]).expect_err("refused").to_string();
+        assert!(error.contains("there are h2, http/1.1"), "{error}");
     }
 
     #[test]
@@ -339,7 +392,7 @@ mod tests {
 
     #[test]
     fn the_stated_duration_grows_with_the_runs() {
-        let cells = [(profiles().remove(3), Workload::LongPoll)];
+        let cells = [(profiles().remove(3), Protocol::Http2, Workload::LongPoll)];
         assert_eq!(duration_of(&cells, 22), duration_of(&cells, 1) * 22);
         assert!(duration_of(&cells, 1).as_secs() >= 2);
     }
