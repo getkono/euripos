@@ -148,7 +148,7 @@ Option 2 would make an optimization's merge depend on a stack euripos does not c
 
 ### Validated by
 
-#84 and #85: each reference produces a results file in #83's format, and #9's comparison table cites them. The Rust programs exist ("Rust reference programs"); `netlab run` does not take them as sides yet (#152), so they have produced no results file.
+#84 and #85: each reference produces a results file in #83's format, and #9's comparison table cites them. `netlab run --references` measures the Rust programs as sides of a batch ("Harness"): `crates/netlab`'s unit tests hold what each side is compared with, and a smoke run with `--references hyper-util,reqwest --protocols h2,http/1.1` writes a results file with a side for each over both protocols. A citable result needs the lab machine.
 
 ## Rust reference programs
 
@@ -287,13 +287,14 @@ A batch needs network namespaces, pinned cores and CPU settings that only root m
 
 ### Choice
 
-1. `crates/netlab`, which does not depend on `euripos`: it exports each revision with `git archive` and builds the baseline program there, with that revision's lockfile and this checkout's toolchain.
+1. `crates/netlab`, which does not depend on `euripos`: it exports each revision with `git archive` and builds the client programs there, with that revision's lockfile and this checkout's toolchain.
 
 - **Namespaces.** Client, path and server are network namespaces inside a user namespace, held open by processes that end with the harness, as the client and the server do. Nothing is left behind however it ends, and no root is needed.
 - **The root helper** sets the governor and turbo, and has each interface's packets processed on the core of the role that receives them (RPS), so the path's work is not done on the client's core. It restores the CPU settings when its standard input closes, which happens however the harness ends. It ignores the signals Ctrl-C and a closed terminal send.
 - **Cores.** One physical core per role, the fastest there are, leaving out the one holding CPU 0 where there are more than three. `--cores` overrides it. The client therefore runs on one core.
 - **Interrupts.** The default IRQ affinity is recorded and not changed. The lab's packets cross no hardware interface.
 - **A/A in the same batch.** The baseline runs twice, as `a` and as `control`, interleaved with the candidate `b` (a, control, b, a, control, b, …). A batch whose control differs from its baseline is not citable. This costs half as much again as the A/B runs alone, where a separate A/A batch costs as much again and checks a different hour.
+- **References.** `--references hyper-util,reqwest`, or one of the two, adds a side for each reference program, named for its client and interleaved with the others (a, control, b, hyper-util, reqwest, a, …). The candidate is compared with each by the regression rule. A reference is built at the candidate's revision, so the two share their hyper, h2 and rustls versions; a candidate older than `crates/netlab-reference` is refused, and so is `--aa`, which has no candidate. A reference gets the arguments every other side gets and meets the same origins, so it runs each protocol the batch selects. References are off by default, because each adds the runs of a whole side.
 - **Smoke runs** (`--smoke`) go ahead on a machine the preflight refuses, list its refusals, and are never citable. They use the root helper only where `sudo` needs no password. A batch with fewer than 10 runs per cell is not citable either.
 
 ### Rationale
@@ -326,20 +327,20 @@ An `evidence-gated` issue cites a result, and a reader has to be able to check w
 
 | Field | Holds |
 |---|---|
-| `format` | `2`; another version is refused |
+| `format` | `3`; another version is refused |
 | `started_at` | Unix time in seconds |
 | `citable`, `not_citable_because` | whether it may be cited, and each reason it may not |
 | `notes` | facts that do not disqualify it |
 | `environment` | the controlled variables, by name |
-| `sides` | for `a`, `control` and `b`: the revision, its commit and its `Cargo.lock` hash |
+| `sides` | for `a`, `control`, `b` and each reference (`hyper-util`, `reqwest`): the client and its version as its program printed them on the warm-up run (a program that does not print both stops the batch there), and the revision it was built at, with its commit and its `Cargo.lock` hash |
 | `cells` | per profile, protocol and workload: the profile, the protocol by its ALPN name, the client's arguments, and each side's runs, the client's object beside its bytes on the wire |
-| `comparisons` | `control` and `b` against `a`: per cell (profile, protocol and workload) and metric, the medians, their difference, its interval and the verdict |
+| `comparisons` | `control` and `b` against `a`, and `b` against each reference, each naming both its sides: per cell (profile, protocol and workload) and metric, the medians, their difference, its interval and the verdict |
 
 `netlab compare FILE[:SIDE] FILE[:SIDE]` compares two sides, of one file or of two. It refuses sides whose environments or cells differ, a cell's protocol included, and names what differs. Sides of two batches were not interleaved, so their comparison is not citable. A metric some run did not measure (no request completed) is reported as not measured.
 
 ### Rationale
 
-With the runs in the file, a comparison can be made again when the rule changes. A file of format 1 does not record its protocol, so it is refused like any other version rather than converted. The bootstrap is seeded, so the same file always gives the same report.
+With the runs in the file, a comparison can be made again when the rule changes. A file of format 1 does not record its protocol, and one of format 2 does not record each side's client, so both are refused like any other version rather than converted. The bootstrap is seeded, so the same file always gives the same report.
 
 ### Validated by
 
@@ -350,5 +351,5 @@ With the runs in the file, a comparison can be made again when the rule changes.
 On the lab machine, after a reboot, with nothing else running:
 
 1. `mise run netlab` compares `v0.1.0` with `HEAD` on every profile and workload over HTTP/2. It says how long that takes before it starts, and what is missing if a tool is. `sudo` asks for a password once.
-2. Options go after the task name: `--baseline REV`, `--candidate REV`, `--aa` (no candidate), `--repetitions N`, `--profiles`, `--protocols` and `--workloads` with comma-separated names, `--cores CLIENT,PATH,SERVER`, `--out FILE`. `--protocols h2,http/1.1` runs every selected profile and workload over each protocol, which doubles the cells and the stated duration: the default batch goes from about 33 minutes to about 66. `--protocols http/1.1` alone takes as long as HTTP/2 alone.
+2. Options go after the task name: `--baseline REV`, `--candidate REV`, `--aa` (no candidate), `--references` with `hyper-util`, `reqwest` or both, `--repetitions N`, `--profiles`, `--protocols` and `--workloads` with comma-separated names, `--cores CLIENT,PATH,SERVER`, `--out FILE`. `--protocols h2,http/1.1` runs every selected profile and workload over each protocol, which doubles the cells and the stated duration: the default batch goes from about 33 minutes to about 66. `--protocols http/1.1` alone takes as long as HTTP/2 alone. A result that shows an optimization's win over reqwest (scope, Principle 3) needs `--references hyper-util,reqwest`, which takes the default batch from about 33 minutes to about 55.
 3. It prints the report as Markdown and exits 0 only when the batch is citable. Attach the results file to the issue that cites it.
