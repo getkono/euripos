@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use http::uri::Scheme;
+use http::uri::{Authority, Scheme};
 use http::{HeaderValue, Uri};
 
 use crate::{Error, ErrorKind, platform};
@@ -40,7 +40,8 @@ impl Proxy {
     ///
     /// Fails as [`ErrorKind::Connect`](crate::ErrorKind::Connect), as a
     /// request URI with no origin does, when `uri` is not an `http` URI with a
-    /// host. A proxy reached over TLS (`https`) or SOCKS is not supported.
+    /// host, or its port is not a number from 0 to 65535. A proxy reached over
+    /// TLS (`https`) or SOCKS is not supported.
     pub fn new(uri: &str) -> Result<Self, Error> {
         Ok(Self {
             hop: Hop::parse(uri)?,
@@ -102,7 +103,7 @@ impl Hop {
         });
         Ok(Self {
             host: host.to_ascii_lowercase(),
-            port: authority.port_u16().unwrap_or(80),
+            port: port(authority)?.unwrap_or(80),
             auth,
         })
     }
@@ -131,6 +132,28 @@ impl fmt::Debug for Hop {
 /// A proxy URI that names no `http` proxy.
 pub(crate) fn invalid(reason: &'static str) -> Error {
     Error::with_source(ErrorKind::Connect, reason)
+}
+
+/// The port `authority` names, or `None` when it names none or an empty one,
+/// which both mean the scheme's default (RFC 3986 §3.2.3).
+///
+/// [`Authority::port`] also gives `None` for a port that is not a number from
+/// 0 to 65535, which would connect to the default port in its place; that
+/// fails here.
+pub(crate) fn port(authority: &Authority) -> Result<Option<u16>, Error> {
+    let text = authority.as_str();
+    let host_and_port = text.rsplit_once('@').map_or(text, |(_, rest)| rest);
+    // The host is the start of what follows the user information.
+    let port = &host_and_port[authority.host().len()..];
+    if port.is_empty() || port == ":" {
+        return Ok(None);
+    }
+    port.strip_prefix(':')
+        // `parse` alone would accept a leading `+`.
+        .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|digits| digits.parse().ok())
+        .map(Some)
+        .ok_or_else(|| invalid("the port is not a number from 0 to 65535"))
 }
 
 /// How a client picks the proxy for each request.
@@ -417,6 +440,9 @@ mod tests {
             "proxy.example:8080",
             "/",
             "http://",
+            "http://proxy.example:99999",
+            "http://user:80@proxy.example:proxy",
+            "http://proxy.example:+80",
         ] {
             let error = Proxy::new(uri).expect_err(uri);
             assert_eq!(error.kind(), ErrorKind::Connect, "{uri}");

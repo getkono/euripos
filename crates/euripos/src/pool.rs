@@ -46,7 +46,7 @@ use tower_service::Service;
 use crate::proxy::{Hop, Setting};
 use crate::timeout::{POOL_IDLE, Progress, Stall, Timeouts, deadline, until};
 use crate::tls::{Trust, negotiated_h2};
-use crate::{Body, Error, ErrorKind, TimeoutKind, platform};
+use crate::{Body, Error, ErrorKind, TimeoutKind, platform, proxy};
 
 type BoxError = Box<dyn StdError + Send + Sync>;
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -91,10 +91,15 @@ impl Dst {
         if host.is_empty() {
             return Err(invalid_uri("the request URI has no host"));
         }
+        // `Uri` accepts brackets around the user information too, which
+        // leaves half a pair in the host.
+        if host.contains(['[', ']']) {
+            return Err(invalid_uri("the request URI's host is not valid"));
+        }
         Ok(Self {
             tls,
             host: host.to_ascii_lowercase(),
-            port: authority.port_u16().unwrap_or(if tls { 443 } else { 80 }),
+            port: proxy::port(authority)?.unwrap_or(if tls { 443 } else { 80 }),
             proxy: None,
         })
     }
@@ -1469,8 +1474,11 @@ impl Service<Request<Body>> for Http2Sender {
         self.sender.poll_ready(cx).map_err(Into::into)
     }
 
-    fn call(&mut self, request: Request<Body>) -> Self::Future {
-        // HTTP/2 takes the scheme and authority from the absolute URI.
+    fn call(&mut self, mut request: Request<Body>) -> Self::Future {
+        // HTTP/2 takes the scheme and authority from the absolute URI. The
+        // user information is not put back when the request is not sent: no
+        // other connection would send it either.
+        strip_userinfo(&mut request);
         let request = request.map(|body| Metered {
             body,
             progress: self.progress.clone(),
@@ -1509,20 +1517,25 @@ fn absolute_form(mut request: Request<Body>, auth: Option<&HeaderValue>) -> Requ
             .headers_mut()
             .insert(header::PROXY_AUTHORIZATION, auth.clone());
     }
+    strip_userinfo(&mut request);
+    request
+}
+
+/// Removes the user information from `request`'s absolute URI: neither an
+/// absolute-form target nor HTTP/2's `:authority` may hold it (RFC 9110
+/// §4.2.4, RFC 9113 §8.3.1).
+fn strip_userinfo(request: &mut Request<Body>) {
     let uri = request.uri();
     if let (Some(scheme), Some(authority)) = (uri.scheme(), uri.authority())
-        && authority.as_str().contains('@')
+        && let Some((_, host)) = authority.as_str().rsplit_once('@')
     {
         let path = uri.path_and_query().map_or("/", |path| path.as_str());
-        let host = match authority.port() {
-            Some(port) => format!("{}:{port}", authority.host()),
-            None => authority.host().to_owned(),
-        };
+        // Never fails: `Dst::from_uri` refused a host that is not valid
+        // without the user information.
         if let Ok(target) = Uri::try_from(format!("{scheme}://{host}{path}")) {
             *request.uri_mut() = target;
         }
     }
-    request
 }
 
 /// Sets `Host` to the request URI's authority unless the caller set one.
@@ -1553,9 +1566,9 @@ fn host_header(authority: &Authority, scheme: Option<&Scheme>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoxError, Dst, Form, Hop, Http1Io, Http1Sender, Io, Origin, Origins, POOL_IDLE, Pool,
-        Refused, Setting, TokioExecutor, TokioIo, Unused, absolute_form, fails_over, http1,
-        origin_form, platform, shared, unsent,
+        BoxError, Dst, Form, Hop, Http1Io, Http1Sender, Http2Sender, Io, Origin, Origins,
+        POOL_IDLE, Pool, Refused, Setting, TokioExecutor, TokioIo, Unused, absolute_form,
+        fails_over, http1, http2, origin_form, platform, shared, unsent,
     };
     use crate::timeout::Timeouts;
     use crate::tls::Trust;
@@ -2264,11 +2277,78 @@ mod tests {
         assert!(!request.headers().contains_key(header::PROXY_AUTHORIZATION));
     }
 
+    /// RFC 9113 §8.3.1: `:authority` never holds user information.
+    #[tokio::test]
+    async fn http2_sends_the_authority_without_userinfo() {
+        use hyper::service::service_fn;
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let service = service_fn(|request: Request<hyper::body::Incoming>| async move {
+                http::Response::builder()
+                    .header(header::LOCATION, request.uri().to_string())
+                    .body(Body::empty())
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server), service)
+                .await;
+        });
+        let (sender, driver) = http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+            .await
+            .expect("handshake");
+        tokio::spawn(driver);
+        let sender = Http2Sender {
+            sender,
+            progress: Arc::default(),
+        };
+        for (uri, sent) in [
+            (
+                "https://user:secret@example.com:8443/a?b",
+                "https://example.com:8443/a?b",
+            ),
+            ("https://user@[::1]", "https://[::1]/"),
+            ("https://example.com/a", "https://example.com/a"),
+        ] {
+            let request = Request::get(uri).body(Body::empty()).expect("request");
+            let response = sender.clone().call(request).await.expect("a response");
+            assert_eq!(response.headers()[header::LOCATION], sent);
+        }
+    }
+
     #[test]
     fn a_uri_without_an_http_origin_cannot_connect() {
-        for uri in ["/relative", "ftp://example.com/"] {
+        for uri in [
+            "/relative",
+            "ftp://example.com/",
+            "http://[user:secret@host]/",
+        ] {
             let error = Dst::from_uri(&uri.parse().expect("uri")).expect_err(uri);
             assert_eq!(error.kind(), ErrorKind::Connect);
+        }
+    }
+
+    #[test]
+    fn an_invalid_port_cannot_connect_and_an_empty_one_is_the_default() {
+        for uri in [
+            "http://example.com:99999/",
+            "https://example.com:65536/",
+            "http://example.com:http/",
+            "http://example.com:+80/",
+            "http://user:80@example.com:99999/",
+            "http://[::1]:99999/",
+            "http://[::1]8080/",
+        ] {
+            let error = Dst::from_uri(&uri.parse().expect("uri")).expect_err(uri);
+            assert_eq!(error.kind(), ErrorKind::Connect, "{uri}");
+        }
+        for (uri, port) in [
+            ("http://example.com:/", 80),
+            ("https://[::1]:/", 443),
+            ("https://user:99999@example.com/", 443),
+            ("http://user:secret@example.com:65535/", 65535),
+        ] {
+            let dst = Dst::from_uri(&uri.parse().expect("uri")).expect(uri);
+            assert_eq!(dst.port, port, "{uri}");
         }
     }
 

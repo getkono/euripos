@@ -98,6 +98,36 @@ The encoder is about a hundred lines, so a dependency would cost more API, licen
 
 `multipart::tests` (exact framing and size, escaping, a fresh valid boundary per form, a streaming part leaving the size unknown, a part taking its body's media type unless it sets one); `tests/parity/multipart.rs`: a form with a text field and a file part arrives byte for byte with its media type and boundary.
 
+## User information and ports in the URL
+
+### Problem
+
+`http::Uri` accepts `https://user:password@host/` and any text as the port. HTTP/2 copied the whole authority into `:authority`, password included, and a port that is not a number (`http://host:99999/`) connected to the scheme's default port instead (#115).
+
+### Constraints
+
+- RFC 9110 §4.2.4 and RFC 9113 §8.3.1: neither a target URI in a message nor `:authority` holds user information.
+- RFC 3986 §3.2.3: an empty port (`http://host:/`) means the scheme's default.
+- The request URI is the caller's `http::Uri`, already parsed, so it cannot be refused before `send`.
+
+### Alternatives
+
+1. Each protocol's sender removes the user information as it writes the request, and the origin is refused when its port is not a number from 0 to 65535.
+2. Refuse a URL that holds user information.
+3. Turn the user information into `Authorization` in the same change.
+
+### Choice
+
+1. Any port but an empty one is digits from 0 to 65535, in the request URI and in a proxy's; anything else fails as `ErrorKind::Connect` before a connection is opened. A `Location` with such a port is followed and fails the same way.
+
+### Rationale
+
+Connecting to a port the URL does not name sends the request to another service. The senders already give the request its protocol's form, so removing the user information there covers every request on every route. Refusing it (option 2) breaks a URL that HTTP/1.1 accepts today. Sending it as credentials (option 3) is #160's decision ("Remaining reqwest gaps").
+
+### Validated by
+
+`pool::tests`: an HTTP/2 server receives the authority without user information, a proxy receives the absolute URI without it, and an invalid port fails as `ErrorKind::Connect` while an empty one is the default; `proxy::tests`: an invalid port in a proxy URI fails as `ErrorKind::Connect`.
+
 ## Redirects
 
 ### Problem
@@ -221,7 +251,7 @@ Each decoder is pure Rust, so every target builds it with the toolchain it alrea
 | Query helper | Exclude | The query is part of the URI the caller builds; `url` or `serde_urlencoded` encodes it in one line |
 | URL-encoded form body | Add (#159) | Logins and OAuth token requests need it, and a body carries its media type, as JSON and multipart bodies do |
 | Basic and bearer helpers | Exclude | Each is one `Authorization` header, on the request or in the default headers (#121), and there is no request builder to hold a helper |
-| URL user information as `Authorization` | Add (#160) | No protocol turns it into credentials today, so the request goes out unauthenticated: HTTP/1.1 drops it without a word, and HTTP/2 sends it in `:authority`, password included, until #115 removes it there. Only the caller's own URL counts, never a `Location` |
+| URL user information as `Authorization` | Add (#160) | No protocol turns it into credentials today, so the request goes out unauthenticated: the client drops it without a word. Only the caller's own URL counts, never a `Location` |
 | `error_for_status` | Exclude | A `4xx` or `5xx` is a complete response, not a failed exchange. `Response` is the `http` crate's type, so the method would need a public trait; `status().is_success()` does it |
 | URL on errors | Add (#161) | Only the client knows which hop of a redirect chain failed |
 | Default `Accept` | Exclude | A request without it already accepts any media type (RFC 9110 §12.5.1), so `*/*` adds bytes and no meaning; #121 sets one |

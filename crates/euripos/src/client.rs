@@ -79,8 +79,9 @@ impl Client {
     /// connection, the TLS handshake, a timeout, the protocol, a network
     /// change, the request body or too many redirects failed the request,
     /// that the proxy refused its credentials, or that it was cancelled. A
-    /// URI with no `http` or `https` origin, or a proxy in the environment
-    /// that names no `http` proxy, fails as
+    /// URI with no `http` or `https` origin or with a port that is not a
+    /// number from 0 to 65535, or a proxy in the environment that names no
+    /// `http` proxy, fails as
     /// [`ErrorKind::Connect`](crate::ErrorKind::Connect).
     ///
     /// # Panics
