@@ -288,4 +288,4 @@ A request made in the background, by a `WorkManager` job for example, is sent al
 
 ### Validated by
 
-The behaviour of the two calls: [api.md](api.md), "Lifecycle". Nothing in this repository runs the snippet; the calls from an app on a device are #55.
+The behaviour of the two calls: [api.md](api.md), "Lifecycle". Nothing in this repository runs the snippet; the calls from an app on a device are #217.

@@ -277,7 +277,7 @@ Refusing requests while suspended (option 2) would break background work, and ev
 
 `client::tests::tls::an_h2_connection_is_not_shared_across_a_suspend_or_a_resume` covers HTTP/2.
 
-Coverage gaps: what a real freeze does to sockets, and the calls made from an app's lifecycle callbacks, on Android (#55) and iOS (#139). No test covers a request that waits for another one's HTTP/2 handshake while the client is suspended or resumed: it counts as in flight, and uses that connection.
+Coverage gaps: what a real freeze does to sockets, and the calls made from an app's lifecycle callbacks, on Android (#217) and iOS (#139). No test covers a request that waits for another one's HTTP/2 handshake while the client is suspended or resumed: it counts as in flight, and uses that connection.
 
 ## Configuration
 
