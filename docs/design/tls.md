@@ -91,7 +91,7 @@ A refusal is (a): `ErrorKind::Tls` over TLS 1.2 and `ErrorKind::Protocol` over T
 
 Certificates and keys mostly come as two files, and passing one file twice covers the rest, so option 1 takes both without joining buffers. Option 3 is a policy a caller can already have by giving each such origin a client of its own, as the documentation of `identity` advises; it can be added later. In option 4, PKCS #12 needs a decoder and its legacy ciphers, and a key store needs a signing callback per platform; neither has a request behind it.
 
-(b) cannot be relied on. The alert is lost when the server closes the connection with the request unread, because the reset discards what the client had not read; and over HTTP/2 the `h2` crate keeps only the alert's text. A kind that depended on that race would be worse than one that does not. The request that was refused may be tried again on up to three new connections, since hyper can hand it back unsent ([baseline.md](../baseline.md), "Connection pool"); each is refused alike.
+(b) cannot be relied on. The alert is lost when the server closes the connection with the request unread, because the reset discards what the client had not read; and over HTTP/2 the `h2` crate keeps only the alert's text. A kind that depended on that race would be worse than one that does not. The request that was refused is not tried again on a new connection, even where hyper hands it back unsent ([baseline.md](../baseline.md), "Connection pool"): each would be refused alike.
 
 ### Validated by
 

@@ -660,7 +660,14 @@ mod tests {
         use http_body::Body as _;
         use hyper_util::rt::{TokioExecutor, TokioIo};
         use hyper_util::server::conn::auto;
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::client::WebPkiServerVerifier;
+        use rustls::client::danger::{
+            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+        };
+        use rustls::pki_types::{
+            CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime,
+        };
+        use rustls::{DigitallySignedStruct, SignatureScheme};
         use socket2::SockRef;
         use std::future::poll_fn;
         use std::net::SocketAddr;
@@ -668,8 +675,10 @@ mod tests {
         use std::sync::Arc;
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
         use std::time::Duration;
         use tokio::net::TcpListener;
+        use tokio::sync::Notify;
         use tokio_rustls::TlsAcceptor;
 
         struct Server {
@@ -745,18 +754,160 @@ mod tests {
 
         /// A client from `builder` that trusts only `server`'s certificate.
         fn client_with(server: &Server, builder: ClientBuilder) -> Client {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.add(server.certificate.clone()).expect("a valid root");
-            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .expect("ring supports the default versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
             builder
                 .total_timeout(Duration::from_secs(10))
-                .build_with(Trust::Fixed(Arc::new(with_alpn(config))))
+                .build_with(trust(webpki(server)))
+        }
+
+        /// A verifier that trusts only `server`'s certificate.
+        fn webpki(server: &Server) -> Arc<WebPkiServerVerifier> {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(server.certificate.clone()).expect("a valid root");
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .expect("a verifier")
+        }
+
+        /// What a client whose certificates `verifier` checks trusts.
+        fn trust(verifier: Arc<dyn ServerCertVerifier>) -> Trust {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("ring supports the default versions")
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth();
+            Trust::Fixed(Arc::new(with_alpn(config)))
+        }
+
+        /// A verifier that blocks its thread, as a platform's does while it
+        /// fetches revocation data, before it asks `inner`.
+        #[derive(Debug)]
+        struct Blocking {
+            inner: Arc<WebPkiServerVerifier>,
+            /// Told when a verification starts.
+            started: Arc<Notify>,
+            /// Blocks a verification until the sender is dropped, or for
+            /// [`Blocking::LIMIT`].
+            release: Mutex<mpsc::Receiver<()>>,
+            /// Verifications that no longer block.
+            released: Arc<AtomicUsize>,
+        }
+
+        impl Blocking {
+            /// Bounds a test in which nothing else runs meanwhile.
+            const LIMIT: Duration = Duration::from_secs(5);
+        }
+
+        impl ServerCertVerifier for Blocking {
+            fn verify_server_cert(
+                &self,
+                end_entity: &CertificateDer<'_>,
+                intermediates: &[CertificateDer<'_>],
+                server_name: &ServerName<'_>,
+                ocsp_response: &[u8],
+                now: UnixTime,
+            ) -> Result<ServerCertVerified, rustls::Error> {
+                self.started.notify_one();
+                let release = self.release.lock().expect("no test panics holding it");
+                let _ = release.recv_timeout(Self::LIMIT);
+                self.released.fetch_add(1, Ordering::SeqCst);
+                self.inner.verify_server_cert(
+                    end_entity,
+                    intermediates,
+                    server_name,
+                    ocsp_response,
+                    now,
+                )
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, rustls::Error> {
+                self.inner.verify_tls12_signature(message, cert, dss)
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, rustls::Error> {
+                self.inner.verify_tls13_signature(message, cert, dss)
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                self.inner.supported_verify_schemes()
+            }
+        }
+
+        /// A [`Blocking`] verifier for `server`, and what releases it once
+        /// dropped.
+        fn blocking(server: &Server) -> (Arc<Blocking>, mpsc::Sender<()>) {
+            let (release, blocked) = mpsc::channel();
+            let verifier = Blocking {
+                inner: webpki(server),
+                started: Arc::default(),
+                release: Mutex::new(blocked),
+                released: Arc::default(),
+            };
+            (Arc::new(verifier), release)
+        }
+
+        /// On one thread, as `tokio::test` runs it: were the verifier called
+        /// on the runtime, no other request could go on before it returns.
+        #[tokio::test]
+        async fn a_verifier_that_blocks_does_not_stall_other_requests() {
+            let server = server(&[b"h2", b"http/1.1"]).await;
+            let (verifier, release) = blocking(&server);
+            let waiting = Client::builder()
+                .no_proxy()
+                .build_with(trust(verifier.clone()));
+            let request = Request::get(format!("https://localhost:{}/", server.address.port()))
+                .body(())
+                .expect("request");
+            let waiting = tokio::spawn(async move { waiting.send(request).await });
+            verifier.started.notified().await;
+
+            let other = get(&client(&server), &server).await;
+            assert_eq!(other, (Version::HTTP_2, "hello".into()));
+            assert_eq!(
+                verifier.released.load(Ordering::SeqCst),
+                0,
+                "the other request waited for the verifier"
+            );
+
+            drop(release);
+            let response = waiting.await.expect("no panic").expect("a response");
+            assert_eq!(text(response.into_body()).await, "hello");
+        }
+
+        #[tokio::test]
+        async fn the_tls_timeout_fires_while_the_verifier_blocks() {
+            let server = server(&[b"h2", b"http/1.1"]).await;
+            let (verifier, release) = blocking(&server);
+            let client = Client::builder()
+                .no_proxy()
+                .tls_timeout(Duration::from_millis(300))
+                .build_with(trust(verifier.clone()));
+            let request = Request::get(format!("https://localhost:{}/", server.address.port()))
+                .body(())
+                .expect("request");
+            let error = client
+                .send(request)
+                .await
+                .expect_err("the certificate is not verified in time");
+            assert_eq!(error.kind(), ErrorKind::Timeout(crate::TimeoutKind::Tls));
+            assert_eq!(
+                verifier.released.load(Ordering::SeqCst),
+                0,
+                "the timeout waited for the verifier"
+            );
+            drop(release);
         }
 
         async fn text(mut body: Body) -> String {

@@ -5,7 +5,9 @@
 //! docs/design/tls.md.
 
 use std::fmt;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Wake, Waker};
 
 use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::CryptoProvider;
@@ -14,6 +16,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Notify;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
@@ -205,14 +208,58 @@ impl Trust {
         }
     }
 
-    /// Runs the TLS handshake for `host` over `tcp`.
+    /// Runs the TLS handshake for `host` over `tcp`, off the runtime's
+    /// threads: the platform's verifier may block one for as long as it
+    /// fetches revocation data. Dropped meanwhile, this returns at once and
+    /// the connection closes when the verifier returns.
+    ///
+    /// See docs/baseline.md, "Certificate verification".
     pub(crate) async fn handshake<IO>(&self, host: &str, tcp: IO) -> Result<TlsStream<IO>, Error>
     where
-        IO: AsyncRead + AsyncWrite + Unpin,
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let name = ServerName::try_from(host.to_owned()).map_err(tls)?;
         let connector = TlsConnector::from(self.config()?);
-        connector.connect(name, tcp).await.map_err(tls)
+        poll_blocking(connector.connect(name, tcp))
+            .await?
+            .map_err(tls)
+    }
+}
+
+/// Runs `future`, whose polls may block, with each poll on tokio's blocking
+/// pool. No thread is held between polls.
+///
+/// A panic in `future` resumes here. Fails as [`ErrorKind::Tls`] when the
+/// runtime is shutting down.
+async fn poll_blocking<F>(mut future: F) -> Result<F::Output, Error>
+where
+    F: Future<Output: Send> + Unpin + Send + 'static,
+{
+    /// Keeps a wake that comes before anyone waits for it.
+    struct Woken(Notify);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    let woken = Arc::new(Woken(Notify::new()));
+    loop {
+        let waker = Waker::from(woken.clone());
+        let polled = tokio::task::spawn_blocking(move || {
+            let poll = Pin::new(&mut future).poll(&mut Context::from_waker(&waker));
+            (future, poll)
+        });
+        let (pending, poll) = polled.await.map_err(|error| match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(cancelled) => tls(cancelled),
+        })?;
+        if let Poll::Ready(output) = poll {
+            return Ok(output);
+        }
+        future = pending;
+        woken.0.notified().await;
     }
 }
 
@@ -296,9 +343,39 @@ pub(crate) fn negotiated_h2<IO>(stream: &TlsStream<IO>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALPN, Certificate, Identity, platform_verifier_where, with_alpn};
+    use super::{ALPN, Certificate, Identity, platform_verifier_where, poll_blocking, with_alpn};
     use crate::ErrorKind;
     use std::sync::Arc;
+    use std::task::Poll;
+
+    #[tokio::test]
+    async fn polls_run_off_the_runtime_until_the_future_is_ready() {
+        let runtime = std::thread::current().id();
+        let mut polls = 0;
+        let future = std::future::poll_fn(move |cx| {
+            assert_ne!(std::thread::current().id(), runtime);
+            polls += 1;
+            if polls == 3 {
+                return Poll::Ready(polls);
+            }
+            // Woken before anyone waits for it.
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        });
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(10), poll_blocking(future))
+                .await
+                .expect("no wake is lost")
+                .expect("the runtime is up");
+        assert_eq!(output, 3);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "the verifier panicked")]
+    async fn a_panic_off_the_runtime_resumes_in_the_caller() {
+        let future = std::future::poll_fn(|_| -> Poll<()> { panic!("the verifier panicked") });
+        let _ = poll_blocking(future).await;
+    }
 
     #[test]
     fn an_unavailable_platform_verifier_fails_as_tls() {

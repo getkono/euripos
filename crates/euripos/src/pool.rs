@@ -58,12 +58,12 @@ use crate::{Body, Error, ErrorKind, TimeoutKind, platform, proxy};
 type BoxError = Box<dyn StdError + Send + Sync>;
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// How many times a request moves to another connection when the one it was
-/// given turns out to be closed before anything was sent on it.
+/// How many times a request moves to another connection when the reused one it
+/// was given turns out to be closed before anything was sent on it.
 const STALE_RETRIES: usize = 3;
 
-/// How many times a request is sent again after the server or hyper said it
-/// was not processed.
+/// How many times a request is sent again after the server said it did not
+/// process it, or hyper that a reused connection closed before it was sent.
 const UNPROCESSED_RETRIES: usize = 3;
 
 /// How long a request whose connection's network is gone may go without
@@ -261,15 +261,21 @@ impl Pool {
                         let checkout = tokio::select! {
                             biased;
                             () = left(dst.stay.clone()) => return Ok(Sent::Moved(request)),
-                            checkout = checkout(&origins, &dst) => checkout,
+                            checkout = checkout(&origins, &dst, |connection| {
+                                let http1 = connection.fallback_ref();
+                                let http2 = connection.upgraded_ref();
+                                http1.is_some_and(|http1| http1.inner().is_reused())
+                                    || http2.is_some_and(|http2| http2.reused)
+                            }) => checkout,
                         };
                         match checkout {
-                            Ok((connection, in_flight)) => {
+                            Ok((connection, reused, in_flight)) => {
                                 let http1 =
                                     connection.fallback_ref().map(|http1| http1.inner().marks());
                                 let http2 = connection.upgraded_ref().map(Http2Sender::marks);
                                 let stay = dst.stay.clone();
-                                let lease = Lease::new(connection, in_flight, stay, http1, http2);
+                                let lease =
+                                    Lease::new(connection, reused, in_flight, stay, http1, http2);
                                 break (dst, lease);
                             }
                             // Nothing has been sent: the next route may connect.
@@ -535,11 +541,13 @@ impl<S: Clone + Send + 'static> Drop for InFlight<S> {
 }
 
 /// Checks a connection to `dst` out of `origins`, making one if none is idle,
-/// and counts the request it is for in.
+/// and counts the request it is for in. Also returns whether the connection
+/// is one `reused` holds for, rather than made for this request.
 async fn checkout<S, C>(
     origins: &Arc<Mutex<Origins<S>>>,
     dst: &Dst,
-) -> Result<(C, InFlight<S>), Error>
+    reused: impl Fn(&C) -> bool,
+) -> Result<(C, bool, InFlight<S>), Error>
 where
     S: Service<Dst, Response = C, Error = BoxError> + Clone + Send + 'static,
     C: Service<Request<Body>, Error = BoxError>,
@@ -553,11 +561,13 @@ where
             .await
             .map_err(into_error)?;
         let mut connection = origin.call(dst.clone()).await.map_err(into_error)?;
+        let reused = reused(&connection);
         match poll_fn(|cx| connection.poll_ready(cx)).await {
-            Ok(()) => return Ok((connection, in_flight)),
-            // Nothing has been sent on it: another connection may serve the
-            // request.
-            Err(_) if attempt < STALE_RETRIES => attempt += 1,
+            Ok(()) => return Ok((connection, reused, in_flight)),
+            // It went stale, and nothing has been sent on it: another
+            // connection may serve the request. The server closed one that was
+            // made for the request on purpose, and would close the next.
+            Err(_) if reused && attempt < STALE_RETRIES => attempt += 1,
             Err(error) => return Err(into_error(error)),
         }
     }
@@ -630,7 +640,9 @@ enum Exchanged {
 /// Sends `request` on `lease` and waits for the response head, for as long as
 /// the lease's [`Wait`] allows. A request the server did not process comes back
 /// when `again` holds, with the lease dropped, so a closed connection is not
-/// checked out again.
+/// checked out again. One that was not sent comes back only from a reused
+/// connection: a server that closes a new one at once, as it does over TLS 1.3
+/// when it refuses the client's certificate, would close the next one too.
 ///
 /// The lease marks an HTTP/1.1 connection unusable if this future is dropped
 /// before the response arrives. docs/baseline.md ("Default timeouts")
@@ -648,6 +660,7 @@ async fn exchange(
     } else {
         None
     };
+    let reused = lease.reused;
     let mut wait = lease.wait(read_stall);
     let mut call = lease.call(request);
     let sent = poll_fn(|cx| match call.as_mut().poll(cx) {
@@ -660,6 +673,7 @@ async fn exchange(
         Err(error) => error,
     };
     let (error, unsent) = unsent(error);
+    let unsent = unsent.filter(|_| reused);
     match unsent.or_else(|| copy.filter(|_| refused(&*error))) {
         Some(request) if again => Ok(Exchanged::Unprocessed(request)),
         _ => Err(wait.explain(into_error(error))),
@@ -750,6 +764,8 @@ fn try_clone(request: &Request<Body>) -> Option<Request<Body>> {
 /// mid-exchange.
 pub(crate) struct Lease {
     connection: Box<dyn Exchange>,
+    /// Whether the connection was made for an earlier request.
+    reused: bool,
     abandoned: Option<Arc<AtomicBool>>,
     upload: Option<Arc<Upload>>,
     progress: Arc<Progress>,
@@ -764,6 +780,7 @@ impl Lease {
     /// HTTP/1.1 connection, and `http2` those of an HTTP/2 one.
     fn new<C, S>(
         connection: C,
+        reused: bool,
         in_flight: InFlight<S>,
         stay: Option<Stay>,
         http1: Option<(Arc<AtomicBool>, Arc<Upload>)>,
@@ -785,6 +802,7 @@ impl Lease {
                 connection,
                 _in_flight: in_flight,
             }),
+            reused,
             abandoned,
             upload,
             progress,
@@ -1453,6 +1471,7 @@ where
                 form: connection.form,
                 abandoned: Arc::default(),
                 upload,
+                used: false,
                 idle_since: None,
             })
         })
@@ -1491,6 +1510,7 @@ where
             });
             Ok(Http2Sender {
                 sender,
+                reused: false,
                 progress: Arc::default(),
                 stalled: Arc::default(),
             })
@@ -1591,6 +1611,8 @@ struct Http1Sender {
     /// connection is never reused.
     abandoned: Arc<AtomicBool>,
     upload: Arc<Upload>,
+    /// Whether a request was sent on the connection.
+    used: bool,
     /// When the connection was first seen in the cache since its last
     /// request.
     idle_since: Option<Instant>,
@@ -1600,6 +1622,12 @@ impl Http1Sender {
     /// What a [`Lease`] of this connection marks it by.
     fn marks(&self) -> (Arc<AtomicBool>, Arc<Upload>) {
         (self.abandoned.clone(), self.upload.clone())
+    }
+
+    /// Whether the connection was not made for the request that has it: an
+    /// earlier one used it, or left it in the cache unused.
+    fn is_reused(&self) -> bool {
+        self.used || self.idle_since.is_some()
     }
 
     /// Since when this connection, which is in the cache at `now`, has been
@@ -1626,6 +1654,7 @@ impl Service<Request<Body>> for Http1Sender {
     }
 
     fn call(&mut self, request: Request<Body>) -> Self::Future {
+        self.used = true;
         self.idle_since = None;
         // What the request's form changes, to undo if it is not sent: the
         // next connection may speak HTTP/2.
@@ -1662,6 +1691,9 @@ impl Service<Request<Body>> for Http1Sender {
 /// Each clone is checked out for one request, whose progress it records.
 struct Http2Sender {
     sender: http2::SendRequest<Metered>,
+    /// Whether this is a clone: [`Shared`] gives the original to the request
+    /// it made the connection for, and clones to the others.
+    reused: bool,
     progress: Arc<Progress>,
     /// Set when a request on the connection stalled, after which no other
     /// starts on it: the connection may be dead, with nothing to say so. Those
@@ -1681,6 +1713,7 @@ impl Clone for Http2Sender {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
+            reused: true,
             progress: Arc::default(),
             stalled: self.stalled.clone(),
         }
@@ -2593,6 +2626,7 @@ mod tests {
                     form,
                     abandoned: Arc::default(),
                     upload: Arc::default(),
+                    used: false,
                     idle_since: None,
                 };
                 let given = super::try_clone(&request).expect("an empty body");
@@ -2758,6 +2792,7 @@ mod tests {
         tokio::spawn(driver);
         let sender = Http2Sender {
             sender,
+            reused: false,
             progress: Arc::default(),
             stalled: Arc::default(),
         };
