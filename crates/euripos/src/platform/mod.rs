@@ -22,6 +22,8 @@ mod android;
 mod apple;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod tcp_info;
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -33,6 +35,8 @@ pub(crate) use android::{
 pub(crate) use apple::{Stream, connect, network_source, proxy_routes, query_https};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{network_source, proxy_routes, query_https};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) use tcp_info::round_trip_time;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{network_source, proxy_routes, query_https};
 
@@ -158,6 +162,13 @@ impl crate::monitor::Source for Unobservable {
 /// macOS and iOS a Network.framework connection.
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(crate) type Stream = tokio::net::TcpStream;
+
+/// The system's round-trip time to the peer of `stream`, where the platform
+/// has one to read (docs/design/estimator.md). `TODO(#103)`: Apple's.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn round_trip_time(_stream: &Stream) -> Option<std::time::Duration> {
+    None
+}
 
 /// Blocks a current-thread runtime's thread, from inside it, until a close the
 /// kernel has acknowledged has also reached the connection's task.
