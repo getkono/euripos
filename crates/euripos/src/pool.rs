@@ -379,16 +379,16 @@ impl<S: Clone + Send + 'static> Origins<S> {
             origin.in_flight -= 1;
             origin.unused_since = now;
         }
-        let Some(since) = origins.prune(dst, now) else {
+        if origins.prune(dst, now).is_none() {
             return;
-        };
+        }
         // A reaper already on this runtime wakes no later than this
         // connection's time: every connection has the same timeout.
         let id = runtime.id();
         let reapers = &mut origins.reapers;
         if reapers.get(&id).is_none_or(JoinHandle::is_finished) {
             reapers.retain(|_, reaper| !reaper.is_finished());
-            let reaper = reap(Arc::downgrade(this), id, since + POOL_IDLE);
+            let reaper = reap(Arc::downgrade(this), id);
             reapers.insert(id, runtime.spawn(reaper));
         }
     }
@@ -428,39 +428,34 @@ impl<S: Clone + Send + 'static> Origins<S> {
     }
 }
 
-/// Closes the idle connections of `origins` as their time comes, the first
-/// at `next`, or when their network is gone, and ends when none is idle. It
-/// runs on the runtime `id`.
+/// Closes the idle connections of `origins` as their time comes, or when
+/// their network is gone, and ends when none is idle. It runs on the runtime
+/// `id`.
 ///
 /// It wakes for the longest idle connection and a network change only, so a
 /// client with no idle connection has no timer, and one that stops sending
 /// wakes only while connections it left open remain.
-async fn reap<S: Clone + Send + 'static>(
-    origins: Weak<Mutex<Origins<S>>>,
-    id: runtime::Id,
-    mut next: Instant,
-) {
+async fn reap<S: Clone + Send + 'static>(origins: Weak<Mutex<Origins<S>>>, id: runtime::Id) {
     loop {
-        let Some(network) = origins
-            .upgrade()
-            .map(|origins| lock(&origins).network.clone())
-        else {
-            return;
+        let (stay, next) = {
+            let Some(origins) = origins.upgrade() else {
+                return;
+            };
+            let mut origins = lock(&origins);
+            // Taken before the connections are looked at: a change after this
+            // ends the wait below, and one before it is seen here.
+            let stay = (origins.network)();
+            let Some(since) = origins.prune_all(Instant::now()) else {
+                // Under the lock, so the next idle connection starts another.
+                origins.reapers.remove(&id);
+                return;
+            };
+            (stay, since + POOL_IDLE)
         };
         tokio::select! {
             () = tokio::time::sleep_until(next) => {}
-            () = left(network()) => {}
+            () = left(stay) => {}
         }
-        let Some(origins) = origins.upgrade() else {
-            return;
-        };
-        let mut origins = lock(&origins);
-        let Some(since) = origins.prune_all(Instant::now()) else {
-            // Under the lock, so the next idle connection starts another.
-            origins.reapers.remove(&id);
-            return;
-        };
-        next = since + POOL_IDLE;
     }
 }
 
@@ -2269,6 +2264,27 @@ mod tests {
             .expect("it does not wait for the idle timeout");
             assert_eq!(origins(&pool), 1);
         }
+    }
+
+    /// As above, when the network is left before the task that closes them
+    /// first runs.
+    #[tokio::test]
+    async fn an_idle_connection_closes_when_its_network_is_left_at_once() {
+        let (number, network) = network();
+        let pool = Pool::on(Timeouts::default(), Trust::platform(), network);
+        let origin = answering("origin").await;
+        let mut routes = routes(origin, &[None]);
+        routes[0].stay = pool.stay();
+        body(&pool, routes, origin).await;
+        assert_eq!(origins(&pool), 1);
+        number.send_modify(|number| *number += 1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while origins(&pool) > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("it does not wait for the idle timeout");
     }
 
     /// A request given routes of a network that was left comes back for new
