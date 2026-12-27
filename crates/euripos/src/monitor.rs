@@ -12,8 +12,9 @@
 //! `docs/design/network-context.md`.
 
 use std::future::Future;
-use std::sync::OnceLock;
+use std::hash::{Hash, Hasher};
 use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -35,7 +36,8 @@ const MAX_SETTLE: Duration = Duration::from_secs(1);
 /// reading that confirms it is taken.
 const CONFIRM: Duration = Duration::from_millis(500);
 
-/// How long the first caller waits for the first reading.
+/// How long the first caller of [`NetworkMonitor::global`] waits for the
+/// first reading.
 const STARTUP: Duration = Duration::from_millis(500);
 
 /// What a platform reports about the network.
@@ -85,10 +87,6 @@ impl Reading {
 
 /// A change between two published readings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by the network-keyed pool, #6")
-)]
 pub(crate) enum NetworkEvent {
     /// Traffic now leaves through another network.
     Changed(NetworkId),
@@ -104,7 +102,6 @@ pub(crate) enum NetworkEvent {
 
 impl NetworkEvent {
     /// The event that turns `from` into `to`, if they differ.
-    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by #6"))]
     ///
     /// A resume is told from the count of ended blocks, not from a blocked
     /// state in the two readings: a block that began and ended between them
@@ -122,21 +119,107 @@ impl NetworkEvent {
     }
 }
 
+/// One uninterrupted stay on a network: what the pool keys connections by, so
+/// that none outlives the network it was made on. See
+/// `docs/design/network-context.md`, "Connections across a network change".
+///
+/// A stay ends when the network it is on is replaced or lost, and a return to
+/// the same network is another stay. A network that becomes known where none
+/// was ends nothing: no connection is known to have lost its network.
+///
+/// Two stays are equal when they are the same one; every stay in a process
+/// comes from its one monitor.
+#[derive(Debug, Clone)]
+pub(crate) struct Stay {
+    number: u64,
+    now: watch::Receiver<u64>,
+}
+
+impl Stay {
+    /// The stay `now`, which holds the current one's number, is on.
+    pub(crate) fn current(now: &watch::Receiver<u64>) -> Self {
+        let now = now.clone();
+        let number = *now.borrow();
+        Self { number, now }
+    }
+
+    pub(crate) fn is_over(&self) -> bool {
+        *self.now.borrow() != self.number
+    }
+
+    /// Resolves once the stay is over.
+    pub(crate) async fn over(mut self) {
+        let number = self.number;
+        if self.now.wait_for(|now| *now != number).await.is_err() {
+            // The monitor stopped: no change will be seen.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl PartialEq for Stay {
+    fn eq(&self, other: &Self) -> bool {
+        self.number == other.number
+    }
+}
+
+impl Eq for Stay {}
+
+impl Hash for Stay {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.number.hash(state);
+    }
+}
+
+/// Publishes `reading`, then ends the stay if it leaves the network published
+/// before it: whoever sees the stay end reads the facts that ended it.
+fn publish(facts: &watch::Sender<Reading>, stay: &watch::Sender<u64>, reading: Reading) {
+    let before = facts.send_replace(reading);
+    let event = NetworkEvent::between(&before, &facts.borrow());
+    if before.facts.network.is_some()
+        && matches!(event, Some(NetworkEvent::Changed(_) | NetworkEvent::Lost))
+    {
+        stay.send_modify(|number| *number += 1);
+    }
+}
+
 /// The process-wide network monitor.
 pub(crate) struct NetworkMonitor {
     facts: watch::Receiver<Reading>,
+    /// The number of the current [`Stay`].
+    stay: watch::Receiver<u64>,
+    /// Told of the first reading, until a caller has waited for it.
+    first: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl NetworkMonitor {
-    /// The monitor, started on first use. `None` where the platform reports
-    /// nothing about the network, or the monitor could not start.
+    /// The monitor, started on first use, once its first reading is in or
+    /// the first caller has waited [`STARTUP`] for it. `None` where the
+    /// platform reports nothing about the network, or the monitor could not
+    /// start.
     pub(crate) fn global() -> Option<&'static Self> {
+        let monitor = Self::started()?;
+        let mut first = monitor.first.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(first) = first.take() {
+            // Bounded: a monitor slower than this starts out `Unknown`.
+            let _ = first.recv_timeout(STARTUP);
+        }
+        Some(monitor)
+    }
+
+    /// The current stay, from a monitor this starts if need be, without
+    /// waiting for its first reading: a connection made before that has no
+    /// known network to lose. `None` where [`global`](Self::global) is.
+    pub(crate) fn stay() -> Option<Stay> {
+        Self::started().map(|monitor| Stay::current(&monitor.stay))
+    }
+
+    fn started() -> Option<&'static Self> {
         static MONITOR: OnceLock<Option<NetworkMonitor>> = OnceLock::new();
         MONITOR.get_or_init(Self::start).as_ref()
     }
 
-    /// Start the monitor on a thread of its own, and wait up to [`STARTUP`]
-    /// for its first reading.
+    /// Start the monitor on a thread of its own.
     ///
     /// The monitor runs on its own current-thread runtime, so it outlives
     /// the runtime of whichever caller started it and needs none.
@@ -145,6 +228,7 @@ impl NetworkMonitor {
             return None;
         }
         let (tx, rx) = watch::channel(Reading::UNKNOWN);
+        let (stay_tx, stay) = watch::channel(0);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("euripos-network".into())
@@ -160,7 +244,7 @@ impl NetworkMonitor {
                         return;
                     };
                     run(source, |reading| {
-                        tx.send_replace(reading);
+                        publish(&tx, &stay_tx, reading);
                         // The first reading is in; a caller may have given up waiting.
                         let _ = ready_tx.try_send(());
                     })
@@ -168,9 +252,11 @@ impl NetworkMonitor {
                 });
             })
             .ok()?;
-        // Bounded: a monitor slower than this starts out `Unknown`.
-        let _ = ready_rx.recv_timeout(STARTUP);
-        Some(Self { facts: rx })
+        Some(Self {
+            facts: rx,
+            stay,
+            first: Mutex::new(Some(ready_rx)),
+        })
     }
 
     /// The facts published last.
@@ -179,7 +265,10 @@ impl NetworkMonitor {
     }
 
     /// The changes published from now on.
-    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by #6"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for callers that follow the facts, #91")
+    )]
     pub(crate) fn changes(&self) -> Changes {
         let mut facts = self.facts.clone();
         let last = facts.borrow_and_update().clone();
@@ -190,13 +279,19 @@ impl NetworkMonitor {
 /// The changes a monitor publishes, in order. Changes published faster than
 /// they are read are folded into one, from the last reading read to the
 /// newest.
-#[cfg_attr(not(test), expect(dead_code, reason = "consumed by #6"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "for callers that follow the facts, #91")
+)]
 pub(crate) struct Changes {
     facts: watch::Receiver<Reading>,
     last: Reading,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "consumed by #6"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "for callers that follow the facts, #91")
+)]
 impl Changes {
     /// Resolves to the next change, or `None` once the monitor has stopped.
     pub(crate) async fn next(&mut self) -> Option<NetworkEvent> {
@@ -316,7 +411,10 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio::time::sleep;
 
-    use super::{CONFIRM, MAX_SETTLE, NetworkEvent, Reading, Settler, Source, Step, run};
+    use super::{
+        CONFIRM, MAX_SETTLE, NetworkEvent, NetworkMonitor, Reading, Settler, Source, Stay, Step,
+        publish, run,
+    };
     use crate::facts::{IpAvailability, Metering, NetworkFacts, NetworkId};
 
     fn reading(facts: NetworkFacts) -> Reading {
@@ -348,6 +446,36 @@ mod tests {
     /// `reading` once the platform has ended `resumes` blocks.
     fn resumed(reading: Reading, resumes: u64) -> Reading {
         Reading { resumes, ..reading }
+    }
+
+    /// A monitor that publishes what `facts` receives.
+    fn monitor(facts: tokio::sync::watch::Receiver<Reading>) -> NetworkMonitor {
+        NetworkMonitor {
+            facts,
+            stay: tokio::sync::watch::channel(0).1,
+            first: std::sync::Mutex::default(),
+        }
+    }
+
+    #[test]
+    fn a_stay_ends_when_its_network_is_left_and_not_otherwise() {
+        let (facts, _facts) = tokio::sync::watch::channel(Reading::UNKNOWN);
+        let (number, now) = tokio::sync::watch::channel(0);
+        let unknown = Stay::current(&now);
+        for reading in [on(1), metered(1), resumed(on(1), 1)] {
+            publish(&facts, &number, reading);
+            assert!(!unknown.is_over(), "no network was left");
+        }
+        publish(&facts, &number, on(2));
+        assert!(unknown.is_over(), "network 1 was replaced");
+
+        let second = Stay::current(&now);
+        publish(&facts, &number, lost());
+        assert!(second.is_over(), "network 2 was lost");
+        let none = Stay::current(&now);
+        publish(&facts, &number, on(2));
+        assert!(!none.is_over(), "there was no network to leave");
+        assert_ne!(Stay::current(&now), second, "a return is another stay");
     }
 
     /// A platform whose readings and signals the test sets.
@@ -634,7 +762,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_block_and_its_end_folded_into_one_change_are_a_resume() {
         let (tx, rx) = tokio::sync::watch::channel(on(1));
-        let monitor = super::NetworkMonitor { facts: rx };
+        let monitor = monitor(rx);
         let mut changes = monitor.changes();
         tx.send_replace(resumed(on(1), 1));
         tx.send_replace(resumed(metered(1), 1));
@@ -645,7 +773,7 @@ mod tests {
     #[tokio::test]
     async fn changes_fold_published_facts_into_events() {
         let (tx, rx) = tokio::sync::watch::channel(on(1));
-        let monitor = super::NetworkMonitor { facts: rx };
+        let monitor = monitor(rx);
         let mut changes = monitor.changes();
         tx.send_replace(on(1));
         tx.send_replace(on(2));

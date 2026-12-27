@@ -100,19 +100,78 @@ For where the monitor runs:
 
 ### Choice
 
-Option 1 for both. Signals settle when the platform has been quiet for 50 ms, or after 1 s of continuous signals; a new network or a loss is confirmed by a reading 500 ms after the first. A reading on the same network that differs in another fact (metering, say) is published at once. The internal `NetworkMonitor` holds the published facts in a `watch` channel; `Changes::next` folds them into `NetworkEvent::{Changed(NetworkId), FactsChanged, Resumed, Lost}`. `Resumed` is the end, on the same network, of a block the platform put on this process's traffic, which only Android reports: the source counts ended blocks, the monitor publishes the count beside the facts, and a reading with a new count is a resume ([android.md](android.md), "Resume after Doze"). `Client::network_facts` starts the monitor and waits up to 500 ms for its first reading, once per process. The monitor and its events are internal: the pool (#6) is their first consumer.
+Option 1 for both. Signals settle when the platform has been quiet for 50 ms, or after 1 s of continuous signals; a new network or a loss is confirmed by a reading 500 ms after the first. A reading on the same network that differs in another fact (metering, say) is published at once. The internal `NetworkMonitor` holds the published facts in a `watch` channel; `Changes::next` folds them into `NetworkEvent::{Changed(NetworkId), FactsChanged, Resumed, Lost}`. `Resumed` is the end, on the same network, of a block the platform put on this process's traffic, which only Android reports: the source counts ended blocks, the monitor publishes the count beside the facts, and a reading with a new count is a resume ([android.md](android.md), "Resume after Doze"). The first request in a process, or `Client::network_facts`, starts the monitor. `network_facts` waits up to 500 ms for its first reading, once per process; a request does not wait. The monitor and its events are internal: the pool is their first consumer ("Connections across a network change").
 
 ### Rationale
 
 Comparing readings rather than events makes a flood of signals that change nothing publish nothing, however the platform phrases them, and the settle window bounds the readings a flood causes to about one per second. Confirming a new network or a loss makes a reading taken mid-change, the empty interface list among them, invisible unless it lasts. Option 3 would still publish the empty list. Option 2 trusts each platform's event taxonomy, which is where both Tailscale bugs came from. A fact change on the same network skips confirmation because it evicts nothing.
 
-The cost is latency: a real switch is published 550 ms or more after it happens. The pool (#6) is correctness, tested deterministically; its netlab comparison measures time to the first successful request after a change, which includes this delay; the constants are tuned there.
+The cost is latency: a real switch is published 550 ms or more after it happens. The pool reviewed that delay and keeps it: see "Connections across a network change", "Rationale". Its netlab comparison (#9) measures time to the first successful request after a change, which includes the delay; the constants are tuned there.
 
 A thread of its own (where option 2 and 3 tie the monitor to a runtime that may shut down, as every `#[tokio::test]` does) keeps one monitor per process, which matches the platform state it reads, needs no runtime from the caller, and lets readings block briefly on a local system call. Network state is per process, so a per-client monitor (option 2) duplicates sockets and D-Bus connections for no gain.
 
 ### Validated by
 
 `monitor::tests`, driven by a fake platform under paused tokio time: `a_brief_empty_reading_with_a_signal_back_is_not_a_change` and `a_brief_empty_reading_with_no_signal_back_is_not_a_change` (tailscale#17523), `a_signal_flood_that_changes_nothing_is_not_a_change` (100 000 signals over 10 s, at most 13 readings and no event), `a_brief_other_network_is_not_a_change`, `a_lasting_new_network_is_published_once_confirmed`, `a_lasting_loss_is_published_once_confirmed`, `a_fact_change_on_the_same_network_is_published_without_confirmation`, `the_settler_confirms_only_a_repeated_network`, `events_name_what_changed`, `the_end_of_a_block_on_the_same_network_is_a_resume`, `the_end_of_a_block_is_published_without_confirmation`, `a_block_ended_within_one_settle_window_is_a_resume`, `a_block_and_its_end_folded_into_one_change_are_a_resume`, `changes_fold_published_facts_into_events`.
+
+## Connections across a network change
+
+### Problem
+
+A connection made on a network the device has left is usually dead, and nothing says so: the kernel keeps it, and what is sent on it is lost. A client that goes on using it waits for a timeout on every request ([reqwest discussion #1775](https://github.com/seanmonstar/reqwest/discussions/1775), [reqwest#1519](https://github.com/seanmonstar/reqwest/issues/1519)).
+
+### Constraints
+
+- Not using a connection whose network is gone is correctness, on by default, and needs a deterministic test (scope, Principle 3).
+- A client used on several runtimes, or on one that is not driven, never hands such a connection out (`docs/baseline.md`, "Idle connections").
+- The old network may still work: a cable plugged in beside Wi-Fi, or a VPN that starts, changes the default route and breaks nothing.
+- No timer while no connection is idle and no request is in flight.
+- Whether to send a failed request again is the retry policy's decision (#7). Suspend and resume (#16) and Apple's viability events (#53) will evict through the same path.
+
+### Alternatives
+
+For what a connection is keyed by, beside its origin and proxy:
+1. The stay: a number the monitor raises each time it publishes that a known network was replaced or lost.
+2. The `NetworkId`.
+
+For a request in flight when its network is left:
+1. It fails once it has gone 3 s without progress.
+2. It fails 3 s after the change, whatever its progress.
+3. It fails at once.
+
+For who acts on the change:
+1. The request in flight and the task that closes idle connections each wait for the end of the stay.
+2. A task per client that follows the monitor's events.
+
+### Choice
+
+Option 1 in each. `monitor::Stay` is part of the pool key (`pool::Dst`). The protocol is not in the key, because it is known only once connected: one entry holds an origin's HTTP/2 connection or its HTTP/1.1 ones.
+
+When the monitor publishes that a known network was replaced or lost, the stay ends:
+
+- No later request finds the connections made during it. Idle ones are closed by the task that closes them at their idle timeout.
+- A request that has no connection yet stops connecting and starts again on the current network, with the proxy asked for again. None of it was sent.
+- A request in flight keeps its connection while it progresses, as the read stall defines progress. After 3 s without any (`GRACE` in `crates/euripos/src/pool.rs`), or a shorter read-stall timeout, it fails as `ErrorKind::NetworkChanged`. So does one whose connection breaks after the change. The connection closes when the request ends.
+
+A network that becomes known where none was, at startup or after a loss, ends nothing. A direct connection to this host (`localhost`, a name under it, or a loopback address) belongs to no network, and neither does any connection on a platform that reports none. A connection to a proxy on this host does belong to one, because the proxy sends the request on over it.
+
+### Rationale
+
+A return to the same network has the same `NetworkId` (option 2), so connections from before the trip would be handed out again unless something had closed them meanwhile, which a runtime nobody drives does not do. The number is right whichever task ran. It also gives a resume or a lost viability one thing to do: end the stay.
+
+Failing at once (option 3) would break every transfer when a cable is plugged in, and a fixed limit (option 2) every one longer than it, where a client that knew nothing of the network would have finished. Progress tells the two cases apart without asking the platform whether the old network still works. Three seconds lets TCP send a lost packet again twice (after 1 s, then 2 s; RFC 6298 §2). It is not tuned. The cost is a response the server takes longer than 3 s to start, on an old network that still works: it fails, and the caller sees that the network changed.
+
+A task per client (option 2) would run while nothing is in flight or idle, and would still need the request to be told.
+
+The confirmation delay stays at 550 ms. Without it a moment in which the platform reports no interfaces would cost every connection. During it a request can still be given a connection that is already dead, and fails about 3.5 s after the change rather than at a timeout. A connection made during it is on the new network but counted to the old one, so it is replaced once.
+
+A change also evicts connections that did not depend on the default route, such as one to a printer on the local network, which costs a new handshake.
+
+Coverage gaps: the tests that change a real route run on Linux only. On Windows, Apple and Android the pool's part is the same code, and what the platform reports is each monitor's section and the device checks (#51, #55, #58). On Apple, two networks alike in every part of the key are one network to the pool.
+
+### Validated by
+
+`crates/euripos/tests/network_change.rs`, in a network namespace with two uplinks to a server in another: `requests_leave_the_connections_of_a_network_the_device_left` (one connection idle and one with a request in flight; the request fails as `NetworkChanged` and the next one is answered over the second uplink, with every timeout longer than the test's bound), and `a_request_still_connecting_moves_to_the_new_network`. `monitor::tests::a_stay_ends_when_its_network_is_left_and_not_otherwise`. `pool::tests::idle_connections_close_when_their_network_is_left`, `a_request_for_a_network_that_was_left_comes_back_unsent`, `only_a_connection_that_leaves_the_host_belongs_to_a_network`, `an_exchange_fails_a_grace_period_after_its_network_is_left` and `a_connection_that_breaks_once_its_network_is_left_failed_for_that`.
 
 ## Linux monitor
 

@@ -16,8 +16,7 @@ use tokio::time::{Instant, Sleep};
 
 use crate::decompress::Decoder;
 use crate::marker::NotUnwindSafe;
-use crate::pool::Lease;
-use crate::timeout::Stall;
+use crate::pool::{Lease, Wait};
 use crate::{Error, ErrorKind, TimeoutKind};
 
 /// A boxed error from a body's source.
@@ -139,9 +138,9 @@ struct Streaming {
     /// The connection the body arrives on, released when the body ends;
     /// `None` once it has ended or failed.
     lease: Option<Lease>,
-    /// Fires when the caller has waited the read-stall timeout for a frame,
-    /// with no more of the request sent meanwhile.
-    stall: Stall,
+    /// Fires when the caller has waited too long for a frame, with no more of
+    /// the request sent meanwhile.
+    wait: Wait,
     /// Fires at the end of the request's total timeout.
     total: Pin<Box<Sleep>>,
     /// Set once the body has ended or yielded an error.
@@ -164,7 +163,7 @@ impl Streaming {
         }
         let polled = match Pin::new(&mut self.incoming).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
-                self.stall.stop();
+                self.wait.stop();
                 // The deadline is checked even when a frame is ready, so a
                 // body that always has bytes waiting still ends at it.
                 if self.total.as_mut().poll(cx).is_ready() {
@@ -176,7 +175,9 @@ impl Streaming {
                     return Poll::Ready(Some(Ok(frame)));
                 }
             }
-            Poll::Ready(Some(Err(error))) => Err(Error::with_source(ErrorKind::Protocol, error)),
+            Poll::Ready(Some(Err(error))) => Err(self
+                .wait
+                .explain(Error::with_source(ErrorKind::Protocol, error))),
             Poll::Ready(None) => {
                 self.finish();
                 return Poll::Ready(None);
@@ -184,8 +185,8 @@ impl Streaming {
             Poll::Pending => {
                 if self.total.as_mut().poll(cx).is_ready() {
                     Err(Error::new(ErrorKind::Timeout(TimeoutKind::Total)))
-                } else if self.stall.poll_stalled(cx).is_ready() {
-                    Err(Error::new(ErrorKind::Timeout(TimeoutKind::ReadStall)))
+                } else if let Poll::Ready(error) = self.wait.poll_failed(cx) {
+                    Err(error)
                 } else {
                     return Poll::Pending;
                 }
@@ -200,7 +201,7 @@ impl Streaming {
 
 impl Body {
     /// The body of a response arriving on `lease`, bounded by `read_stall`
-    /// for each wait for a frame and by `total`.
+    /// for each wait for a frame, by its network going away and by `total`.
     pub(crate) fn streaming(
         incoming: Incoming,
         lease: Lease,
@@ -209,7 +210,7 @@ impl Body {
     ) -> Self {
         let mut streaming = Streaming {
             incoming,
-            stall: Stall::new(read_stall, lease.progress()),
+            wait: lease.wait(read_stall),
             lease: Some(lease),
             total: Box::pin(tokio::time::sleep_until(total)),
             done: false,
@@ -308,7 +309,9 @@ impl Body {
     /// # Errors
     ///
     /// The error that ended the body: a timeout, a broken connection
-    /// ([`ErrorKind::Protocol`](crate::ErrorKind::Protocol)), or a content
+    /// ([`ErrorKind::Protocol`](crate::ErrorKind::Protocol)), a network that
+    /// went away
+    /// ([`ErrorKind::NetworkChanged`](crate::ErrorKind::NetworkChanged)), or a content
     /// coding that does not decode
     /// ([`ErrorKind::Decode`](crate::ErrorKind::Decode)). The body ends with
     /// its first error.
