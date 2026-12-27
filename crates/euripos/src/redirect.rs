@@ -4,6 +4,8 @@
 //!
 //! See docs/design/parity.md, "Redirects".
 
+use std::fmt::Write as _;
+
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 
 use crate::pool::Dst;
@@ -90,12 +92,20 @@ pub(crate) fn strip(headers: &mut HeaderMap, from: &Uri, to: &Uri, keep_body: bo
 }
 
 /// `reference` resolved against `base` (RFC 3986 §5.2), without its
-/// fragment, or `None` when the result is not a valid URI.
+/// fragment, or `None` when the result is not a valid URI. Characters a path
+/// or query may not hold, such as a space, are percent-encoded.
 pub(crate) fn resolve(base: &Uri, reference: &str) -> Option<Uri> {
     let reference = reference
         .split_once('#')
         .map_or(reference, |(head, _)| head);
     let parts = Reference::parse(reference);
+    let path = encode(parts.path, " \"<>^`{}");
+    let query = parts.query.map(|query| encode(query, " \"<>'"));
+    let parts = Reference {
+        path: &path,
+        query: query.as_deref(),
+        ..parts
+    };
     let base_scheme = base.scheme_str()?;
     let base_authority = base.authority()?.as_str();
     let (scheme, authority, path, query) = if let Some(scheme) = parts.scheme {
@@ -140,6 +150,23 @@ pub(crate) fn resolve(base: &Uri, reference: &str) -> Option<Uri> {
     let path = if path.is_empty() { "/" } else { &path };
     let query = query.map(|query| format!("?{query}")).unwrap_or_default();
     format!("{scheme}://{authority}{path}{query}").parse().ok()
+}
+
+/// `text` with each character of `set`, all ASCII, percent-encoded (RFC 3986
+/// §2.1). Escapes already in `text` are kept: `%` is in neither set
+/// [`resolve`] passes, the URL Standard's path and special-query
+/// percent-encode sets without the controls and non-ASCII characters.
+fn encode(text: &str, set: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if set.contains(c) {
+            // Writing to a `String` never fails.
+            let _ = write!(out, "%{:02X}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A URI reference split into its components (RFC 3986 §3, Appendix B).
@@ -259,6 +286,30 @@ mod tests {
             assert_eq!(
                 resolve(&base, reference).map(|uri| uri.to_string()),
                 Some(expected.to_owned()),
+                "{reference}"
+            );
+        }
+    }
+
+    /// A `Location` with characters a URI does not allow is encoded as the
+    /// URL Standard says; escapes it already holds, and the base, are kept.
+    #[test]
+    fn characters_a_uri_does_not_allow_are_encoded() {
+        let base: Uri = "http://a/b/{c}?q".parse().expect("a URI");
+        for (reference, expected) in [
+            ("/my file.pdf", Some("http://a/my%20file.pdf")),
+            ("my file.pdf#a b", Some("http://a/b/my%20file.pdf")),
+            ("//g/x y?p=1 2", Some("http://g/x%20y?p=1%202")),
+            ("https://g/a%20b c", Some("https://g/a%20b%20c")),
+            ("/\"<>^`{|}'", Some("http://a/%22%3C%3E%5E%60%7B|%7D'")),
+            ("/?\"<>^`{|}'", Some("http://a/?%22%3C%3E^`{|}%27")),
+            ("?a b", Some("http://a/b/{c}?a%20b")),
+            ("http://a b/", None),
+            ("/a\tb", None),
+        ] {
+            assert_eq!(
+                resolve(&base, reference).map(|uri| uri.to_string()),
+                expected.map(str::to_owned),
                 "{reference}"
             );
         }
