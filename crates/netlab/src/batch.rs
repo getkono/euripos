@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde_json::Value;
+
 use crate::Result;
 use crate::command::{check_tools, output};
 use crate::guard::Guard;
@@ -186,8 +188,8 @@ pub(crate) fn run(options: &Options) -> Result<(Results, PathBuf)> {
     };
     let started_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let before = environment()?;
-    let cells = measure_all(&lab, &cells, &clients, options.repetitions)?;
-    let mut results = Results::new(started_at, before, sides(&clients, &cells)?);
+    let (cells, sides) = measure_all(&lab, &cells, &clients, options.repetitions)?;
+    let mut results = Results::new(started_at, before, sides);
     results.cells = cells;
     results.notes = notes;
     results.not_citable_because = refusals;
@@ -278,32 +280,27 @@ fn build_clients(
     Ok(clients)
 }
 
-/// What each side is: its source, and the client and version its program
-/// printed.
-fn sides(clients: &[Client], cells: &[Cell]) -> Result<BTreeMap<String, Side>> {
-    clients
-        .iter()
-        .map(|client| {
-            let printed = |field: &str| {
-                let run = cells.first()?.runs.get(client.side)?.first()?;
-                Some(run.client[field].as_str()?.to_owned())
-            };
-            let side = printed("client")
-                .zip(printed("version"))
-                .map(|(name, version)| Side {
-                    client: name,
-                    version,
-                    source: client.source.clone(),
-                })
-                .ok_or_else(|| {
-                    format!(
-                        "the program of side `{}` does not say which client and version it is",
-                        client.side
-                    )
-                })?;
-            Ok((client.side.to_owned(), side))
+/// What each side is, by its name in the results.
+type Sides = BTreeMap<String, Side>;
+
+/// What the side of `client` is: its source, and the client and version its
+/// program `printed`.
+fn side(client: &Client, printed: &Value) -> Result<Side> {
+    let field = |name: &str| Some(printed[name].as_str()?.to_owned());
+    field("client")
+        .zip(field("version"))
+        .map(|(name, version)| Side {
+            client: name,
+            version,
+            source: client.source.clone(),
         })
-        .collect()
+        .ok_or_else(|| {
+            format!(
+                "the program of side `{}` does not say which client and version it is",
+                client.side
+            )
+            .into()
+        })
 }
 
 fn measure_all(
@@ -311,8 +308,9 @@ fn measure_all(
     cells: &[Case],
     clients: &[Client],
     repetitions: u32,
-) -> Result<Vec<Cell>> {
+) -> Result<(Vec<Cell>, Sides)> {
     let mut measured = Vec::new();
+    let mut sides = Sides::new();
     for (index, cell) in cells.iter().enumerate() {
         let (profile, protocol, workload) = cell;
         eprintln!(
@@ -323,36 +321,32 @@ fn measure_all(
             protocol.name(),
             workload.name()
         );
-        measured.push(measure(lab, cell, clients, repetitions)?);
+        measured.push(measure(lab, cell, clients, repetitions, &mut sides)?);
     }
-    Ok(measured)
+    Ok((measured, sides))
 }
 
-/// Runs every side of one cell in turn, `repetitions` times after a warm-up.
+/// Measures every side in one cell, and records in `sides` what each one is.
 fn measure(
     lab: &Lab,
     (profile, protocol, workload): &Case,
     clients: &[Client],
     repetitions: u32,
+    sides: &mut Sides,
 ) -> Result<Cell> {
     let args = workload.args(profile, &origin(*protocol));
     let limit = workload.expected(profile) * 10 + Duration::from_secs(60);
-    let mut runs = BTreeMap::<String, Vec<Run>>::new();
-    for repetition in 0..=repetitions {
-        for client in clients {
-            // The sides of one repetition draw the same losses.
-            lab.shape(profile, repetition.into())?;
-            let (printed, [sent, received]) = lab.run_client(&client.program, &args, limit)?;
-            std::thread::sleep(drain(profile));
-            if repetition > 0 {
-                runs.entry(client.side.into()).or_default().push(Run {
-                    client: serde_json::from_str(&printed)?,
-                    wire_bytes_sent: sent,
-                    wire_bytes_received: received,
-                });
-            }
-        }
-    }
+    let runs = interleave(clients, repetitions, sides, |client, repetition| {
+        // The sides of one repetition draw the same losses.
+        lab.shape(profile, repetition.into())?;
+        let (printed, [sent, received]) = lab.run_client(&client.program, &args, limit)?;
+        std::thread::sleep(drain(profile));
+        Ok(Run {
+            client: serde_json::from_str(&printed)?,
+            wire_bytes_sent: sent,
+            wire_bytes_received: received,
+        })
+    })?;
     Ok(Cell {
         profile: profile.clone(),
         protocol: *protocol,
@@ -362,18 +356,39 @@ fn measure(
     })
 }
 
+/// Calls `run` for every side in turn, `repetitions` times after a warm-up.
+/// The warm-up's runs are discarded once they have said what each side is, so
+/// a side that does not say stops the batch before anything is measured.
+fn interleave(
+    clients: &[Client],
+    repetitions: u32,
+    sides: &mut Sides,
+    mut run: impl FnMut(&Client, u32) -> Result<Run>,
+) -> Result<BTreeMap<String, Vec<Run>>> {
+    let mut runs = BTreeMap::<String, Vec<Run>>::new();
+    for repetition in 0..=repetitions {
+        for client in clients {
+            let run = run(client, repetition)?;
+            if repetition == 0 {
+                sides.insert(client.side.into(), side(client, &run.client)?);
+            } else {
+                runs.entry(client.side.into()).or_default().push(run);
+            }
+        }
+    }
+    Ok(runs)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use serde_json::{Value, json};
 
     use super::{
-        Client, Options, cases, check_writable, duration_of, references, select, sides, throttling,
-        too_few_runs,
+        Client, Options, Sides, cases, check_writable, duration_of, interleave, references, select,
+        throttling, too_few_runs,
     };
     use crate::profile::{Protocol, Workload, profiles};
-    use crate::results::{BASELINE, Cell, Run};
+    use crate::results::{BASELINE, Run};
     use crate::revision::{Program, Source};
 
     #[test]
@@ -421,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn a_side_is_the_client_and_version_its_program_printed() {
+    fn a_side_is_the_client_and_version_its_warm_up_printed() {
         let client = |side| Client {
             side,
             source: Source {
@@ -431,42 +446,50 @@ mod tests {
             },
             program: "program".into(),
         };
-        let cell = |runs: &[(&str, Value)]| Cell {
-            profile: profiles().remove(0),
-            protocol: Protocol::Http2,
-            workload: "small".into(),
-            args: Vec::new(),
-            runs: runs
-                .iter()
-                .map(|(side, printed)| {
-                    let run = Run {
-                        client: printed.clone(),
-                        wire_bytes_sent: 0,
-                        wire_bytes_received: 0,
-                    };
-                    ((*side).to_owned(), vec![run])
-                })
-                .collect::<BTreeMap<_, _>>(),
-        };
         let clients = [client(BASELINE), client("reqwest")];
-        let euripos = json!({"client": "euripos-baseline", "version": "0.1.0"});
-        let named = cell(&[
-            (BASELINE, euripos.clone()),
-            ("reqwest", json!({"client": "reqwest", "version": "0.13.5"})),
-        ]);
-        let sides_of = |cell| sides(&clients, &[cell]);
-        let found = sides_of(named).expect("both say");
-        let is = |side: &str| (found[side].client.clone(), found[side].version.clone());
-        assert_eq!(is(BASELINE), ("euripos-baseline".into(), "0.1.0".into()));
-        assert_eq!(is("reqwest"), ("reqwest".into(), "0.13.5".into()));
-        assert_eq!(found["reqwest"].source, clients[1].source);
+        // What the batch learns when the reference prints `reference`, and
+        // the runs it took, by side and repetition.
+        let batch = |reference: Value| {
+            let mut sides = Sides::new();
+            let mut started = Vec::new();
+            let runs = interleave(&clients, 2, &mut sides, |client, repetition| {
+                started.push((client.side, repetition));
+                Ok(Run {
+                    client: if client.side == BASELINE {
+                        json!({"client": "euripos-baseline", "version": "0.1.0"})
+                    } else {
+                        reference.clone()
+                    },
+                    wire_bytes_sent: repetition.into(),
+                    wire_bytes_received: 0,
+                })
+            });
+            (runs, sides, started)
+        };
 
-        let unnamed = cell(&[
-            (BASELINE, euripos),
-            ("reqwest", json!({"client": "reqwest"})),
-        ]);
-        let error = sides_of(unnamed).expect_err("refused").to_string();
-        assert!(error.contains("side `reqwest`"), "{error}");
+        let (runs, sides, started) = batch(json!({"client": "reqwest", "version": "0.13.5"}));
+        let is = |side: &str| (sides[side].client.as_str(), sides[side].version.as_str());
+        assert_eq!(is(BASELINE), ("euripos-baseline", "0.1.0"));
+        assert_eq!(is("reqwest"), ("reqwest", "0.13.5"));
+        assert_eq!(sides["reqwest"].source, clients[1].source);
+        let warm_up = [(BASELINE, 0), ("reqwest", 0)];
+        assert_eq!(started[..2], warm_up);
+        assert_eq!(started.len(), 6);
+        let kept: Vec<_> = runs.expect("both say")["reqwest"]
+            .iter()
+            .map(|run| run.wire_bytes_sent)
+            .collect();
+        assert_eq!(kept, [1, 2], "the warm-up is discarded");
+
+        for unnamed in [
+            json!({"client": "reqwest"}),
+            json!({"client": "reqwest", "version": null}),
+        ] {
+            let (runs, _, started) = batch(unnamed);
+            let error = runs.expect_err("refused").to_string();
+            assert!(error.contains("side `reqwest`"), "{error}");
+            assert_eq!(started, warm_up, "nothing is measured first");
+        }
     }
 
     #[test]

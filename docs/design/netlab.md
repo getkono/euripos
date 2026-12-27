@@ -332,7 +332,7 @@ An `evidence-gated` issue cites a result, and a reader has to be able to check w
 | `citable`, `not_citable_because` | whether it may be cited, and each reason it may not |
 | `notes` | facts that do not disqualify it |
 | `environment` | the controlled variables, by name |
-| `sides` | for `a`, `control`, `b` and each reference (`hyper-util`, `reqwest`): the client and its version as its program printed them, and the revision it was built at, with its commit and its `Cargo.lock` hash |
+| `sides` | for `a`, `control`, `b` and each reference (`hyper-util`, `reqwest`): the client and its version as its program printed them on the warm-up run (a program that does not print both stops the batch there), and the revision it was built at, with its commit and its `Cargo.lock` hash |
 | `cells` | per profile, protocol and workload: the profile, the protocol by its ALPN name, the client's arguments, and each side's runs, the client's object beside its bytes on the wire |
 | `comparisons` | `control` and `b` against `a`, and `b` against each reference, each naming both its sides: per cell (profile, protocol and workload) and metric, the medians, their difference, its interval and the verdict |
 
