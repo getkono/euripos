@@ -43,6 +43,12 @@ const BUDGET_MAX: u64 = 10 * RETRY_COST;
 /// ignores a repeat, for example a `POST` that carries a key the server
 /// recognises it by.
 ///
+/// The mark holds for the redirects the request follows, one to another
+/// origin included: a `307` or `308` resends the request as it was, and that
+/// server may then get it more than once too. Where only the first server
+/// ignores a repeat, follow no redirects
+/// ([`ClientBuilder::max_redirects`](crate::ClientBuilder::max_redirects)).
+///
 /// ```
 /// use euripos::Idempotent;
 /// use euripos::http::Request;
@@ -119,7 +125,8 @@ impl Budget {
 /// The attempts at one request, across the redirects it follows.
 pub(crate) struct Attempts {
     policy: Option<Arc<Policy>>,
-    /// Whether the caller marked the request [`Idempotent`].
+    /// Whether the caller marked the request [`Idempotent`]. It holds for
+    /// every hop.
     marked: bool,
     /// When the request's total timeout ends.
     deadline: Instant,

@@ -147,6 +147,75 @@ async fn a_post_is_sent_again_only_when_it_is_marked_idempotent() {
     assert_eq!(seen(&requests).len(), 2);
 }
 
+/// An answer with no body leaves its connection usable, so the retry does not
+/// make another (#113).
+#[tokio::test]
+async fn a_retry_after_an_answer_with_no_body_reuses_the_connection() {
+    for busy in ["429 Too Many Requests", "503 Service Unavailable"] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        // Only one connection is accepted, so a retry on another one fails.
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a connection");
+            drop(listener);
+            let busy = format!("HTTP/1.1 {busy}\r\ncontent-length: 0\r\n\r\n");
+            for answer in [busy.as_str(), OK] {
+                read_request(&mut stream);
+                stream.write_all(answer.as_bytes()).expect("an answer");
+            }
+        });
+        let response = retrying(1)
+            .build()
+            .send(request(Method::GET, address))
+            .await
+            .expect("the retry is answered on the same connection");
+        assert_eq!(response.status(), StatusCode::OK, "{busy}");
+        server.join().expect("both requests on one connection");
+    }
+}
+
+/// The mark is about the request, which a `307` or `308` resends as it was,
+/// so it holds at the next origin too.
+#[tokio::test]
+async fn a_marked_post_is_sent_again_where_a_redirect_led() {
+    for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+        for marked in [true, false] {
+            let (next, followed) = server(&[CLOSE, OK]);
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+            let address = listener.local_addr().expect("address");
+            let first = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("a connection");
+                read_request(&mut stream);
+                let redirect = format!(
+                    "HTTP/1.1 {status}\r\nlocation: http://{next}/next\r\n\
+                     content-length: 0\r\n\r\n"
+                );
+                stream.write_all(redirect.as_bytes()).expect("an answer");
+            });
+            let mut request = request(Method::POST, address);
+            if marked {
+                request.extensions_mut().insert(Idempotent);
+            }
+            let sent = retrying(1).build().send(request).await;
+            first.join().expect("the redirect is sent");
+            let seen = seen(&followed);
+            assert!(
+                seen.iter().all(|seen| seen.starts_with("post /next ")),
+                "{seen:?}"
+            );
+            if marked {
+                let response = sent.expect("the retry is answered");
+                assert_eq!(response.status(), StatusCode::OK, "{status}");
+                assert_eq!(seen.len(), 2, "{status}");
+            } else {
+                let error = sent.expect_err("the server closed");
+                assert_eq!(error.kind(), ErrorKind::Protocol, "{error:?}");
+                assert_eq!(seen.len(), 1, "{status}");
+            }
+        }
+    }
+}
+
 /// A body whose source can be read once.
 struct Once(Option<&'static [u8]>);
 

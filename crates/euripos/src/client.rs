@@ -175,25 +175,28 @@ impl Client {
             }
             let dst = Dst::from_uri(&uri)?;
             let sent = until(total, TimeoutKind::Total, self.exchange(&dst, request)).await;
-            if let Ok((response, _)) = &sent
+            // A response with no body gives its connection back here, so a
+            // retry can use it.
+            let sent = sent.map(|(response, lease)| {
+                response.map(|incoming| Body::streaming(incoming, lease, read_stall, total))
+            });
+            if let Ok(response) = &sent
                 && let Some(jar) = &self.cookies
             {
                 jar.store(&uri, response.headers().get_all(header::SET_COOKIE));
             }
             if may_retry
                 && let Some(replay) = &mut replay
-                && let Some(wait) =
-                    attempts.retry(sent.as_ref().map(|(response, _)| response), Instant::now())
+                && let Some(wait) = attempts.retry(sent.as_ref(), Instant::now())
             {
-                // The connection is not held through the wait.
+                // The connection is not held through the wait. One with a
+                // body still to read is closed.
                 drop(sent);
                 tokio::time::sleep(wait).await;
                 body = std::mem::take(replay);
                 continue;
             }
-            let (response, lease) = sent?;
-            let response =
-                response.map(|incoming| Body::streaming(incoming, lease, read_stall, total));
+            let response = sent?;
             if self.max_redirects == 0 {
                 break response;
             }
@@ -218,7 +221,8 @@ impl Client {
                 Body::empty()
             };
             redirects += 1;
-            // They are the caller's for the request it built.
+            // They are the caller's for the request it built. `attempts` keeps
+            // the `Idempotent` mark, which holds for the whole chain.
             extensions.clear();
             redirect::strip(&mut headers, &uri, &next.uri, next.keep_body);
             method = next.method;

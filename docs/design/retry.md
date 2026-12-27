@@ -43,7 +43,9 @@ For the budget:
 
 Option 1 in each. `crates/euripos/src/retry.rs` holds the policy, and `Client::execute` applies it around each attempt.
 
-**What is sent again.** A request whose method is idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) or that carries `Idempotent`, whose body is held in memory, and that has retries left. The count covers the request and the redirects it follows. A retry repeats the last hop, with the cookies stored since.
+**What is sent again.** A request whose method is idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) or that carries `Idempotent`, whose body is held in memory, and that has retries left. The count covers the request and the redirects it follows. A retry repeats the last hop, with the cookies stored since. The mark holds for every hop, at another origin too, although a redirect drops the request's other extensions.
+
+A `429` or `503` with no body gives its connection back before the wait, so the retry can use it ([baseline.md](../baseline.md), "Connection pool"). One with a body is not read to its end, so over HTTP/1.1 its connection is closed.
 
 | Outcome | Sent again | Wait |
 |---|---|---|
@@ -68,7 +70,7 @@ When the policy does not send the request again, the caller gets the last error 
 
 *Setting.* The caller's one real choice is whether a repeat is worth it, and how often. Option 2 makes every placeholder constant public API, to be kept after a measurement replaces it. Option 3 leaves netlab, which measures what the public API can do ([netlab.md](netlab.md), "Variables"), with nothing to turn on.
 
-*What may be repeated.* Option 2 is safe when no connection was made, but it repeats a `POST` on the strength of a status code, and #7 asks for idempotency as the one rule; a `POST` that can be repeated is marked. The mark is a type rather than a header (option 3) because whether a repeat is safe depends on the server honouring the key, which the header alone does not show. `429` and `503` are the statuses `Retry-After` is defined for; a `502` or `504` does not say the server wants the request again.
+*What may be repeated.* Option 2 is safe when no connection was made, but it repeats a `POST` on the strength of a status code, and #7 asks for idempotency as the one rule; a `POST` that can be repeated is marked. The mark is a type rather than a header (option 3) because whether a repeat is safe depends on the server honouring the key, which the header alone does not show. The mark follows a `307` or `308` because those resend the request as it was, key included, to the server the first one names for it, as a `PUT` is repeated there on the strength of its method; a caller who cannot vouch for that server follows no redirects. `429` and `503` are the statuses `Retry-After` is defined for; a `502` or `504` does not say the server wants the request again.
 
 *Budget.* `TpsBudget` brings in tower, which nothing else in the crate needs, and its time-based reserve is a whole number of retries per second, more than a client that sends a few requests a minute should add; the bucket is about thirty lines. Time fills it as well as requests, or a client that sends one request a minute would wait hours to retry again after an outage. It is one per client and not per server, so a server that is down can use up the retries for the others: they then fail as they do with the policy off. `NetworkChanged` is free because it says nothing about the server: a device that moves fails all its requests in flight at once, more than ten of them perhaps, and each is sent once more over a network that has not failed. The retries per request still bound it.
 
@@ -78,7 +80,7 @@ When the policy does not send the request again, the caller gets the last error 
 
 ### Validated by
 
-- `crates/euripos/tests/retry.rs`, over loopback: a broken connection, a refused one, `429` and `503`; a `POST` with and without the mark, a streaming body, a redirect, cookies; the last answer whole when the retries are spent or the wait is too long; and no retry by default.
+- `crates/euripos/tests/retry.rs`, over loopback: a broken connection, a refused one, `429` and `503`; a `POST` with and without the mark, a streaming body, a redirect, a marked `POST` redirected to another origin, cookies; the connection reused after an answer with no body; the last answer whole when the retries are spent or the wait is too long; and no retry by default.
 - `client::tests::a_request_whose_network_changed_is_sent_again_on_the_new_one` and `client::tests::tls::a_request_whose_h2_connection_breaks_is_sent_again_only_by_policy`.
 - `retry::tests`: the classification, `Retry-After`, the backoff's bounds and the budget.
 
