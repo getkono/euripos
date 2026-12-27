@@ -32,6 +32,11 @@ EURIPOS_API_NIGHTLY = "nightly-2026-10-22"
 EURIPOS_SEMVER_TOOLCHAIN = "1.99.1"
 # The Android API floor builds target (issue #12).
 EURIPOS_ANDROID_API = "29"
+# The iOS and macOS floors of docs/scope.md, read by rustc, the C compiler and
+# the linker. The Xcode project and scripts/verify-apple name them again;
+# `apple:floor` fails when they differ.
+IPHONEOS_DEPLOYMENT_TARGET = "17.0"
+MACOSX_DEPLOYMENT_TARGET = "14.0"
 # The SDK packages `android:dex` compiles the monitor's Java with, pinned with
 # the JDK below so the committed dex is reproducible.
 EURIPOS_ANDROID_PLATFORM = "android-36"
@@ -283,6 +288,37 @@ xcrun simctl boot "$udid" || true
 xcrun simctl bootstatus "$udid" -b
 export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn $udid"
 cargo test --workspace --locked --target aarch64-apple-ios-sim
+'''
+
+[tasks."apple:floor"]
+description = "Check that a build for an Apple target names the OS floor of docs/scope.md (macOS only)"
+usage = 'arg "<target>" help="Apple target triple"'
+shell = "bash -c"
+run = '''
+set -euo pipefail
+target="${usage_target?}"
+case "$target" in
+  *-apple-darwin) floor="$MACOSX_DEPLOYMENT_TARGET" ;;
+  *-apple-ios | *-apple-ios-sim) floor="$IPHONEOS_DEPLOYMENT_TARGET" ;;
+  *) echo "error: $target is not a macOS or iOS target" >&2; exit 1 ;;
+esac
+floors="IPHONEOS_DEPLOYMENT_TARGET=$IPHONEOS_DEPLOYMENT_TARGET
+MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET"
+for file in apps/apple/EuriposVerify.xcodeproj/project.pbxproj scripts/verify-apple; do
+  named="$(grep -oE '(IPHONEOS|MACOSX)_DEPLOYMENT_TARGET ?= ?[0-9.]+' "$file" | tr -d ' ' | sort -u)"
+  if [ "$named" != "$floors" ]; then
+    echo "error: $file names other deployment targets than mise.toml:" $named >&2
+    exit 1
+  fi
+done
+cargo build --locked -p euripos --example minimal --target "$target"
+bin="${CARGO_TARGET_DIR:-target}/$target/debug/examples/minimal"
+minos="$(xcrun vtool -show-build "$bin" | awk '$1 == "minos" { print $2 }')"
+if [ "$minos" != "$floor" ]; then
+  echo "error: $bin needs OS version ${minos:-unknown}, not the floor $floor" >&2
+  exit 1
+fi
+echo "$target: runs from OS version $minos"
 '''
 
 [tasks."android:dex"]
