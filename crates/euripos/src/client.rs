@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::{Request, Response, header};
+use http::{HeaderMap, HeaderValue, Request, Response, header};
 use hyper::body::Incoming;
 use tokio::time::Instant;
 
@@ -33,6 +33,7 @@ pub struct Client {
     retry: Option<Arc<Policy>>,
     /// The cookie store, when the client keeps one.
     cookies: Option<Arc<Jar>>,
+    default_headers: Arc<DefaultHeaders>,
     proxy: Arc<proxy::Setting>,
     pool: Arc<Pool>,
     _unwind: NotUnwindSafe,
@@ -48,8 +49,34 @@ impl fmt::Debug for Client {
                 &self.retry.as_ref().map_or(0, |retry| retry.max()),
             )
             .field("cookie_store", &self.cookies.is_some())
+            .field("default_headers", &self.default_headers)
             .field("proxy", &self.proxy)
             .finish_non_exhaustive()
+    }
+}
+
+/// The headers of every request that does not set its own. `Debug` prints
+/// their names only: a value may be a credential.
+#[derive(Default)]
+struct DefaultHeaders(HeaderMap);
+
+impl DefaultHeaders {
+    /// Adds to `headers`, a request's own, each default whose name it lacks,
+    /// with all its values.
+    fn apply(&self, headers: &mut HeaderMap) {
+        for name in self.0.keys() {
+            if !headers.contains_key(name) {
+                for value in self.0.get_all(name) {
+                    headers.append(name, value.clone());
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Debug for DefaultHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
     }
 }
 
@@ -71,7 +98,8 @@ impl Client {
     /// negotiates HTTP/2 or HTTP/1.1 by ALPN; an `http` request uses
     /// HTTP/1.1. A body that knows its media type, such as
     /// [`Body::from_json`], sets `Content-Type` unless the request already
-    /// has one. Redirects are followed as
+    /// has one. The headers of [`ClientBuilder::default_headers`] are added
+    /// where the request has none of the same name. Redirects are followed as
     /// [`ClientBuilder::max_redirects`] describes, and the response is the
     /// last one in the chain. A request that fails is sent again only as
     /// [`ClientBuilder::max_retries`] describes. With the `gzip`, `brotli` or
@@ -119,6 +147,9 @@ impl Client {
                 .headers_mut()
                 .insert(header::CONTENT_TYPE, content_type);
         }
+        // Once, before the first hop: a default a redirect strips must not
+        // come back on the next.
+        self.default_headers.apply(request.headers_mut());
         self.clone().execute(request)
     }
 
@@ -413,13 +444,14 @@ impl Default for Client {
 /// Builds a [`Client`].
 ///
 /// The settings are the four timeouts, how many redirects to follow, how
-/// many times to retry, whether to keep cookies, the proxy, the root
-/// certificates to trust, and the certificate to present. Each timeout is
-/// finite: it can be changed but not turned off. The defaults are 10 seconds
-/// to connect, 10 seconds for the TLS handshake, 30 seconds for the whole
-/// request, 30 seconds for a read that receives nothing, 10 redirects, no
-/// retry, no cookie store, the platform's proxy, the platform's root
-/// certificates, and no client certificate.
+/// many times to retry, whether to keep cookies, the headers and the
+/// `User-Agent` every request carries, the proxy, the root certificates to
+/// trust, and the certificate to present. Each timeout is finite: it can be
+/// changed but not turned off. The defaults are 10 seconds to connect, 10
+/// seconds for the TLS handshake, 30 seconds for the whole request, 30
+/// seconds for a read that receives nothing, 10 redirects, no retry, no
+/// cookie store, no headers and no `User-Agent`, the platform's proxy, the
+/// platform's root certificates, and no client certificate.
 #[derive(Debug)]
 #[must_use]
 pub struct ClientBuilder {
@@ -427,6 +459,7 @@ pub struct ClientBuilder {
     max_redirects: u32,
     max_retries: u32,
     cookie_store: bool,
+    default_headers: DefaultHeaders,
     proxy: proxy::Setting,
     tls: tls::Settings,
 }
@@ -439,6 +472,7 @@ impl ClientBuilder {
             max_redirects: redirect::DEFAULT_MAX_REDIRECTS,
             max_retries: 0,
             cookie_store: false,
+            default_headers: DefaultHeaders::default(),
             proxy: proxy::Setting::default(),
             tls: tls::Settings::default(),
         }
@@ -535,6 +569,64 @@ impl ClientBuilder {
         self
     }
 
+    /// Send `headers` with every request that does not set its own. Defaults
+    /// to none.
+    ///
+    /// A default is treated as if the request had set it, except that:
+    ///
+    /// - a request that sets a header of the same name is sent with its own
+    ///   values alone, and a body that knows its media type overrides a
+    ///   default `Content-Type`;
+    /// - no default is sent to a proxy in the `CONNECT` that opens a tunnel.
+    ///
+    /// Called again, this replaces the defaults that `headers` names and keeps
+    /// the others.
+    ///
+    /// Defaults go to every origin a request names, so use a client whose
+    /// defaults hold a credential for that credential's origin only. A
+    /// redirect to another origin drops the headers
+    /// [`max_redirects`](Self::max_redirects) lists. For a credential in a
+    /// header of another name, mark its value
+    /// [sensitive](HeaderValue::set_sensitive), and it is dropped too:
+    ///
+    /// ```
+    /// use euripos::Client;
+    /// use euripos::http::{HeaderMap, HeaderValue};
+    ///
+    /// let mut key = HeaderValue::from_static("secret");
+    /// key.set_sensitive(true);
+    /// let mut headers = HeaderMap::new();
+    /// headers.insert("x-api-key", key);
+    /// headers.insert("accept-language", HeaderValue::from_static("en"));
+    /// let client = Client::builder().default_headers(headers).build();
+    /// ```
+    pub fn default_headers(mut self, headers: HeaderMap) -> Self {
+        // `extend` replaces a name with all the values `headers` has for it.
+        self.default_headers.0.extend(headers);
+        self
+    }
+
+    /// Send `User-Agent: value` with every request that does not set its own.
+    ///
+    /// By default the client sends no `User-Agent`: it does not name itself
+    /// for the app. Some servers refuse a request without one, so an app that
+    /// calls servers it does not run should set its name and version:
+    ///
+    /// ```
+    /// use euripos::Client;
+    /// use euripos::http::HeaderValue;
+    ///
+    /// let agent = HeaderValue::from_static("my-app/1.2");
+    /// let client = Client::builder().user_agent(agent).build();
+    /// ```
+    ///
+    /// This is the `User-Agent` of [`default_headers`](Self::default_headers):
+    /// of the two, the last call that names it wins.
+    pub fn user_agent(mut self, value: HeaderValue) -> Self {
+        self.default_headers.0.insert(header::USER_AGENT, value);
+        self
+    }
+
     /// How many redirects a request follows before it fails as
     /// [`ErrorKind::Redirect`](crate::ErrorKind::Redirect). Defaults to 10;
     /// `0` follows none, and returns each redirect response as it is.
@@ -544,8 +636,10 @@ impl ClientBuilder {
     /// `302` to a `POST`, are followed with a `GET` and no body; the others
     /// resend the request as it was, unless its body streams and cannot be
     /// sent again, when the redirect response is returned. When the origin
-    /// changes, `Authorization`, `Proxy-Authorization`, `Cookie` and `Host`
-    /// are not sent to it. The whole chain runs under one
+    /// changes, `Authorization`, `Proxy-Authorization`, `Cookie`, `Host` and
+    /// every header with a value marked
+    /// [sensitive](HeaderValue::set_sensitive) are not sent to it, nor to any
+    /// later hop. The whole chain runs under one
     /// [`total_timeout`](Self::total_timeout).
     pub fn max_redirects(mut self, max: u32) -> Self {
         self.max_redirects = max;
@@ -633,6 +727,7 @@ impl ClientBuilder {
             max_redirects: self.max_redirects,
             retry: Policy::new(self.max_retries).map(Arc::new),
             cookies: self.cookie_store.then(Arc::default),
+            default_headers: Arc::new(self.default_headers),
             proxy: Arc::new(self.proxy),
             pool: Arc::new(Pool::new(self.timeouts, trust)),
             _unwind: NotUnwindSafe::default(),
@@ -742,6 +837,22 @@ mod tests {
             panic!("both clients keep cookies");
         };
         assert!(std::sync::Arc::ptr_eq(store, cloned));
+    }
+
+    #[test]
+    fn debug_output_names_the_default_headers_and_hides_their_values() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_static("Bearer secret"),
+        );
+        let builder = Client::builder().default_headers(headers);
+        let printed = format!("{builder:?}");
+        assert!(printed.contains("authorization"), "{printed}");
+        assert!(!printed.contains("secret"), "{printed}");
+        let printed = format!("{:?}", builder.build());
+        assert!(printed.contains("authorization"), "{printed}");
+        assert!(!printed.contains("secret"), "{printed}");
     }
 
     #[test]

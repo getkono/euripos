@@ -149,15 +149,62 @@ Servers move resources and answer POSTs with `303 See Other`. A plain hyper clie
 
 ### Choice
 
-1. `301`, `302`, `303`, `307` and `308` with an `http` or `https` `Location` are followed, `Location` resolved by RFC 3986 §5.2 (its fragment dropped, since the request URI has none). A character its path or query may not hold, such as a space, is percent-encoded first, by the URL Standard's percent-encode sets; escapes already there are kept (#115). `303`, and `301` or `302` to a `POST`, become a `GET` (`HEAD` stays `HEAD` on `303`) with no body and without the `Content-*` and `Transfer-Encoding` headers; the others resend the method and body. A body held in memory (bytes, JSON, a form of in-memory parts) is copied before each hop that may need it; a streaming one cannot be, so the `307` or `308` that would need it is returned as the response. When the scheme, host or port changes, `Authorization`, `Proxy-Authorization`, `Cookie` and `Host` are dropped. `300`, `304`, `305`, `306`, a missing `Location`, and one that is not `http` or `https` are returned as the response. More than `max_redirects` hops fail as `ErrorKind::Redirect`; `max_redirects(0)` returns the first redirect as it is. Each hop's response body is dropped unread, and the whole chain runs under the one total timeout.
+1. `301`, `302`, `303`, `307` and `308` with an `http` or `https` `Location` are followed, `Location` resolved by RFC 3986 §5.2 (its fragment dropped, since the request URI has none). A character its path or query may not hold, such as a space, is percent-encoded first, by the URL Standard's percent-encode sets; escapes already there are kept (#115). `303`, and `301` or `302` to a `POST`, become a `GET` (`HEAD` stays `HEAD` on `303`) with no body and without the `Content-*` and `Transfer-Encoding` headers; the others resend the method and body. A body held in memory (bytes, JSON, a form of in-memory parts) is copied before each hop that may need it; a streaming one cannot be, so the `307` or `308` that would need it is returned as the response. When the scheme, host or port changes, `Authorization`, `Proxy-Authorization`, `Cookie`, `Host` and every header with a value marked sensitive are dropped, for the rest of the chain. `300`, `304`, `305`, `306`, a missing `Location`, and one that is not `http` or `https` are returned as the response. More than `max_redirects` hops fail as `ErrorKind::Redirect`; `max_redirects(0)` returns the first redirect as it is. Each hop's response body is dropped unread, and the whole chain runs under the one total timeout.
 
 ### Rationale
 
-Following is what reqwest, curl's `-L` and every browser do, so a caller replacing reqwest expects it; the limit of 10 is reqwest's default and bounds a redirect loop. One integer covers reqwest's `none` and `limited` policies; a custom policy (option 2) is a public trait or closure type to keep stable, and nobody has asked for it. The `ClientBuilder` gains the knob because the right limit is the caller's (an API that never redirects wants `0`); api.md's Configuration table records it. Dropping credentials on an origin change is the safe reading of §15.4's "consider removing": a token for one origin must not reach another, and a cookie the store generated is regenerated for the new origin ("Cookies"). Downgrading `https` to `http` is followed, as reqwest and curl do, with credentials dropped since the origin changed. Dropping an intermediate body unread closes an HTTP/1.1 connection rather than reusing it, unless the redirect has no body and its request's body was sent in full (#113); redirect bodies are small and rare enough that draining them is not worth a new wait. Servers send file names with spaces unencoded, and browsers and reqwest encode and follow them, so returning such a redirect would surprise a caller. A non-ASCII `Location` is returned rather than percent-encoded: no server in the tests sends one, and RFC 9110 requires ASCII.
+Following is what reqwest, curl's `-L` and every browser do, so a caller replacing reqwest expects it; the limit of 10 is reqwest's default and bounds a redirect loop. One integer covers reqwest's `none` and `limited` policies; a custom policy (option 2) is a public trait or closure type to keep stable, and nobody has asked for it. The `ClientBuilder` gains the knob because the right limit is the caller's (an API that never redirects wants `0`); api.md's Configuration table records it. Dropping credentials on an origin change is the safe reading of §15.4's "consider removing": a token for one origin must not reach another, and a cookie the store generated is regenerated for the new origin ("Cookies"). A credential in a header of another name (`X-Api-Key`) cannot be recognised by that name, so the mark `http` has for such a value, `HeaderValue::set_sensitive`, decides; reqwest forwards it. Downgrading `https` to `http` is followed, as reqwest and curl do, with credentials dropped since the origin changed. Dropping an intermediate body unread closes an HTTP/1.1 connection rather than reusing it, unless the redirect has no body and its request's body was sent in full (#113); redirect bodies are small and rare enough that draining them is not worth a new wait. Servers send file names with spaces unencoded, and browsers and reqwest encode and follow them, so returning such a redirect would surprise a caller. A non-ASCII `Location` is returned rather than percent-encoded: no server in the tests sends one, and RFC 9110 requires ASCII.
 
 ### Validated by
 
-`redirect::tests` (every RFC 3986 §5.4 example an HTTP URI can meet, the characters encoded in a path and in a query, the method rule per status, unfollowed statuses and locations, credential and body-header stripping); `tests/parity/redirect.rs`: `303` and `302`-to-`POST` arrive as a bodiless `GET`, `307` and `308` resend method and body, a `307` with a streaming body is returned, a `Location` with spaces is followed, `Authorization`, `Proxy-Authorization`, `Cookie` and a caller's `Host` do not reach another origin and do reach the same one, a chain past the limit fails as `ErrorKind::Redirect`, and `max_redirects(0)` returns the redirect.
+`redirect::tests` (every RFC 3986 §5.4 example an HTTP URI can meet, the characters encoded in a path and in a query, the method rule per status, unfollowed statuses and locations, credential, sensitive-value and body-header stripping); `tests/parity/redirect.rs`: `303` and `302`-to-`POST` arrive as a bodiless `GET`, `307` and `308` resend method and body, a `307` with a streaming body is returned, a `Location` with spaces is followed, `Authorization`, `Proxy-Authorization`, `Cookie` and a caller's `Host` do not reach another origin and do reach the same one, a chain past the limit fails as `ErrorKind::Redirect`, and `max_redirects(0)` returns the redirect.
+
+## Default headers and User-Agent
+
+### Problem
+
+An app that sends the same header on every request (a language, an API key, its own name) has to add it to each one, and the client sends no `User-Agent`, which some servers refuse (#121).
+
+### Constraints
+
+- RFC 9110 §10.1.5: a client should send `User-Agent` in each request unless it is configured not to, and should not name more than identifies the product.
+- A plain client's requests are the baseline's: a feature nobody uses adds nothing to them.
+- A default may be a credential, so the rules of "Redirects" hold for it, and `Debug` must not print it.
+- `ClientBuilder::build` cannot fail, so a setting takes values that are already valid.
+
+### Alternatives
+
+For the setting:
+
+1. `ClientBuilder::default_headers(HeaderMap)` and `ClientBuilder::user_agent(HeaderValue)`, over one map, as reqwest has.
+2. Defaults per origin.
+3. No setting: callers wrap `send`.
+
+For the `User-Agent` of a client that sets none:
+
+1. None, as reqwest sends none.
+2. `euripos/VERSION`.
+
+For the `CONNECT` that opens a tunnel:
+
+1. No default header.
+2. The `User-Agent` alone, as reqwest sends.
+
+### Choice
+
+The first of each. A default is added where the request has no header of that name, with all its values; one the request sets is sent with the request's values alone. The media type a body names is part of the request, so it wins over a default `Content-Type`. Apart from that a default is treated as the caller's own header: a default `Cookie` or `Accept-Encoding` turns off what the client would send, and a default `Proxy-Authorization` wins over the proxy's credentials on a request in absolute form. Defaults are added once, before the first hop of a redirect chain. Each later hop carries what "Redirects" leaves of them, so one that was stripped does not come back. Within the map the last call that names a header wins, `user_agent` included. `Debug` on the builder and the client prints the names and no value.
+
+### Rationale
+
+Only the client knows when a redirect leaves the origin, but it already strips the request's headers there, so adding the defaults to those headers needs no second rule; adding them on each hop would. Defaults per origin (option 2) would keep a credential from a request to the wrong host, but a client per credential does that today, and the setting can be added later.
+
+Sending no `User-Agent` keeps a plain request the same as the baseline's and as reqwest's. The product a server wants to know is the app, and only the app knows its name; `euripos/VERSION` would let servers block or fingerprint every app by the library it uses. The cost is that an app which sets none is still refused by the servers that require one, which `user_agent`'s documentation says.
+
+The `CONNECT` is sent in clear to a proxy that is not the server the headers are for, and a default may be a credential. This differs from reqwest for the `User-Agent`; a proxy that needs a header there is the deferred "Proxy headers" row of "Remaining reqwest gaps".
+
+### Validated by
+
+`tests/parity/headers.rs`: a plain client sends no `User-Agent`; the defaults arrive with all their values, from a clone too; a request's header and a body's media type replace the default; a later call replaces what it names and keeps the rest; defaults follow a redirect within the origin, and `Authorization` and a sensitive `X-Api-Key` reach neither another origin nor the hop after it. `tests/proxy/connect.rs`: a `CONNECT` carries no default. `client::tests`: `Debug` prints names and no value.
 
 ## Cookies
 
