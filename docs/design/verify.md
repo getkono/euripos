@@ -45,6 +45,8 @@ A run takes a scenario name (or `all`), settings, and optionally a way to announ
 | `https-records` | Skipped: nothing in the public API shows whether the records were read ([https-svcb.md](https-svcb.md)) | #15 |
 | `network-change` | The facts name the new network; a request to the origin the client was connected to succeeds, and how long it took | A person; `origin` for the second |
 | `suspend-resume` | A request on a connection from before a suspend succeeds after it, and how long it took | A person; `origin` for a connection that leaves the device, and always on iOS |
+| `wpad` | On Windows, requests go through the proxy of the PAC script the network names (WPAD), and directly after a move to a network that names none | A person, `proxy_port`, and both networks |
+| `windows-settings` | On Windows, metering follows "Metered connection" and the `proxy` fact follows Settings through `Direct`, `Manual` and `Automatic`, each back to where it began, on one network | A person |
 | `proxy` | A proxy wanting credentials gets them; a request goes through the device's manual proxy, and through its PAC script | A person, or a device configured beforehand and `proxy_port` |
 
 The settings are one JSON object, every field optional and an unknown one an error: `origin`, `proxy_port`, `expect` (fact name to value, such as `{"metering": "Metered"}`), `step_timeout_secs` (120), `break`, `os_version` and `device`. The runner has an option for each of the first five.
@@ -52,6 +54,8 @@ The settings are one JSON object, every field optional and an unknown one an err
 The proxy checks ask for a host under `.invalid`, which only the proxy answers for, so an answer proves the route. Once it is proven, the `proxy` fact fails a check only by contradicting it: Apple platforms report `Unknown`, and Windows reports `Automatic` for a manual proxy while automatic detection is on. A person who set the proxy is then asked to take it out, and the check waits until requests bypass it. The scenario runs last, so that a device left on the suite's proxy, which stops with its check, fails nothing after it. `proxy_port` says that the device is configured beforehand: the checks that use `origin` then go direct. On Linux the proxy is the process's environment: start the runner with `http_proxy=http://127.0.0.1:PORT` and `--proxy-port PORT`.
 
 `pac-script` passes only when `/proxy.pac` was fetched from the fault server during the check: Windows reports `Automatic` and uses the fixed proxy when automatic detection is on and finds nothing. A request that went through the proxy without a fetch skips the check. The system may also have cached the script in an earlier run on the same `proxy_port`, which looks the same to the suite, so it is not a failure; configuring the device for another port rules the cache out. Without `proxy_port` each check has a port of its own, and so a script URL that is almost always new.
+
+`metering` and `proxy` take one change as proof, on any network. `windows-settings` also asks for the way back, and fails when the network changed meanwhile, because on Windows a setting and a network change reach the monitor by different signals. `wpad` needs the network to serve only the script's URL, by DHCP option 252: the script and its proxy are the fault server on `proxy_port`. It requires the `proxy` fact to be `Automatic` on both networks, so a script or a proxy left in the device's own settings, which the second network would not end, cannot pass for a discovered one. Direct means that the fault server saw a request in origin form and that no connection was made for a name under `.invalid`, which a proxy that loopback bypasses would have answered for.
 
 The origin has answered when its status is a success (2xx), so an error from something in front of it fails the check. A captive portal that answers 200 in place of an `http` origin passes; an `https` origin rules that out.
 
@@ -76,6 +80,8 @@ A built-in host would put a dependency on someone's server in every run and send
 ### Validated by
 
 `crates/verify/tests/runner.rs`. On Linux it plays the person: it moves the default route of a network namespace (`a_network_change_is_followed_and_survived`), stops and continues the process for longer than counts as a suspend (`a_request_after_a_suspend_is_checked`, whose sleep is an exception to CONTRIBUTING.md, "Tests": the absence is the test's input; `a_suspend_right_after_the_instruction_is_seen`, a unit test, sleeps for the same reason), sets the environment's proxy (`requests_go_through_the_configured_proxy`) and the trusted roots (`a_certificate_the_device_trusts_is_accepted`). `stale_connection::tests` holds a connection's end back from the client, and keeps a client on a dead connection; the first of these does not run on Apple platforms, where the system delivers the end on a queue of its own. `every_scenario_completes_unattended` and the other unit tests run on every platform's CI job.
+
+The steps of `wpad` and `windows-settings` run against a scripted device in their unit tests (`scenarios::wpad::tests`, `scenarios::windows_settings::tests`); neither has run on a real one (#218).
 
 Coverage gaps, which need a device or an app: metering and constraint following a setting; a proxy set while the suite runs, and a PAC script; the detection of a real suspend, on any platform.
 
@@ -197,3 +203,28 @@ Over SSH stdin is often no terminal although a person is there; guessing would s
 ### Validated by
 
 CI's `verify` job on Linux and Windows: `mise run verify --unattended` completes, `mise run verify:selftest` shows that a broken check fails the report, and the report is kept as an artifact.
+
+## Windows session
+
+What a person does on a Windows 11 laptop with Wi-Fi (#218) to close the gaps of [network-context.md](network-context.md), "Windows monitor". Sign in at the laptop as the user who runs the commands: the proxy settings are that user's. A run over SSH as the same user should read them too, which nobody has tried; the WPAD run moves between networks and is started at the laptop. Each command prints what to do on stderr and leaves a report.
+
+| Run | Command |
+|---|---|
+| On Wi-Fi | `mise run verify facts --unattended --expect interface=Wifi --out wifi.json` |
+| On a built-in modem, or a USB-tethered phone, with Wi-Fi off | `mise run verify facts --unattended --expect interface=Cellular --out cellular.json` |
+| A move to another network | `mise run verify network-change --origin https://example.com/ --out change.json` |
+| Settings, on Wi-Fi | `mise run verify windows-settings --out settings.json` |
+| WPAD, with a second network at hand | `mise run verify wpad --proxy-port 18080 --step-timeout 300 --out wpad.json` |
+| Requests through a proxy and a PAC script set in Settings | `mise run verify proxy --out proxy.json` |
+
+A tethered phone probably reads as `Ethernet`; without a built-in modem, `Cellular` is recorded as unverified. A roaming plan, or one over its data limit, needs a carrier and stays on fixtures.
+
+For the network that serves WPAD, a Linux machine with NetworkManager and a hotspot is enough. Its DHCP server names a script on the laptop's own loopback, where the runner serves it:
+
+```sh
+echo 'dhcp-option=252,"http://127.0.0.1:18080/proxy.pac"' |
+  sudo tee /etc/NetworkManager/dnsmasq-shared.d/wpad.conf
+nmcli device wifi hotspot ssid euripos-wpad password euripos-wpad
+```
+
+Remove the file and take the hotspot down afterwards. Discovery through a DNS name (`wpad`) is not covered.
