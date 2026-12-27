@@ -74,7 +74,7 @@ Option 1 in each. `crates/euripos/src/estimator.rs` holds it.
 | Each request | Two uncontended locks and one clock read | |
 | No traffic | Nothing | |
 
-A connection to this host pays one branch per read. The stripped minimal client grows by 27,928 bytes on `x86_64-unknown-linux-gnu` (5,854,400 to 5,882,328, 0.5%), inside its budget ([ADR 0001](../adr/0001-crypto-provider.md)).
+A connection to this host pays one branch per read. The stripped minimal client grows by 26,392 bytes on `x86_64-unknown-linux-gnu` (5,854,664 to 5,881,056, 0.5%), inside its budget ([ADR 0001](../adr/0001-crypto-provider.md)).
 
 **Known limits.**
 
