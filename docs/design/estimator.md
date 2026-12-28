@@ -15,7 +15,7 @@ The right HTTP/2 window, attempt delay or protocol depends on the round-trip tim
 ### Constraints
 
 - Principle 4: what nothing measured is unknown, never a likely value.
-- It costs next to nothing when nobody reads it: no probe traffic, no timer, no wake.
+- It costs next to nothing when nobody reads it: no probe traffic, no timer, and no wake, with one exception. On macOS and iOS the round-trip time comes later, so a measured connection's task is woken once more for each one it asks for: at most once a second, and only while bytes arrive ("Cost").
 - An estimate belongs to one network ([network-context.md](network-context.md), "Network identity"). One from the network the device left is wrong for the next.
 - A connection moves into hyper's task, so whatever measures it moves with it.
 - Network.framework (#103) feeds the same estimator, and quinn (#223) later does.
