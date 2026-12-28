@@ -2975,6 +2975,8 @@ mod tests {
     /// caller.
     #[tokio::test]
     async fn a_request_still_connecting_when_a_block_ends_starts_over() {
+        // A build without `crypto-ring` takes the process's provider.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let (pool, monitor) = monitored(Trust::platform());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut routes = over_network(&pool, listener.local_addr().unwrap());
