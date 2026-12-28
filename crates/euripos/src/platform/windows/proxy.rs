@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 use std::io;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
@@ -374,8 +374,8 @@ unsafe extern "system" fn on_change(context: *mut c_void, _timed_out: bool) {
 ///
 /// An automatic configuration is resolved for the request's origin and
 /// gives the script's whole list; where it gives none (discovery finds no
-/// script, or the script cannot be fetched or fails), the fixed proxy
-/// applies, as in Windows' own stack. A SOCKS proxy fails the request where
+/// script, or the script cannot be fetched, fails, or does not answer within
+/// [`PAC_WAIT`]), the fixed proxy applies, as in Windows' own stack. A SOCKS proxy fails the request where
 /// it is the only route. Settings that cannot be read leave the request
 /// direct.
 pub(super) fn routes(
@@ -437,13 +437,27 @@ enum Source {
     Script(String),
 }
 
+/// How long one source of a PAC script may take to answer before the request
+/// goes on without it. `WinHTTP` itself waits longer than the default total
+/// timeout for a server that never answers.
+const PAC_WAIT: Duration = Duration::from_secs(5);
+
+// A request that waited for both sources still has its whole connect and TLS
+// timeouts left within the default total timeout.
+const _: () = assert!(
+    2 * PAC_WAIT.as_secs()
+        + crate::timeout::DEFAULT_CONNECT.as_secs()
+        + crate::timeout::DEFAULT_TLS.as_secs()
+        <= crate::timeout::DEFAULT_TOTAL.as_secs()
+);
+
 /// How long a source of a PAC script that failed is left out on the same
 /// network, so that the requests after it do not each wait for it to fail
 /// again.
 const FAILED_FOR: Duration = Duration::from_mins(1);
 
 /// Asks one source of a PAC script about a URL; [`Session`] outside tests.
-trait Lookup {
+trait Lookup: Send + Sync + 'static {
     /// Discard what is cached of the network so far.
     fn reset(&self);
 
@@ -455,7 +469,7 @@ trait Lookup {
 /// Why a source gave no hops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Failure {
-    /// It has no usable script, for any URL.
+    /// It has no usable script, for any URL, or did not answer in time.
     Source,
     /// Its script failed for the URL it was asked about.
     Url,
@@ -464,10 +478,13 @@ enum Failure {
 /// Resolves the proxy for each URL by WPAD discovery or a PAC script. Many
 /// requests use it at once, and none waits for another's lookup.
 struct Resolver<L = Session> {
-    lookup: L,
+    /// Shared, like the memory, with the threads that ask it.
+    lookup: Arc<L>,
     /// Locked to read or note a failure and to reset the lookup, never while
     /// a source is asked.
-    memory: Mutex<Memory>,
+    memory: Arc<Mutex<Memory>>,
+    /// How long one source may take: [`PAC_WAIT`] outside tests.
+    wait: Duration,
 }
 
 /// What the resolver knows of the network it was last asked on.
@@ -503,8 +520,15 @@ impl Memory {
             .any(|(failed, until)| failed == source && now < *until)
     }
 
+    /// Note that a lookup begun on `network` has ended, whether or not its
+    /// request still waited for it.
+    fn ended(&mut self, network: Option<NetworkId>) {
+        self.stale |= network != self.network;
+    }
+
     /// Note at `now` how `source`, asked on `network`, failed, or that it
-    /// answered, and drop the failures that have expired.
+    /// answered, and drop the failures that have expired. An outcome from
+    /// another network says nothing about this one.
     fn record(
         &mut self,
         source: Source,
@@ -513,7 +537,6 @@ impl Memory {
         now: Instant,
     ) {
         if network != self.network {
-            self.stale = true;
             return;
         }
         self.failed
@@ -527,14 +550,16 @@ impl Memory {
 impl<L: Lookup> Resolver<L> {
     fn new(lookup: L) -> Self {
         Self {
-            lookup,
-            memory: Mutex::default(),
+            lookup: Arc::new(lookup),
+            memory: Arc::default(),
+            wait: PAC_WAIT,
         }
     }
 
     /// The hops for `url` under `auto`, in the order to try them, on
-    /// `network`. Blocks while a script is discovered, fetched or run: call
-    /// it off the runtime's worker threads.
+    /// `network`. Blocks while a script is discovered, fetched or run, up to
+    /// [`PAC_WAIT`] for each source: call it off the runtime's worker
+    /// threads.
     ///
     /// Each source is asked in turn until one answers. Where none does, the
     /// answer is empty: the caller falls back to the fixed proxy, or goes
@@ -556,7 +581,7 @@ impl<L: Lookup> Resolver<L> {
             if self.memory().holds(&source, Instant::now()) {
                 continue;
             }
-            let answer = self.lookup.ask(url, &source);
+            let answer = self.ask(url, &source, network);
             let failure = answer.as_ref().err().copied();
             self.memory()
                 .record(source, network, failure, Instant::now());
@@ -567,9 +592,48 @@ impl<L: Lookup> Resolver<L> {
         Vec::new()
     }
 
-    fn memory(&self) -> MutexGuard<'_, Memory> {
-        self.memory.lock().unwrap_or_else(PoisonError::into_inner)
+    /// What `source` answers for `url` within `wait`; one that does not is a
+    /// failed source.
+    ///
+    /// `WinHttpGetProxyForUrl` cannot be cancelled, so it runs on a thread of
+    /// its own, which a request that stops waiting leaves behind until
+    /// `WinHTTP` gives up. Not one of tokio's blocking threads: a runtime
+    /// that shuts down waits for those.
+    fn ask(
+        &self,
+        url: &str,
+        source: &Source,
+        network: Option<NetworkId>,
+    ) -> Result<Vec<Hop>, Failure> {
+        let (sender, answer) = mpsc::sync_channel(1);
+        let lookup = Arc::clone(&self.lookup);
+        let memory = Arc::clone(&self.memory);
+        let (url, source) = (url.to_owned(), source.clone());
+        let thread = std::thread::Builder::new()
+            .name("euripos-proxy".into())
+            .spawn(move || {
+                let answer = lookup.ask(&url, &source);
+                lock(&memory).ended(network);
+                // Fails where the request no longer waits.
+                let _ = sender.send(answer);
+            });
+        if thread.is_err() {
+            // The process is out of threads, which says nothing about the
+            // source.
+            return Err(Failure::Url);
+        }
+        answer
+            .recv_timeout(self.wait)
+            .unwrap_or(Err(Failure::Source))
     }
+
+    fn memory(&self) -> MutexGuard<'_, Memory> {
+        lock(&self.memory)
+    }
+}
+
+fn lock(memory: &Mutex<Memory>) -> MutexGuard<'_, Memory> {
+    memory.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A `WinHTTP` session, which caches the scripts it discovers and fetches.
@@ -693,7 +757,7 @@ fn hops(list: &str) -> Vec<Hop> {
 mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
     use tokio::sync::Notify;
@@ -710,8 +774,8 @@ mod tests {
     use windows::core::{Error, HRESULT, HSTRING, PCWSTR};
 
     use super::{
-        Auto, FAILED_FOR, Failure, Hop, Lookup, Memory, Resolver, Session, Source, User, Watch,
-        bypassed, config, current, failure, for_scheme, from_settings, hops, routes,
+        Auto, FAILED_FOR, Failure, Hop, Lookup, Memory, PAC_WAIT, Resolver, Session, Source, User,
+        Watch, bypassed, config, current, failure, for_scheme, from_settings, hops, routes,
     };
     use crate::{NetworkId, ProxyConfig};
 
@@ -930,7 +994,7 @@ mod tests {
         }
     }
 
-    impl<F: Fn(&Source) -> Answer> Lookup for Fake<F> {
+    impl<F: Fn(&Source) -> Answer + Send + Sync + 'static> Lookup for Fake<F> {
         fn reset(&self) {
             *self.resets.lock().unwrap() += 1;
         }
@@ -963,7 +1027,7 @@ mod tests {
     #[test]
     fn parallel_requests_do_not_wait_for_each_others_lookup() {
         let begun = (Mutex::new(0), Condvar::new());
-        let resolver = Resolver::new(Fake::new(|_| {
+        let resolver = Resolver::new(Fake::new(move |_| {
             let (count, changed) = &begun;
             let mut count = count.lock().unwrap();
             *count += 1;
@@ -992,9 +1056,10 @@ mod tests {
     fn a_failed_source_is_not_asked_again_until_the_network_changes() {
         let (auto, script) = both();
         let proxy = [Hop::Proxy("proxy:3128".into())];
-        let resolver = Resolver::new(Fake::new(|source| match source {
+        let hops = proxy.to_vec();
+        let resolver = Resolver::new(Fake::new(move |source| match source {
             Source::Discovery => Err(Failure::Source),
-            Source::Script(_) => Ok(proxy.to_vec()),
+            Source::Script(_) => Ok(hops.clone()),
         }));
         let ask = |network: u32| {
             let network = Some(NetworkId::from_key(&network));
@@ -1006,6 +1071,65 @@ mod tests {
         assert_eq!(ask(1), (vec![script.clone()], 0));
         assert_eq!(ask(2), (every, 1));
         assert_eq!(ask(2), (vec![script], 0));
+    }
+
+    /// A resolver whose discovery answers `DIRECT` only once the sender is
+    /// dropped, long after `wait`, and whose script answers at once with a
+    /// proxy.
+    fn silent_discovery(
+        wait: Duration,
+    ) -> (
+        Resolver<Fake<impl Fn(&Source) -> Answer + Send + Sync + 'static>>,
+        mpsc::Sender<()>,
+    ) {
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let mut resolver = Resolver::new(Fake::new(move |source| match source {
+            Source::Discovery => {
+                let _ = released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30));
+                Ok(vec![Hop::Direct])
+            }
+            Source::Script(_) => Ok(vec![Hop::Proxy("proxy:3128".into())]),
+        }));
+        resolver.wait = wait;
+        (resolver, release)
+    }
+
+    #[test]
+    fn a_source_that_does_not_answer_in_time_gives_way_and_is_left_out() {
+        let (auto, script) = both();
+        let (resolver, _release) = silent_discovery(Duration::from_secs(1));
+        let proxy = [Hop::Proxy("proxy:3128".into())];
+        assert_eq!(resolver.resolve(URL, &auto, None), proxy);
+        assert_eq!(resolver.lookup.asked(), [Source::Discovery, script.clone()]);
+        assert_eq!(resolver.resolve(URL, &auto, None), proxy);
+        assert_eq!(resolver.lookup.asked(), [script]);
+    }
+
+    // The lookup nobody waits for any more may still cache the script of the
+    // network it began on.
+    #[test]
+    fn an_abandoned_lookup_that_outlives_its_network_resets_the_cache_again() {
+        let network = |key: u32| Some(NetworkId::from_key(&key));
+        let (resolver, release) = silent_discovery(Duration::from_millis(50));
+        let auto = Auto {
+            detect: true,
+            script: None,
+        };
+        assert_eq!(resolver.resolve(URL, &auto, network(1)), []);
+        assert_eq!(resolver.resolve(URL, &Auto::default(), network(2)), []);
+        assert_eq!(resolver.lookup.resets(), 2);
+        drop(release);
+        let begun = Instant::now();
+        while !resolver.memory().stale {
+            assert!(begun.elapsed() < Duration::from_secs(10), "never ended");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(resolver.resolve(URL, &Auto::default(), network(2)), []);
+        assert_eq!(resolver.lookup.resets(), 1);
     }
 
     #[test]
@@ -1041,6 +1165,7 @@ mod tests {
         assert!(memory.enter(network(1)));
         assert!(memory.enter(network(2)));
         let now = Instant::now();
+        memory.ended(network(1));
         memory.record(Source::Discovery, network(1), Some(Failure::Source), now);
         assert!(!memory.holds(&Source::Discovery, now));
         assert!(memory.enter(network(2)));
@@ -1126,8 +1251,8 @@ mod tests {
     }
 
     // The listener's backlog completes the connection, and nothing ever
-    // answers the fetch. WinHTTP's own timeouts end it; how long they take is
-    // not asserted.
+    // answers the fetch. WinHTTP alone waits over 30 seconds for it on a hosted
+    // runner, which is the whole default total timeout.
     #[test]
     fn a_pac_script_that_never_answers_is_waited_for_once() {
         let silent = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1135,17 +1260,17 @@ mod tests {
             detect: false,
             script: Some(format!("http://{}/proxy.pac", silent.local_addr().unwrap())),
         };
-        let (sender, results) = std::sync::mpsc::channel();
+        let (sender, results) = mpsc::channel();
         std::thread::spawn(move || {
             let resolver = Resolver::new(Session::open().unwrap());
             for url in [URL, "https://other.example/"] {
                 let _ = sender.send(resolver.resolve(url, &auto, None));
             }
         });
-        let first = results.recv_timeout(Duration::from_mins(5));
-        assert_eq!(first.expect("WinHTTP gives up"), []);
+        let first = results.recv_timeout(3 * PAC_WAIT);
+        assert_eq!(first.expect("the wait is bounded"), []);
         // The script is not asked again, so this does not wait for it.
-        let second = results.recv_timeout(Duration::from_secs(5));
+        let second = results.recv_timeout(PAC_WAIT / 2);
         assert_eq!(second.expect("the silence is remembered"), []);
     }
 
