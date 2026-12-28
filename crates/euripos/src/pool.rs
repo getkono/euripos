@@ -2685,7 +2685,7 @@ mod tests {
     /// closes after the same time.
     #[tokio::test]
     async fn an_h2_connection_closes_an_idle_timeout_after_its_last_request() {
-        use tokio::time::{Instant, pause, resume, sleep};
+        use tokio::time::{Instant, pause, sleep};
 
         let (origin, trust, mut endings) = h2_origin().await;
         let pool = Pool::new(Timeouts::default(), trust, None);
@@ -2701,12 +2701,11 @@ mod tests {
         pause();
         sleep(POOL_IDLE * 2).await;
         assert!(endings.try_recv().is_err(), "a request was using it");
-        resume();
         assert_eq!(used.0.version(), http::Version::HTTP_2);
-        drop(used);
 
-        pause();
+        // The clock is still paused, so the pool counts from this instant too.
         let idle = Instant::now();
+        drop(used);
         endings.recv().await.expect("the server still runs");
         let elapsed = idle.elapsed();
         assert!(
