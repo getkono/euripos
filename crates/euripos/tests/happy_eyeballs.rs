@@ -13,7 +13,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use euripos::http::Request;
-use euripos::{Client, ClientBuilder, Error, ErrorKind, TimeoutKind};
+use euripos::{Client, ClientBuilder, Error, ErrorKind, Proxy, TimeoutKind};
 
 /// Set in the process [`in_namespace`] starts.
 const INSIDE: &str = "EURIPOS_TEST_ROLE";
@@ -173,6 +173,18 @@ fn an_address_that_does_not_answer_holds_up_only_a_client_that_does_not_race() {
     );
 }
 
+#[test]
+fn the_addresses_of_a_proxy_are_raced() {
+    in_namespace("the_addresses_of_a_proxy_are_raced", async || {
+        serve(TcpListener::bind("127.0.0.1:80").expect("bind"));
+        let proxy = Proxy::new("http://broken.test").expect("a proxy");
+        let client = client().proxy(proxy).happy_eyeballs(true).build();
+        // Only the proxy is looked up: this name has no address.
+        let answer = get(&client, "http://nowhere.test/").await;
+        assert_eq!(answer.expect("the proxy's IPv4 works"), "hello");
+    });
+}
+
 /// The local ends of the IPv6 connections being attempted.
 fn attempts() -> Vec<String> {
     std::fs::read_to_string("/proc/self/net/tcp6")
@@ -227,29 +239,35 @@ fn a_suspend_and_a_resume_start_the_attempts_over() {
 
 #[cfg(feature = "https-records")]
 mod records {
-    use std::net::UdpSocket;
+    use std::net::{TcpListener, UdpSocket};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
-    use euripos::Certificate;
+    use euripos::{Certificate, Proxy};
     use rustls::ServerConfig;
     use rustls::crypto::ring::default_provider;
     use rustls::pki_types::PrivatePkcs8KeyDer;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio_rustls::TlsAcceptor;
 
-    use super::{client, get, in_namespace};
+    use super::{client, get, in_namespace, serve};
 
     /// An HTTPS record's RDATA: `1 cdn.test. alpn=http/1.1,h2 port=8443`.
     const RDATA: &[u8] = b"\x00\x01\x03cdn\x04test\x00\
         \x00\x01\x00\x0c\x08http/1.1\x02h2\
         \x00\x03\x00\x02\x20\xfb";
 
-    /// A name server that answers every query with [`RDATA`].
-    fn name_server() {
+    /// A name server that answers every query with [`RDATA`], and how many it
+    /// has received.
+    fn name_server() -> Arc<AtomicUsize> {
         let socket = UdpSocket::bind("127.0.0.1:53").expect("bind");
+        let queries = Arc::new(AtomicUsize::new(0));
+        let received = queries.clone();
         std::thread::spawn(move || {
             let mut query = [0; 512];
             while let Ok((length, peer)) = socket.recv_from(&mut query) {
+                received.fetch_add(1, Ordering::SeqCst);
                 // The question ends after its name, a type and a class.
                 let name = query[12..length].iter().position(|&byte| byte == 0);
                 let end = 12 + name.expect("a name") + 5;
@@ -263,6 +281,39 @@ mod records {
                 answer.extend_from_slice(RDATA);
                 let _ = socket.send_to(&answer, peer);
             }
+        });
+        queries
+    }
+
+    /// The names of the namespace come from its hosts file, so a query is one
+    /// for HTTPS records.
+    #[test]
+    fn records_are_asked_for_only_for_https_without_a_proxy() {
+        let name = "records::records_are_asked_for_only_for_https_without_a_proxy";
+        in_namespace(name, async || {
+            let queries = name_server();
+            serve(TcpListener::bind("127.0.0.1:80").expect("bind"));
+            let racing = || {
+                client()
+                    .connect_timeout(Duration::from_secs(2))
+                    .happy_eyeballs(true)
+            };
+            let direct = racing().build();
+            let answer = get(&direct, "http://records.test/").await;
+            assert_eq!(answer.expect("its own address"), "hello");
+            assert_eq!(queries.load(Ordering::SeqCst), 0, "for http");
+
+            let proxy = Proxy::new("http://broken.test").expect("a proxy");
+            let proxied = racing().proxy(proxy).build();
+            // The server is no proxy: TLS fails in the tunnel.
+            let answer = get(&proxied, "https://records.test/").await;
+            assert!(answer.is_err(), "{answer:?}");
+            assert_eq!(queries.load(Ordering::SeqCst), 0, "through a proxy");
+
+            // Nothing listens where the record leads.
+            let answer = get(&direct, "https://records.test/").await;
+            assert!(answer.is_err(), "{answer:?}");
+            assert!(queries.load(Ordering::SeqCst) > 0, "for https");
         });
     }
 

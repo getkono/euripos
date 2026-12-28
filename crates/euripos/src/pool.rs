@@ -165,6 +165,12 @@ impl Dst {
         self.proxy.is_some() && !self.tls
     }
 
+    /// Whether the origin's HTTPS records may say where to connect: it speaks
+    /// TLS, and is reached directly and over the network.
+    fn reads_https_records(&self) -> bool {
+        self.tls && self.proxy.is_none() && !is_loopback(&self.host)
+    }
+
     /// Whether `status` is a proxy's refusal of a request sent to it whole.
     ///
     /// Such a proxy answers for itself only when it refuses the request; no
@@ -1231,7 +1237,7 @@ impl Service<Dst> for Connector {
             };
             let race = racing.as_deref().map(|racing| Race {
                 racing,
-                records: dst.tls && dst.proxy.is_none() && !is_loopback(host),
+                records: dst.reads_https_records(),
             });
             let (tcp, path) = until(deadline(timeouts.connect), TimeoutKind::Connect, async {
                 let tcp = platform::connect(host, port, race).await?;
@@ -2308,6 +2314,24 @@ mod tests {
         .await;
         assert_ne!(other, routed);
         assert_eq!(route(&direct, Setting::Direct).await, direct);
+    }
+
+    #[tokio::test]
+    async fn only_a_direct_https_origin_off_this_host_reads_https_records() {
+        let origin = |uri| Dst::from_uri(&Uri::from_static(uri)).expect("origin");
+        assert!(origin("https://example.com/").reads_https_records());
+        for uri in [
+            "http://example.com/",
+            "https://localhost/",
+            "https://app.localhost/",
+            "https://127.0.0.1/",
+            "https://[::1]/",
+        ] {
+            assert!(!origin(uri).reads_https_records(), "{uri}");
+        }
+        let proxy = crate::Proxy::new("http://proxy.example:3128").expect("proxy");
+        let tunnelled = route(&origin("https://example.com/"), Setting::Fixed(proxy)).await;
+        assert!(!tunnelled.reads_https_records());
     }
 
     /// Answers every connection with one `200 OK` whose body is `body`,

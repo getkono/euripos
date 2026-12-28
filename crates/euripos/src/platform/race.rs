@@ -660,6 +660,45 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn no_more_than_four_endpoints_are_tried_before_the_origin() {
+        let network = Network {
+            records: Some((
+                0,
+                services(vec![
+                    // Not one of the four: it does not take TCP.
+                    service(Some("quic.test"), None, &["h3"]),
+                    service(Some("a.test"), None, &["h2"]),
+                    service(Some("b.test"), None, &["h2"]),
+                    service(Some("c.test"), None, &["h2"]),
+                    service(Some("d.test"), None, &["h2"]),
+                    service(Some("e.test"), None, &["h2"]),
+                ]),
+            )),
+            addresses: vec![
+                ("a.test", Family::V6, (0, Ok(vec!["2001:db8::a"]))),
+                ("b.test", Family::V6, (0, Ok(vec!["2001:db8::b"]))),
+                ("c.test", Family::V6, (0, Ok(vec!["2001:db8::c"]))),
+                ("d.test", Family::V6, (0, Ok(vec!["2001:db8::d"]))),
+                ("e.test", Family::V6, (0, Ok(vec!["2001:db8::e"]))),
+                ("origin.test", Family::V6, (0, Ok(vec!["2001:db8::1"]))),
+            ],
+            attempts: vec![("[2001:db8::1]:443", (0, Ok(())))],
+            ..Network::default()
+        };
+        network.race().await.unwrap();
+        assert_made(
+            &network,
+            &[
+                (0, "[2001:db8::a]:443"),
+                (250, "[2001:db8::b]:443"),
+                (500, "[2001:db8::c]:443"),
+                (750, "[2001:db8::d]:443"),
+                (1000, "[2001:db8::1]:443"),
+            ],
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_alias_is_tried_before_the_origin() {
         let network = Network {
             records: Some((

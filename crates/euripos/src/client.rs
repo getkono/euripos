@@ -689,12 +689,12 @@ impl ClientBuilder {
     /// address works.
     ///
     /// With `true`, the client looks up the IPv6 and the IPv4 addresses at the
-    /// same time and takes them in turn, IPv6 first. It starts a new attempt
-    /// 250 milliseconds after the last one, or at once when that one fails.
-    /// The first to connect is used and the others are closed, so a server may
-    /// see connections that close without sending anything. After a
-    /// [`suspend`](Client::suspend) or a [`resume`](Client::resume), attempts
-    /// still in progress start over.
+    /// same time and takes them in turn, IPv6 first even where the system is
+    /// set to prefer IPv4. It starts a new attempt 250 milliseconds after the
+    /// last one, or at once when that one fails. The first to connect is used
+    /// and the others are closed, so a server may see connections that close
+    /// without sending anything. After a [`suspend`](Client::suspend) or a
+    /// [`resume`](Client::resume), attempts still in progress start over.
     ///
     /// With the `https-records` feature on, the client also asks for the
     /// HTTPS records (RFC 9460) of the server of an `https` request, and tries
