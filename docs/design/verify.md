@@ -1,6 +1,6 @@
 # Device verification
 
-`crates/verify` is one suite of scenarios that runs unchanged in an Android app (#133), an Apple app (#134) and a command-line runner for Linux and Windows (#131), and reports as JSON. It checks what loopback tests on hosted runners cannot: real networks changing, real trust stores, real proxy settings, a device that sleeps. The crate is unpublished and outside the facade's dependency graph.
+`crates/verify` is one suite of scenarios that runs unchanged in an Android app (#133), an Apple app (#134) and a command-line runner for Linux and Windows (#131), and reports as JSON. It checks what loopback tests on hosted runners cannot: real networks changing, real trust stores, real proxy settings, a device that sleeps. What it cannot answer is listed in [verification.md](verification.md#unmeasured-questions), "Unmeasured questions". The crate is unpublished and outside the facade's dependency graph.
 
 ## Suite
 
