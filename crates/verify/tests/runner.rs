@@ -76,6 +76,7 @@ mod linux {
     use std::time::Duration;
 
     use serde_json::Value;
+    use tokio::net::TcpSocket;
 
     use super::{check, report, verify};
 
@@ -109,13 +110,20 @@ mod linux {
         address
     }
 
-    /// A loopback port nothing listens on, free when asked.
-    fn free_port() -> String {
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .and_then(|listener| listener.local_addr())
-            .expect("a free port")
-            .port()
-            .to_string()
+    /// A loopback port nothing listens on, and the socket that holds it.
+    ///
+    /// While that socket is open, Linux gives the port to no outgoing
+    /// connection and to no socket that asks for any free one. The runner can
+    /// still listen on it, because both sockets set `SO_REUSEADDR` and this
+    /// one never listens.
+    fn held_port() -> (TcpSocket, String) {
+        let socket = TcpSocket::new_v4().expect("a socket");
+        socket.set_reuseaddr(true).expect("SO_REUSEADDR");
+        socket
+            .bind((Ipv4Addr::LOCALHOST, 0).into())
+            .expect("a free port");
+        let port = socket.local_addr().expect("address").port();
+        (socket, port.to_string())
     }
 
     /// Runs `command`, calls `act` once for each instruction it prints, and
@@ -137,7 +145,7 @@ mod linux {
 
     #[test]
     fn requests_go_through_the_configured_proxy() {
-        let port = free_port();
+        let (_held, port) = held_port();
         let output = verify(&["proxy", "--unattended", "--proxy-port", &port])
             .env("http_proxy", format!("http://127.0.0.1:{port}"))
             .env_remove("no_proxy")
@@ -154,7 +162,7 @@ mod linux {
     /// fails: the device's proxy closes its first connection unanswered, and
     /// serves each later one with `serve`, given the suite's proxy.
     fn configured_proxy_on_retry(serve: fn(TcpStream, SocketAddr)) -> Value {
-        let port = free_port();
+        let (_held, port) = held_port();
         let suite = format!("127.0.0.1:{port}").parse().expect("an address");
         let failed = Arc::new(AtomicBool::new(false));
         let device = origin(move |tcp| {
@@ -223,7 +231,7 @@ mod linux {
             let mut command = verify(&["tls", "--unattended", "--origin"]);
             command.arg(format!("https://{address}/"));
             // The suite's proxy is not running yet when this check does.
-            let port = free_port();
+            let (_held, port) = held_port();
             command.env("https_proxy", format!("http://127.0.0.1:{port}"));
             command.env_remove("no_proxy").env_remove("NO_PROXY");
             command.args(["--proxy-port", &port]);
@@ -335,7 +343,7 @@ mod linux {
         let mut command = verify(&["network-change", "--step-timeout", "30", "--origin"]);
         command.arg(format!("http://{address}/"));
         // A device configured beforehand for the proxy checks.
-        let port = free_port();
+        let (_held, port) = held_port();
         command.env("http_proxy", format!("http://127.0.0.1:{port}"));
         command.env_remove("no_proxy").env_remove("NO_PROXY");
         command.args(["--proxy-port", &port]);
