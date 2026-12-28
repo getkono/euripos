@@ -220,6 +220,42 @@ The first version counted sending the body as waiting for the head, and started 
 
 `timeout::tests::defaults_are_the_documented_values`, and `crates/euripos/tests/timeouts.rs`: one loopback test per timeout at the point it bounds (connect against a listener whose accept queue is full, TLS against a server that never answers the ClientHello, read stall before the head, mid-body and on an upload the server stops reading, total before the head and on a body that trickles without end), each with a 300 ms timeout and a 10 s bound on its own runtime. That progress is not a stall: `an_upload_that_progresses_outlives_the_read_stall_timeout`, `an_upload_that_progresses_keeps_the_wait_for_the_body_alive` and `a_caller_that_pauses_past_the_read_stall_timeout_gets_the_next_bytes` there, `client::tests::tls::an_h2_upload_stalls_only_when_its_own_stream_stops`, and `timeout::tests::*` for the clock itself. That a path which comes and goes does not restart it: `pool::tests::an_exchange_fails_a_grace_period_after_its_connection_stops_being_viable`.
 
+## Work done for each request
+
+### Problem
+
+A request pays for some work whether or not it uses it: a copy of its URI and headers, kept in case a redirect or a retry needs them, and a reading of the platform's proxy settings, made even when the connection it will use is pooled.
+
+### Constraints
+
+- A redirect or a retry sends the request again after hyper has consumed it. Redirects are followed by default; retries are off by default.
+- A change of the system proxy applies from the next request ([proxy.md](design/proxy.md)).
+- An optimization needs evidence of a win (scope, Principle 3).
+
+### Alternatives
+
+For the URI and headers:
+1. Copy them for each request sent.
+2. Copy them only while a redirect or a retry could still need them.
+
+For the proxy settings:
+1. Read them for each request.
+2. Keep them until the platform says they changed.
+
+### Choice
+
+Option 1 in each.
+
+### Rationale
+
+A copy of a `HeaderMap` and a `Uri` is two allocations however many headers there are, because names and values share their bytes, and none for a request with no headers. In a loop on a shared virtual machine it took about 0.1 µs with 5 headers and 0.3 µs with 20. That is an order of magnitude, not a benchmark, and it is enough: the smallest exchange with a server costs many times that in system calls. Option 2 would spare it only for a client with both redirects and retries off.
+
+The proxy is part of what a pooled connection is keyed by, so a request has to know it before it can look for one. On Linux it is a few `getenv` calls and on Android a value the callback keeps. On Windows and Apple it is a system call on a blocking thread, and what that costs is not known: the hosted runners print it, and #256 records it and decides. Windows can say when the settings change; Apple's path monitor cannot, so a copy there could go stale.
+
+### Validated by
+
+`crates/euripos/tests/system_proxy.rs`, for a change that applies from the next request. `platform::windows::tests::the_time_to_ask_for_the_proxy_is_printed` and its namesake in `platform::apple::tests` print the time to the CI log and assert nothing of it.
+
 ## Baseline program
 
 ### Problem
