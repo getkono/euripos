@@ -577,6 +577,7 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
     use tokio::sync::watch;
     use tokio::time::advance;
+    use tracing::level_filters::LevelFilter;
 
     use super::{Estimator, HALF_LIFE, Meter, NETWORKS, NetworkQuality, Observed, Sample};
     use crate::NetworkId;
@@ -882,12 +883,26 @@ mod tests {
     }
 
     /// Keeps the events of this module, each as its fields and message.
-    #[derive(Clone, Default)]
-    struct Events(Arc<std::sync::Mutex<Vec<String>>>);
+    #[derive(Clone)]
+    struct Events {
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+        level: LevelFilter,
+    }
+
+    impl Events {
+        fn up_to(level: LevelFilter) -> Self {
+            let seen = Arc::default();
+            Self { seen, level }
+        }
+    }
 
     impl tracing::Subscriber for Events {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            metadata.target() == "euripos::estimator"
+            metadata.target() == "euripos::estimator" && *metadata.level() <= self.level
+        }
+
+        fn max_level_hint(&self) -> Option<LevelFilter> {
+            Some(self.level)
         }
 
         fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -912,7 +927,7 @@ mod tests {
             }
             let mut text = Text(String::new());
             event.record(&mut text);
-            super::lock(&self.0).push(text.0);
+            super::lock(&self.seen).push(text.0);
         }
 
         fn enter(&self, _: &tracing::span::Id) {}
@@ -922,16 +937,28 @@ mod tests {
 
     #[test]
     fn samples_priors_and_protocols_are_traced() {
-        let events = Events::default();
-        tracing::subscriber::with_default(events.clone(), || {
+        fn emit() {
             let (estimator, stay, _number) = estimator();
             estimator.record(&stay, Sample::Rtt(millis(40)));
             estimator.seed(network(0), &NetworkQuality::new().with_throughput(9));
             super::protocol_chosen(true, true);
             super::protocol_chosen(true, false);
             super::protocol_chosen(false, false);
+        }
+        // tracing caches for the whole process whether an event is wanted.
+        // With one subscriber alive, it asks only the thread that reaches the
+        // event first, which can be another test's, without a subscriber. With
+        // two alive it asks both. The first one here wants nothing, so that no
+        // thread reaches an event before the second one exists; that holds while
+        // no other test in this binary installs a subscriber.
+        let _nothing = tracing::Dispatch::new(Events::up_to(LevelFilter::OFF));
+        let events = Events::up_to(LevelFilter::TRACE);
+        tracing::subscriber::with_default(events.clone(), || {
+            // Another test's thread that is first to reach every event.
+            std::thread::spawn(emit).join().expect("emit");
+            emit();
         });
-        let events = super::lock(&events.0).clone();
+        let events = super::lock(&events.seen).clone();
         let expected = [
             "sample=Rtt(40ms) rtt=Some(40ms) throughput=None",
             "rtt=Some(40ms) throughput=Some(9)",
