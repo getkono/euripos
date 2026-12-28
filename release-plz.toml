@@ -14,17 +14,23 @@ semver_check = true
 
 # A `git_only` workspace releases unpublished packages too. Leaving these out
 # also keeps one releasable package, and so the `v{{ version }}` tags.
+# release-plz still looks up each one's last release, by tag: with the default
+# name it takes euripos's `v0.1.0` and fails on a crate that tag does not hold,
+# so each has a tag name of its own, which nothing ever creates.
 [[package]]
 name = "netlab"
 release = false
+git_tag_name = "netlab-v{{ version }}"
 
 [[package]]
 name = "netlab-reference"
 release = false
+git_tag_name = "netlab-reference-v{{ version }}"
 
 [[package]]
 name = "verify"
 release = false
+git_tag_name = "verify-v{{ version }}"
 
 [changelog]
 protect_breaking_commits = true
