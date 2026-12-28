@@ -260,7 +260,7 @@ Option 1 in each.
 | When | What happens |
 |---|---|
 | `suspend` | Idle connections close, and the task that times them ends. With no request in flight, the client is left with no connection and no timer |
-| A request in flight at `suspend` | It goes on under its four timeouts, and its connection closes when it ends. The caller ends it sooner by dropping its future or its body |
+| A request in flight at `suspend` | It goes on under its four timeouts, and its connection closes when it ends. One that still races for a connection starts that over, here and at `resume` ([happy-eyeballs.md](happy-eyeballs.md)). The caller ends it sooner by dropping its future or its body |
 | A request sent while suspended | It is sent. Over HTTP/2 it shares a connection with the others in flight to its origin. The connection closes once no request uses it |
 | `resume` | Later requests make new connections. No connection is opened before one asks for it |
 | A request in flight at `resume` | It goes on, on the connection it has, which no later request uses. If that one died, the request fails when the system reports it or a timeout ends it |
@@ -350,11 +350,12 @@ The reqwest-parity features (#8) add the knobs whose right value only the caller
 | `extra_root_certificates` and `only_root_certificates` (default: the platform's roots) | reqwest's `tls_certs_merge` and `tls_certs_only`; a server whose certificate a private CA issued has no other way in ([tls.md](tls.md), "Root certificates") |
 | `identity(Identity)` (default: none) | reqwest's `identity`; a server that requires mutual TLS has no other way in ([tls.md](tls.md), "Client certificate") |
 
-One knob tunes behaviour and has no evidence yet, so it is off (Principle 3):
+Two knobs tune behaviour and have no evidence yet, so they are off (Principle 3):
 
 | Knob | Evidence |
 |---|---|
 | `max_retries` (default 0) | None yet: #199 measures it and sets the default. How many times a failed request that is safe to repeat is sent again; the marker `Idempotent`, in a request's extensions, says a `POST` is one ([retry.md](retry.md)) |
+| `happy_eyeballs` (default `false`) | None yet: #242 measures it and sets the default. Whether the addresses of a server are tried a short while apart rather than each after the last has failed ([happy-eyeballs.md](happy-eyeballs.md)) |
 
 ### Rationale
 

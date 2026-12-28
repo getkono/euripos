@@ -17,29 +17,35 @@ use rustls::{
 };
 use tokio::sync::watch;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod addresses;
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+mod race;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod tcp_info;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use addresses::addresses;
 #[cfg(target_os = "android")]
 pub(crate) use android::{
     bind_to_network, network_source, platform_verifier, proxy_routes, query_https, server_verifier,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub(crate) use apple::{
-    Stream, connect, connection_path, network_source, proxy_routes, query_https,
-};
+pub(crate) use apple::{Stream, connection_path, network_source, proxy_routes, query_https};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{network_source, proxy_routes, query_https};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use tcp_info::round_trip_time;
+#[cfg(target_os = "windows")]
+use windows::addresses;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{network_source, proxy_routes, query_https};
 
@@ -313,14 +319,80 @@ pub(crate) fn block_until_close_is_delivered() {
     }
 }
 
+/// What a client keeps to race its connection attempts
+/// (docs/design/happy-eyeballs.md).
+#[derive(Debug, Default)]
+pub(crate) struct Racing {
+    #[cfg_attr(
+        any(target_os = "macos", target_os = "ios", not(feature = "https-records")),
+        expect(dead_code, reason = "only a race that reads HTTPS records asks it")
+    )]
+    resolver: crate::dns::Resolver,
+    /// Told when the attempts in progress are to start over.
+    restarted: watch::Sender<()>,
+}
+
+impl Racing {
+    /// Stops the attempts in progress. The requests that wait for them start
+    /// over, from the name.
+    pub(crate) fn restart(&self) {
+        self.restarted.send_replace(());
+    }
+}
+
+/// How one connection is raced.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(
+    any(target_os = "macos", target_os = "ios"),
+    expect(dead_code, reason = "Network.framework races on its own terms")
+)]
+pub(crate) struct Race<'a> {
+    pub(crate) racing: &'a Racing,
+    /// Whether the origin's HTTPS records say where to connect.
+    pub(crate) records: bool,
+}
+
 /// Open a TCP connection to `host` (a name or an IP address) on `port`.
 ///
 /// With sockets, the host is resolved by the system resolver and each
 /// address it returns is tried in order until one accepts, each socket bound
-/// first to the network the platform names ([`bind_to_network`]). A failure
-/// is [`ErrorKind::Connect`](crate::ErrorKind::Connect).
+/// first to the network the platform names ([`bind_to_network`]). With `race`
+/// they are tried a delay apart instead, without waiting for one to fail. A
+/// failure is [`ErrorKind::Connect`](crate::ErrorKind::Connect).
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-pub(crate) async fn connect(host: &str, port: u16) -> Result<Stream, crate::Error> {
+pub(crate) async fn connect(
+    host: &str,
+    port: u16,
+    race: Option<Race<'_>>,
+) -> Result<Stream, crate::Error> {
+    let Some(race) = race else {
+        return connect_in_order(host, port).await;
+    };
+    let mut restarted = race.racing.restarted.subscribe();
+    loop {
+        tokio::select! {
+            biased;
+            // The attempts are dropped, which closes their sockets.
+            Ok(()) = restarted.changed() => {}
+            connected = race::connect(host, port, race) => return connected,
+        }
+    }
+}
+
+/// Open a TCP connection to `host` on `port` through Network.framework, which
+/// resolves the name and races its addresses itself, with or without `race`.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) async fn connect(
+    host: &str,
+    port: u16,
+    _race: Option<Race<'_>>,
+) -> Result<Stream, crate::Error> {
+    apple::connect(host, port).await
+}
+
+/// Connect to each address of `host` in turn.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+async fn connect_in_order(host: &str, port: u16) -> Result<Stream, crate::Error> {
     use crate::{Error, ErrorKind};
 
     let addresses = tokio::net::lookup_host((host, port))
@@ -337,6 +409,25 @@ pub(crate) async fn connect(host: &str, port: u16) -> Result<Stream, crate::Erro
         Some(error) => Error::with_source(ErrorKind::Connect, error),
         None => Error::with_source(ErrorKind::Connect, "the host resolved to no address"),
     })
+}
+
+/// The addresses of `name` in `family`, each with port 0. This platform is
+/// none of the supported ones, so the resolver is asked for both families.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+async fn addresses(
+    name: Arc<str>,
+    family: race::Family,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let found = tokio::net::lookup_host((&*name, 0)).await?;
+    Ok(found
+        .filter(|address| address.is_ipv6() == (family == race::Family::V6))
+        .collect())
 }
 
 /// Connect a socket to `address`, bound to the platform's network first.

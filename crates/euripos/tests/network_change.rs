@@ -269,17 +269,29 @@ fn a_request_still_connecting_moves_to_the_new_network() {
         "a_request_still_connecting_moves_to_the_new_network",
         async |_networks| {
             let client = client();
+            let racing = Client::builder()
+                .no_proxy()
+                .happy_eyeballs(true)
+                .connect_timeout(BOUND * 3)
+                .total_timeout(BOUND * 3)
+                .build();
             // The monitor has seen the first network.
             assert!(client.network_facts().network().is_some());
-            let connecting = get(&client, UNREACHABLE_ON_FIRST, "/");
+            let connecting = async {
+                tokio::join!(
+                    get(&client, UNREACHABLE_ON_FIRST, "/"),
+                    get(&racing, UNREACHABLE_ON_FIRST, "/"),
+                )
+            };
             tokio::pin!(connecting);
             tokio::select! {
-                answer = &mut connecting => panic!("it connected: {answer:?}"),
+                answers = &mut connecting => panic!("one connected: {answers:?}"),
                 () = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
             Networks::change();
-            let answer = bounded(connecting).await;
+            let (answer, raced) = bounded(connecting).await;
             assert_eq!(answer.expect("the second network works"), SECOND);
+            assert_eq!(raced.expect("the second network works"), SECOND);
         },
     );
 }

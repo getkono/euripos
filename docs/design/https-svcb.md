@@ -1,6 +1,6 @@
 # HTTPS records
 
-HTTPS records (RFC 9460, type 65) tell a client, before it connects, which protocols an origin serves (`alpn`), on which endpoints and ports, with which address hints, and with which Encrypted Client Hello configuration (`ech`). This document covers how the client resolves them through each platform's own resolver, what it keeps of them, and what they decide today. Happy Eyeballs v3 (#15) and HTTP/3 (#18) consume them; until those land, only the tests and the device verification suite ("Device check") call the resolver (`crates/euripos/src/dns/mod.rs`).
+HTTPS records (RFC 9460, type 65) tell a client, before it connects, which protocols an origin serves (`alpn`), on which endpoints and ports, with which address hints, and with which Encrypted Client Hello configuration (`ech`). This document covers how the client resolves them through each platform's own resolver, what it keeps of them, and what they decide today. A race for a connection reads them where the `https-records` feature is on ([happy-eyeballs.md](happy-eyeballs.md), "HTTPS records"), and HTTP/3 (#18) will; apart from those, only the tests and the device verification suite ("Device check") call the resolver (`crates/euripos/src/dns/mod.rs`).
 
 ## Record resolution
 
@@ -115,7 +115,7 @@ The records' uses are protocol selection (`alpn`), alternative endpoints (target
 
 ### Choice
 
-1. `HttpsRecords::http3()`. A record with no `alpn` offers `http/1.1` alone (RFC 9460, section 7.1.1), so it counts as not offering `h3`; a draft identifier such as `h3-29` is not `h3`. `ServiceRecord::ech` keeps the `ECHConfigList` bytes as received and nothing reads them. Targets, ports and hints are kept in `ServiceRecord` for #15; no connection uses them yet.
+1. `HttpsRecords::http3()`. A record with no `alpn` offers `http/1.1` alone (RFC 9460, section 7.1.1), so it counts as not offering `h3`; a draft identifier such as `h3-29` is not `h3`. `ServiceRecord::ech` keeps the `ECHConfigList` bytes as received and nothing reads them. Targets, ports and hints say where a raced connection goes ([happy-eyeballs.md](happy-eyeballs.md), "HTTPS records").
 
 ### Rationale
 

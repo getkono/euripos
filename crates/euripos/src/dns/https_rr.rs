@@ -54,6 +54,13 @@ impl ServiceRecord {
         self.priority == 0
     }
 
+    /// Whether the endpoint offers a protocol the client speaks over TCP:
+    /// `h2`, or `http/1.1`, which is offered unless `no-default-alpn` says
+    /// otherwise (RFC 9460, section 7.1.1).
+    pub(crate) fn offers_tcp(&self) -> bool {
+        !self.no_default_alpn || self.alpn.iter().any(|id| id == b"h2" || id == b"http/1.1")
+    }
+
     /// Whether the endpoint lists HTTP/3 (`h3`) among its protocols.
     pub(crate) fn offers_h3(&self) -> bool {
         self.alpn.iter().any(|id| id == b"h3")

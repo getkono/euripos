@@ -12,9 +12,10 @@
 //! `multipart/form-data` ([`Form`]), HTTP proxies with Basic credentials
 //! ([`Proxy`]), private root certificates and client certificates
 //! ([`Certificate`], [`Identity`]), retries of idempotent requests, off by
-//! default ([`ClientBuilder::max_retries`]), and response decompression
-//! behind the `gzip`, `brotli` and `zstd` features. Requests and responses
-//! are the [`http`] crate's types, re-exported so the versions always match:
+//! default ([`ClientBuilder::max_retries`]), racing the addresses of a server,
+//! off by default ([`ClientBuilder::happy_eyeballs`]), and response
+//! decompression behind the `gzip`, `brotli` and `zstd` features. Requests and
+//! responses are the [`http`] crate's types, re-exported so the versions always match:
 //!
 //! ```no_run
 //! use std::time::Duration;

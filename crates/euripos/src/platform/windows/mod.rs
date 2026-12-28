@@ -28,7 +28,7 @@ use crate::monitor::Source;
 use crate::{Constraint, InterfaceKind, IpAvailability, Metering, NetworkFacts, NetworkId};
 use change::Changes;
 use cost::Cost;
-pub(crate) use dns::query_https;
+pub(crate) use dns::{addresses, query_https};
 
 /// The destinations whose routes stand for "the internet", as on Linux:
 /// public resolver addresses, asked for with `GetBestRoute2`, which applies

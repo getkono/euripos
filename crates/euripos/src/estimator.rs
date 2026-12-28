@@ -316,7 +316,7 @@ impl Estimator {
 
 /// The network the monitor has published, without waiting for its first
 /// reading: this runs where the thread must not block.
-fn current_network() -> Option<NetworkId> {
+pub(crate) fn current_network() -> Option<NetworkId> {
     let mut watcher = NetworkMonitor::watch();
     // A new watcher has the latest reading still to give, so one poll gives
     // it.
