@@ -97,6 +97,10 @@ impl Hop {
         if host.is_empty() {
             return Err(invalid("the proxy URI has no host"));
         }
+        // `http` takes a bracket left over from the user information.
+        if host.contains(['[', ']']) {
+            return Err(invalid("the proxy URI has a bracket in its host"));
+        }
         let auth = authority.as_str().rsplit_once('@').map(|(userinfo, _)| {
             let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
             basic(&percent_decode(user), &percent_decode(password))
@@ -506,6 +510,7 @@ mod tests {
             "http://proxy.example:99999",
             "http://user:80@proxy.example:proxy",
             "http://proxy.example:+80",
+            "http://user:[@]28",
         ] {
             let error = Proxy::new(uri).expect_err(uri);
             assert_eq!(error.kind(), ErrorKind::Connect, "{uri}");
