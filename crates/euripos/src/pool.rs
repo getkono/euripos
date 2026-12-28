@@ -25,6 +25,10 @@
 //! kept idle between the two ([`Origins::set_suspended`]). See
 //! docs/design/api.md, "Lifecycle".
 //!
+//! Nor once the platform stops blocking the process's traffic, as when Doze
+//! ends ([`Resumes`]): the pool drops its entries, and a request that has no
+//! connection yet starts over. See docs/design/android.md, "Resume after Doze".
+//!
 //! A request through a proxy (docs/design/proxy.md) is keyed by its origin
 //! and the proxy: an `http` one is sent to the proxy in absolute form, and an
 //! `https` one through a tunnel the connector opens with `CONNECT`.
@@ -60,7 +64,7 @@ use tower_layer::layer_fn;
 use tower_service::Service;
 
 use crate::estimator::{self, Estimator, Meter, Observed, Receiving};
-use crate::monitor::{NetworkMonitor, Stay};
+use crate::monitor::{NetworkMonitor, Resumes, Stay};
 use crate::platform::{ConnectionPath, Race, Racing};
 use crate::proxy::{Hop, Setting};
 use crate::timeout::{POOL_IDLE, Progress, Stall, Timeouts, deadline, until};
@@ -195,6 +199,15 @@ async fn left(stay: Option<Stay>) {
     }
 }
 
+/// Resolves once another block than `resumes` counts has ended; never, when
+/// there is no count.
+async fn resumed(resumes: Option<Resumes>) {
+    match resumes {
+        Some(resumes) => resumes.next().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// A request that names no origin cannot be connected anywhere.
 fn invalid_uri(reason: &'static str) -> Error {
     Error::with_source(ErrorKind::Connect, reason)
@@ -218,6 +231,9 @@ type SendFn = dyn Fn(Vec<Dst>, Request<Body>) -> BoxFuture<Result<Sent, Error>> 
 
 /// The stay on a network that is current when it is called.
 type StayFn = dyn Fn() -> Option<Stay> + Send + Sync;
+
+/// The blocks on this process's traffic that have ended when it is called.
+type ResumesFn = dyn Fn() -> Option<Resumes> + Send + Sync;
 
 /// The path of a connection the platform opened, where it reports on it.
 type PathFn = dyn Fn(&platform::Stream) -> Option<ConnectionPath> + Send + Sync;
@@ -246,6 +262,7 @@ impl Pool {
             trust,
             racing,
             Arc::new(NetworkMonitor::stay),
+            Arc::new(NetworkMonitor::resumes),
             Arc::new(platform::connection_path),
         )
     }
@@ -258,17 +275,20 @@ impl Pool {
             trust,
             None,
             network,
+            Arc::new(|| None),
             Arc::new(platform::connection_path),
         )
     }
 
-    /// A pool on the network `network` reports, whose connections take the
+    /// A pool on the network `network` reports, which drops its connections
+    /// when `resumes` counts another block, and whose connections take the
     /// paths `path` reports.
     fn watching(
         timeouts: Timeouts,
         trust: Trust,
         racing: Option<Racing>,
         network: Arc<StayFn>,
+        resumes: Arc<ResumesFn>,
         path: Arc<PathFn>,
     ) -> Self {
         let connector = Connector::new(timeouts, trust, racing, path);
@@ -299,7 +319,7 @@ impl Pool {
                 }
             })
         };
-        let origins = Origins::new(make, network.clone(), path_left);
+        let origins = Origins::new(make, network.clone(), resumes, path_left);
         #[cfg(test)]
         let count = {
             let origins = origins.clone();
@@ -415,6 +435,9 @@ struct Origins<S> {
     entries: HashMap<Dst, Origin<S>>,
     make: Box<dyn Fn() -> Origin<S> + Send>,
     network: Arc<StayFn>,
+    resumes: Arc<ResumesFn>,
+    /// How many ended blocks the entries were made after.
+    resumed: u64,
     /// Told when a connection's own path is left, which may leave an idle one
     /// to close.
     path_left: Arc<Notify>,
@@ -424,8 +447,8 @@ struct Origins<S> {
     reapers: HashMap<runtime::Id, JoinHandle<()>>,
     /// Whether the client is suspended: no connection is kept idle.
     suspended: bool,
-    /// How many times the client was suspended or resumed. An entry, and the
-    /// requests counted in it, belong to one of these.
+    /// How many times every entry was dropped, for a suspend or a resume. An
+    /// entry, and the requests counted in it, belong to one of these.
     turn: u64,
 }
 
@@ -433,12 +456,15 @@ impl<S: Clone + Send + 'static> Origins<S> {
     fn new(
         make: impl Fn() -> Origin<S> + Send + 'static,
         network: Arc<StayFn>,
+        resumes: Arc<ResumesFn>,
         path_left: Arc<Notify>,
     ) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             entries: HashMap::new(),
             make: Box::new(make),
             network,
+            resumes,
+            resumed: 0,
             path_left,
             reapers: HashMap::new(),
             suspended: false,
@@ -460,15 +486,37 @@ impl<S: Clone + Send + 'static> Origins<S> {
             return false;
         }
         origins.suspended = suspended;
-        origins.turn += 1;
         for (_, reaper) in origins.reapers.drain() {
             reaper.abort();
         }
-        let left: Vec<_> = origins.entries.drain().map(|(_, origin)| origin).collect();
+        let left = origins.take_entries();
         drop(origins);
         // Closes connections, which wakes their tasks: not under the lock.
         drop(left);
         true
+    }
+
+    /// Takes every entry out, and starts a new turn. A connection a request is
+    /// using has no entry to go back to, and closes when that request ends. To
+    /// drop outside the lock: it closes connections, which wakes their tasks.
+    fn take_entries(&mut self) -> Vec<Origin<S>> {
+        self.turn += 1;
+        self.entries.drain().map(|(_, origin)| origin).collect()
+    }
+
+    /// [`take_entries`](Self::take_entries), if a block on the process's
+    /// traffic has ended since this was last asked. Whoever takes the lock to
+    /// look at the entries asks first, so that none finds a connection from
+    /// before the block, whether or not a reaper has run.
+    ///
+    /// The reapers stay: the same resume wakes them.
+    fn take_blocked(&mut self) -> Vec<Origin<S>> {
+        let resumed = (self.resumes)().map_or(0, |resumes| resumes.count());
+        if resumed == self.resumed {
+            return Vec::new();
+        }
+        self.resumed = resumed;
+        self.take_entries()
     }
 
     /// Counts a request to `dst` in, making its entry if there is none, and
@@ -476,7 +524,10 @@ impl<S: Clone + Send + 'static> Origins<S> {
     /// closed or have been idle too long are dropped first, so one whose
     /// timer is late is not handed out.
     fn enter(this: &Arc<Mutex<Self>>, dst: &Dst) -> (InFlight<S>, S) {
+        // Dropped after the lock.
+        let _blocked;
         let mut origins = lock(this);
+        _blocked = origins.take_blocked();
         origins.prune(dst, Instant::now());
         let Self { entries, make, .. } = &mut *origins;
         let origin = entries.entry(dst.clone()).or_insert_with(make);
@@ -495,7 +546,10 @@ impl<S: Clone + Send + 'static> Origins<S> {
     /// connections closed in time by a task on `runtime`.
     fn leave(this: &Arc<Mutex<Self>>, dst: &Dst, turn: u64, runtime: &Handle) {
         let now = Instant::now();
+        // Dropped after the lock.
+        let _blocked;
         let mut origins = lock(this);
+        _blocked = origins.take_blocked();
         if origins.turn != turn {
             // Its entry is gone; one there now counts other requests.
             return;
@@ -557,8 +611,8 @@ impl<S: Clone + Send + 'static> Origins<S> {
 }
 
 /// Closes the idle connections of `origins` as their time comes, or when
-/// their network is gone or their own path is left, and ends when none is
-/// idle. It runs on the runtime `id`.
+/// their network is gone, their own path is left or a block on the process's
+/// traffic has ended, and ends when none is idle. It runs on the runtime `id`.
 ///
 /// It wakes for the longest idle connection and such a change only, so a
 /// client with no idle connection has no timer, and one that stops sending
@@ -571,24 +625,29 @@ async fn reap<S: Clone + Send + 'static>(
     loop {
         // Told of every path left from here on, before the first poll too.
         let path_left = path_left.notified();
-        let (stay, next) = {
+        let (stay, resumes, next) = {
             let Some(origins) = origins.upgrade() else {
                 return;
             };
+            // Dropped after the lock.
+            let _blocked;
             let mut origins = lock(&origins);
             // Taken before the connections are looked at: a change after this
             // ends the wait below, and one before it is seen here.
             let stay = (origins.network)();
+            let resumes = (origins.resumes)();
+            _blocked = origins.take_blocked();
             let Some(since) = origins.prune_all(Instant::now()) else {
                 // Under the lock, so the next idle connection starts another.
                 origins.reapers.remove(&id);
                 return;
             };
-            (stay, since + POOL_IDLE)
+            (stay, resumes, since + POOL_IDLE)
         };
         tokio::select! {
             () = tokio::time::sleep_until(next) => {}
             () = left(stay) => {}
+            () = resumed(resumes) => {}
             () = path_left => {}
         }
     }
@@ -677,7 +736,30 @@ impl<S: Clone + Send + 'static> Drop for InFlight<S> {
 /// Checks a connection to `dst` out of `origins`, making one if none is idle,
 /// and counts the request it is for in. Also returns whether the connection
 /// is one `reused` holds for, rather than made for this request.
+///
+/// It starts over when a block on the process's traffic ends: what it waits
+/// for may be dead, or wait out a retransmission. Nothing has been sent.
 async fn checkout<S, C>(
+    origins: &Arc<Mutex<Origins<S>>>,
+    dst: &Dst,
+    reused: impl Fn(&C) -> bool,
+) -> Result<(C, bool, InFlight<S>), Error>
+where
+    S: Service<Dst, Response = C, Error = BoxError> + Clone + Send + 'static,
+    C: Service<Request<Body>, Error = BoxError>,
+{
+    loop {
+        let resumes = (lock(origins).resumes)();
+        tokio::select! {
+            biased;
+            () = resumed(resumes) => {}
+            checkout = try_checkout(origins, dst, &reused) => return checkout,
+        }
+    }
+}
+
+/// [`checkout`], through whatever blocks end meanwhile.
+async fn try_checkout<S, C>(
     origins: &Arc<Mutex<Origins<S>>>,
     dst: &Dst,
     reused: impl Fn(&C) -> bool,
@@ -2116,13 +2198,15 @@ fn host_header(authority: &Authority, scheme: Option<&Scheme>) -> String {
 mod tests {
     use super::{
         BoxError, Dst, Form, GRACE, Hop, Http1Io, Http1Sender, Http2Sender, Io, Lease, Observed,
-        Origin, Origins, POOL_IDLE, Pool, Progress, Refused, Sent, Setting, Stay, StayFn,
+        Origin, Origins, POOL_IDLE, Pool, Progress, Refused, Resumes, Sent, Setting, Stay, StayFn,
         TokioExecutor, TokioIo, Unused, Wait, absolute_form, fails_over, http1, http2, origin_form,
         platform, shared, unsent,
     };
+    use crate::NetworkFacts;
+    use crate::monitor::Reading;
     use crate::platform::{ConnectionPath, PathState};
     use crate::timeout::Timeouts;
-    use crate::tls::Trust;
+    use crate::tls::{Roots, Settings, Trust};
     use crate::{Body, Error, ErrorKind, TimeoutKind};
     use http::{HeaderValue, Request, Uri, header};
     use std::future::{Ready, ready};
@@ -2508,6 +2592,7 @@ mod tests {
                 })
             },
             Arc::new(|| None),
+            Arc::new(|| None),
             Arc::default(),
         );
         let dst = Dst::from_uri(&Uri::from_static("https://example.com/")).expect("origin");
@@ -2731,6 +2816,228 @@ mod tests {
         }
     }
 
+    /// A stand-in for the monitor, which has published one reading.
+    struct Monitor(watch::Sender<Reading>);
+
+    impl Monitor {
+        /// Publishes that `ended` more blocks on the process's traffic ended,
+        /// on the network it was on.
+        fn publish(&self, ended: u64) {
+            self.0.send_modify(|reading| reading.resumes += ended);
+        }
+    }
+
+    /// A pool on one network throughout, and what tells it of a resume.
+    fn monitored(trust: Trust) -> (Pool, Monitor) {
+        let (readings, published) = watch::channel(Reading {
+            facts: NetworkFacts::UNKNOWN,
+            // Blocks that ended before the client was made.
+            resumes: 3,
+        });
+        let (stay, now) = watch::channel(0);
+        let pool = Pool::watching(
+            Timeouts::default(),
+            trust,
+            None,
+            Arc::new(move || {
+                let _open = &stay;
+                Some(Stay::current(&now))
+            }),
+            Arc::new(move || Some(Resumes::current(&published))),
+            Arc::new(platform::connection_path),
+        );
+        (pool, Monitor(readings))
+    }
+
+    /// Answers every request with the number of the connection it came on,
+    /// counted from 0.
+    async fn numbering() -> std::net::SocketAddr {
+        use hyper::service::service_fn;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut accepted = 0_usize;
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let number = accepted;
+                accepted += 1;
+                let service = service_fn(move |_| async move {
+                    Ok::<_, Error>(http::Response::new(Body::from(number.to_string())))
+                });
+                tokio::spawn(
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), service),
+                );
+            }
+        });
+        address
+    }
+
+    /// [`routes`] to `origin` itself, over the network `pool` is on.
+    fn over_network(pool: &Pool, origin: std::net::SocketAddr) -> Vec<Dst> {
+        let mut routes = routes(origin, &[None]);
+        routes[0].stay = pool.stay();
+        routes
+    }
+
+    /// The task that closes idle connections does not get to run between the
+    /// resume and the request, so the request itself must pass the old
+    /// connection over.
+    #[tokio::test]
+    async fn a_connection_idle_through_a_block_is_not_used_after_it() {
+        let (pool, monitor) = monitored(Trust::platform());
+        let origin = numbering().await;
+        let get = async || body(&pool, over_network(&pool, origin), origin).await;
+        assert_eq!(get().await, "0");
+        monitor.publish(0);
+        assert_eq!(get().await, "0", "no block ended");
+        monitor.publish(1);
+        assert_eq!(get().await, "1");
+        assert_eq!(get().await, "1", "one made after the block is kept");
+        // Two that ended between two readings.
+        monitor.publish(2);
+        assert_eq!(get().await, "2");
+    }
+
+    #[tokio::test]
+    async fn an_idle_connection_closes_when_a_block_ends() {
+        let (pool, monitor) = monitored(Trust::platform());
+        let origin = numbering().await;
+        // The block ends before the task that closes them first runs, then
+        // while that task sleeps.
+        for (number, asleep) in [("0", false), ("1", true)] {
+            let answer = body(&pool, over_network(&pool, origin), origin).await;
+            assert_eq!(answer, number);
+            if asleep {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(origins(&pool), 1);
+            monitor.publish(1);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while origins(&pool) > 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("it does not wait for the idle timeout");
+        }
+    }
+
+    /// The exchange ends as it would have, and its connection with it.
+    #[tokio::test]
+    async fn an_http1_connection_in_use_when_a_block_ends_is_not_reused() {
+        let (pool, monitor) = monitored(Trust::platform());
+        let origin = numbering().await;
+        let request = Request::get("/").body(Body::empty()).expect("request");
+        let (response, lease) = answered(pool.send(over_network(&pool, origin), request).await);
+        monitor.publish(1);
+        assert_eq!(collect(response).await, b"0");
+        lease.release();
+        assert_eq!(origins(&pool), 0, "it went back to the pool");
+        let next = body(&pool, over_network(&pool, origin), origin).await;
+        assert_eq!(next, "1");
+    }
+
+    /// A request that waits for its response goes on for longer than one
+    /// whose network was left would, and no later request joins it.
+    #[tokio::test]
+    async fn an_h2_connection_in_use_when_a_block_ends_keeps_its_request_and_takes_no_more() {
+        let (origin, trust, mut events) = h2_origin().await;
+        let (pool, monitor) = monitored(trust);
+        let send = |path: &str| {
+            let uri: Uri = format!("{origin}{path}").parse().expect("uri");
+            let mut dst = Dst::from_uri(&uri).expect("origin");
+            dst.stay = pool.stay();
+            let request = Request::get(uri).body(Body::empty()).expect("request");
+            pool.send(vec![dst], request)
+        };
+        let mut waiting = tokio::spawn(send("hang"));
+        events.recv().await.expect("the request arrived");
+        monitor.publish(1);
+
+        let next = answered(send("").await);
+        assert_eq!(next.0.version(), http::Version::HTTP_2);
+        drop(next);
+        tokio::time::pause();
+        let grace = tokio::time::timeout(GRACE * 3, &mut waiting).await;
+        assert!(grace.is_err(), "the request failed: {grace:?}");
+        tokio::time::resume();
+        assert!(events.try_recv().is_err(), "a connection closed");
+        // The old connection held only that request, or it would stay open.
+        waiting.abort();
+        let closed = tokio::time::timeout(Duration::from_secs(10), events.recv()).await;
+        assert_eq!(closed, Ok(Some(())));
+        assert_eq!(origins(&pool), 1, "the new one is idle");
+    }
+
+    /// The first handshake is never answered, as after a block that dropped
+    /// it. The request does not wait for its timeout, nor come back to its
+    /// caller.
+    #[tokio::test]
+    async fn a_request_still_connecting_when_a_block_ends_starts_over() {
+        // A build without `crypto-ring` takes the process's provider.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        // Android's verifier is unavailable outside an app, and no handshake
+        // gets as far as a certificate.
+        let (pool, monitor) = monitored(Trust::new(Settings {
+            roots: Roots::Only(Vec::new()),
+            identity: None,
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut routes = over_network(&pool, listener.local_addr().unwrap());
+        routes[0].tls = true;
+        let request = Request::get("/").body(Body::empty()).expect("request");
+        let sent = tokio::spawn(pool.send(routes, request));
+        let accept = async || {
+            let accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept());
+            accepted.await.expect("an attempt").expect("accept").0
+        };
+        let mut first = accept().await;
+        // Its handshake has begun.
+        let mut hello = [0; 1];
+        first.read_exact(&mut hello).await.expect("a ClientHello");
+        monitor.publish(1);
+        let mut second = accept().await;
+        second.read_exact(&mut hello).await.expect("a ClientHello");
+        assert!(!sent.is_finished());
+        let mut rest = Vec::new();
+        // The first was closed. A reset is a close too.
+        let _ = first.read_to_end(&mut rest).await;
+        assert_eq!(origins(&pool), 1);
+        sent.abort();
+    }
+
+    /// A block ends while a request is being given the idle connection. That
+    /// request may get either; the next one never gets the old one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_connection_handed_out_as_a_block_ends_is_not_reused() {
+        let (pool, monitor) = monitored(Trust::platform());
+        let (pool, monitor) = (Arc::new(pool), Arc::new(monitor));
+        let origin = numbering().await;
+        for _ in 0..200 {
+            let old = body(&pool, over_network(&pool, origin), origin).await;
+            let start = Arc::new(tokio::sync::Barrier::new(2));
+            let request = tokio::spawn({
+                let (pool, start) = (pool.clone(), start.clone());
+                async move {
+                    start.wait().await;
+                    body(&pool, over_network(&pool, origin), origin).await
+                }
+            });
+            let resume = tokio::spawn({
+                let monitor = monitor.clone();
+                async move {
+                    start.wait().await;
+                    monitor.publish(1);
+                }
+            });
+            request.await.expect("it is answered");
+            resume.await.expect("published");
+            let next = body(&pool, over_network(&pool, origin), origin).await;
+            assert_ne!(next, old);
+        }
+    }
+
     /// How long `wait` takes to fail from now, and as what.
     async fn failure(wait: &mut Wait) -> (Duration, ErrorKind) {
         let start = tokio::time::Instant::now();
@@ -2792,7 +3099,14 @@ mod tests {
             Some(ConnectionPath::new(now))
         };
         let timeouts = Timeouts::default();
-        let pool = Pool::watching(timeouts, trust, None, Arc::new(|| None), Arc::new(path));
+        let pool = Pool::watching(
+            timeouts,
+            trust,
+            None,
+            Arc::new(|| None),
+            Arc::new(|| None),
+            Arc::new(path),
+        );
         (pool, paths)
     }
 
@@ -2937,6 +3251,7 @@ mod tests {
             Trust::platform(),
             None,
             Arc::new(|| None),
+            Arc::new(|| None),
             Arc::new(path),
         );
         let origin = keeping_alive().await;
@@ -2963,6 +3278,7 @@ mod tests {
             Timeouts::default(),
             Trust::platform(),
             None,
+            Arc::new(|| None),
             Arc::new(|| None),
             Arc::new(path),
         );

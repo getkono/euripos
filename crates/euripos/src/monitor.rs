@@ -173,6 +173,42 @@ impl Hash for Stay {
     }
 }
 
+/// The count of ended blocks ([`Source::resumes`]) as it was when this was
+/// taken: what the pool drops its connections by when the platform stops
+/// blocking this process's traffic. See `docs/design/android.md`, "Resume after
+/// Doze".
+///
+/// It is apart from the [`Stay`], which a block leaves as it was: ending that
+/// would fail the requests in flight.
+#[derive(Debug, Clone)]
+pub(crate) struct Resumes {
+    count: u64,
+    now: watch::Receiver<Reading>,
+}
+
+impl Resumes {
+    /// The count in the last of the `readings` published.
+    pub(crate) fn current(readings: &watch::Receiver<Reading>) -> Self {
+        let now = readings.clone();
+        let count = now.borrow().resumes;
+        Self { count, now }
+    }
+
+    pub(crate) fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Resolves once another block has ended.
+    pub(crate) async fn next(mut self) {
+        let count = self.count;
+        let next = self.now.wait_for(|reading| reading.resumes != count);
+        if next.await.is_err() {
+            // The monitor stopped: no resume will be seen.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Publishes `reading`, and ends the stay if it leaves the network published
 /// before it.
 ///
@@ -220,6 +256,12 @@ impl NetworkMonitor {
     /// known network to lose. `None` where [`global`](Self::global) is.
     pub(crate) fn stay() -> Option<Stay> {
         Self::started().map(|monitor| Stay::current(&monitor.stay))
+    }
+
+    /// The blocks ended so far, from a monitor this starts if need be, without
+    /// waiting for its first reading. `None` where [`global`](Self::global) is.
+    pub(crate) fn resumes() -> Option<Resumes> {
+        Self::started().map(|monitor| Resumes::current(&monitor.facts))
     }
 
     fn started() -> Option<&'static Self> {
@@ -291,10 +333,7 @@ impl NetworkMonitor {
     }
 
     /// The changes published from now on.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for what the pool does on a resume, #16")
-    )]
+    #[cfg(test)]
     pub(crate) fn changes(&self) -> Changes {
         let mut facts = self.facts.clone();
         let last = facts.borrow_and_update().clone();
@@ -305,19 +344,13 @@ impl NetworkMonitor {
 /// The changes a monitor publishes, in order. Changes published faster than
 /// they are read are folded into one, from the last reading read to the
 /// newest.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "for what the pool does on a resume, #16")
-)]
+#[cfg(test)]
 pub(crate) struct Changes {
     facts: watch::Receiver<Reading>,
     last: Reading,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "for what the pool does on a resume, #16")
-)]
+#[cfg(test)]
 impl Changes {
     /// Resolves to the next change, or `None` once the monitor has stopped.
     pub(crate) async fn next(&mut self) -> Option<NetworkEvent> {
@@ -511,8 +544,8 @@ mod tests {
     use tokio::time::sleep;
 
     use super::{
-        CONFIRM, MAX_SETTLE, NetworkEvent, NetworkMonitor, Reading, Settler, Source, Stay, Step,
-        publish, run,
+        CONFIRM, MAX_SETTLE, NetworkEvent, NetworkMonitor, Reading, Resumes, Settler, Source, Stay,
+        Step, publish, run,
     };
     use crate::facts::{IpAvailability, Metering, NetworkFacts, NetworkId};
 
@@ -1024,6 +1057,25 @@ mod tests {
         tx.send_replace(resumed(metered(1), 1));
         let next = tokio::time::timeout(Duration::from_secs(1), changes.next()).await;
         assert_eq!(next, Ok(Some(NetworkEvent::Resumed)));
+    }
+
+    #[tokio::test]
+    async fn only_the_end_of_a_block_is_a_resume_to_the_pool() {
+        let (tx, rx) = tokio::sync::watch::channel(resumed(on(1), 1));
+        let before = Resumes::current(&rx);
+        for reading in [metered(1), on(2), lost(), on(1)] {
+            tx.send_replace(resumed(reading, 1));
+            assert_eq!(ready(before.clone().next()).await, None);
+        }
+        // Folded with a later change, as `Changes` is.
+        tx.send_replace(resumed(on(1), 2));
+        tx.send_replace(resumed(metered(1), 2));
+        assert_eq!(ready(before.clone().next()).await, Some(()));
+
+        let after = Resumes::current(&rx);
+        assert_eq!((before.count(), after.count()), (1, 2));
+        drop(tx);
+        assert_eq!(ready(after.next()).await, None, "the monitor stopped");
     }
 
     #[tokio::test]
