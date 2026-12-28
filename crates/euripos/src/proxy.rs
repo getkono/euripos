@@ -97,6 +97,10 @@ impl Hop {
         if host.is_empty() {
             return Err(invalid("the proxy URI has no host"));
         }
+        // `http` takes a bracket left over from the user information.
+        if host.contains(['[', ']']) {
+            return Err(invalid("the proxy URI has a bracket in its host"));
+        }
         let auth = authority.as_str().rsplit_once('@').map(|(userinfo, _)| {
             let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
             basic(&percent_decode(user), &percent_decode(password))
@@ -201,6 +205,7 @@ impl Setting {
 #[cfg_attr(
     not(any(
         test,
+        fuzzing,
         target_os = "windows",
         target_os = "android",
         target_os = "macos",
@@ -233,7 +238,7 @@ pub(crate) fn platform_routes<'a>(
 /// characters, ignoring ASCII case as host names do: the form of the
 /// bypass lists Android and Windows keep.
 #[cfg_attr(
-    not(any(test, target_os = "android", target_os = "windows")),
+    not(any(test, fuzzing, target_os = "android", target_os = "windows")),
     expect(dead_code, reason = "only the Android and Windows bypass lists use it")
 )]
 pub(crate) fn wildcard(pattern: &str, host: &str) -> bool {
@@ -344,12 +349,78 @@ fn percent_decode(text: &str) -> Vec<u8> {
     out
 }
 
+/// Checks what must hold for any configured proxy value: it is parsed without
+/// a panic, and a proxy it names is the same one named by its host and port.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check(input: &[u8]) {
+    match proxy_value(&String::from_utf8_lossy(input)) {
+        Ok(hop) => {
+            assert_ne!(hop.host, "");
+            assert!(hop.auth.as_ref().is_none_or(HeaderValue::is_sensitive));
+            // A name written in brackets has lost them, and with them the only
+            // place that `http` allows a `%` in a host.
+            if hop.host.contains(':') || !hop.host.contains('%') {
+                let named = proxy_value(&Hop::authority(&hop.host, hop.port)).expect("a proxy");
+                assert_eq!(named, Hop { auth: None, ..hop });
+            }
+        }
+        Err(error) => assert_eq!(error.kind(), ErrorKind::Connect),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Hop, Proxy, Setting, base64, percent_decode, platform_routes, proxy_value, wildcard,
+        Hop, Proxy, Setting, base64, check, percent_decode, platform_routes, proxy_value, wildcard,
     };
     use crate::ErrorKind;
+    use crate::property::{bytes, config};
+    use proptest::prelude::{any, prop_assert, prop_assert_eq, proptest};
+
+    /// [`wildcard`] by its definition, which takes exponential time.
+    fn matches(pattern: &[u8], host: &[u8]) -> bool {
+        match (pattern, host) {
+            ([], []) => true,
+            ([b'*', rest @ ..], _) => {
+                matches(rest, host) || (!host.is_empty() && matches(pattern, &host[1..]))
+            }
+            ([p, pattern @ ..], [h, host @ ..]) => p == h && matches(pattern, host),
+            _ => false,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn any_value_names_one_proxy_or_fails(
+            input in bytes(b"http://user:p%40ss@[2001:db8::1]:3128/"),
+        ) {
+            check(&input);
+        }
+
+        #[test]
+        fn a_proxy_uri_reads_back_as_it_was_written(
+            host in "[a-z0-9]([a-z0-9.-]{0,20}[a-z0-9])?",
+            port in any::<u16>(),
+            user in "[a-zA-Z0-9]{0,8}",
+            password in "\\PC{0,8}",
+        ) {
+            let escaped = password.bytes().fold(String::new(), |out, byte| format!("{out}%{byte:02X}"));
+            let named = Proxy::new(&format!("http://{user}:{escaped}@{host}:{port}")).expect("a proxy");
+            let given = Proxy::new(&format!("http://{host}:{port}"))
+                .expect("a proxy")
+                .basic_auth(&user, &password);
+            prop_assert_eq!((&named.hop.host, named.hop.port), (&host, port));
+            prop_assert_eq!(named.hop, given.hop);
+        }
+
+        #[test]
+        fn a_pattern_matches_as_its_definition_says(pattern in "[ab*]{0,8}", host in "[ab]{0,8}") {
+            let expected = matches(pattern.as_bytes(), host.as_bytes());
+            prop_assert!(wildcard(&pattern, &host) == expected, "{pattern} {host}");
+        }
+    }
 
     /// The route through the proxy at `host:port` with no credentials, as
     /// `Setting::routes` gives it.
@@ -443,6 +514,7 @@ mod tests {
             "http://proxy.example:99999",
             "http://user:80@proxy.example:proxy",
             "http://proxy.example:+80",
+            "http://user:[@]28",
         ] {
             let error = Proxy::new(uri).expect_err(uri);
             assert_eq!(error.kind(), ErrorKind::Connect, "{uri}");

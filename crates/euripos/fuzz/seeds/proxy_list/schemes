@@ -1,0 +1,2 @@
+ftp=f:21; http=http://plain:80 https=secure:443;every:8080;socks=s:1080
+example.com

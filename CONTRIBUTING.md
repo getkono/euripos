@@ -18,6 +18,7 @@ mise is the task interface. CI runs these same tasks, so a green `mise run check
 | `mise run fix` | `cargo fmt` and `cargo clippy --fix` |
 | `mise run lint` | `cargo fmt --check`, clippy pedantic with warnings denied (default features, then all features), `cargo deny check` over all features |
 | `mise run test` | Host unit, integration and doc tests, with default features and with all features |
+| `mise run fuzz [target] [--seconds N]` | Fuzzes each parser of untrusted input, or one, for 30 seconds or N (see "Fuzzing"); not a gate |
 | `mise run docs:check` | rustdoc with warnings denied |
 | `mise run api` | `api:check` and `api:cfg` |
 | `mise run api:check` | The facade crate's public API through `cargo public-api` (pinned nightly), diffed against `crates/euripos/tests/public-api/euripos.txt` |
@@ -98,6 +99,16 @@ Design precedes code. A change that adds or alters a behaviour lands a design se
 - Network tests use loopback servers the test starts; CI has no internet dependency in tests.
 - Platform tests live in the platform module and run in that platform's CI job: native runners for Linux, macOS and Windows, the simulator for iOS, the emulator for Android. Device-only behaviour is named as a coverage gap and tracked in an issue.
 - A timeout or timing test bounds its own runtime and never sleeps for the full duration it asserts.
+
+### Fuzzing
+
+A parser of bytes that a server or the network controls has a function `check`, which panics where what must hold for any input does not: it never panics itself, reads no more than its input, and gives back what was written. Three things run it:
+
+- Property tests beside the parser, with [proptest](https://docs.rs/proptest), on arbitrary and on nearly valid inputs. Their seed is fixed, so every run tries the same cases.
+- `mise run test`, on the committed seeds in `crates/euripos/fuzz/seeds`.
+- The fuzz target of the same name in `crates/euripos/fuzz`, through `mise run fuzz`, on Linux or macOS. It is a workspace of its own, so its nightly toolchain and its dependencies are outside every other gate.
+
+A new parser adds its `check` to `__fuzz` in `lib.rs`, which exists only in tests and under `cfg(fuzzing)`, with a fuzz target and seeds. An input a run finds is in `crates/euripos/fuzz/artifacts`: file it, and add it as a seed or a unit test with the fix. A parser of a format only one platform has lives outside that platform's module where it needs nothing of the platform, as `platform/proxy_list.rs` does, so that it is tested on every one.
 
 ## API style
 

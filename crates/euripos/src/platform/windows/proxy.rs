@@ -4,7 +4,6 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -31,6 +30,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{BOOL, HRESULT, HSTRING, PCWSTR, PWSTR, w};
 
+use super::super::proxy_list::{Hop, bypassed, for_scheme, hops};
 use super::{change, check};
 use crate::{NetworkId, ProxyConfig};
 
@@ -172,74 +172,6 @@ fn machine() -> windows::core::Result<User> {
         }
     } else {
         User::default()
-    })
-}
-
-/// The entry of a `WinHTTP` proxy list, entries separated by `;` or
-/// whitespace, that carries `http` requests, or `https` ones when `tls`:
-/// the first `scheme=` entry for that scheme, or else the first entry with
-/// no scheme, or else the `socks=` entry, which carries every scheme that
-/// has no proxy of its own. A list that names other schemes only (`ftp=`)
-/// has none.
-fn for_scheme(list: &str, tls: bool) -> Option<String> {
-    let scheme = if tls { "https" } else { "http" };
-    let entries = || {
-        list.split(|c: char| c == ';' || c.is_whitespace())
-            .filter(|entry| !entry.is_empty())
-    };
-    let named = |scheme: &str| {
-        entries().find(|entry| {
-            entry
-                .split_once('=')
-                .is_some_and(|(name, _)| name.eq_ignore_ascii_case(scheme))
-        })
-    };
-    named(scheme)
-        .or_else(|| entries().find(|entry| !entry.contains('=')))
-        .or_else(|| named("socks"))
-        .map(address)
-}
-
-/// The proxy that `entry` of a `WinHTTP` proxy list names, `host:port` or
-/// `scheme=host:port`. One named by `socks=` is given the `socks` scheme, so
-/// the proxy path can tell it from an `http` proxy.
-fn address(entry: &str) -> String {
-    match entry.split_once('=') {
-        Some((name, address)) if name.eq_ignore_ascii_case("socks") => {
-            let address = address.split_once("://").map_or(address, |(_, rest)| rest);
-            format!("socks://{address}")
-        }
-        Some((_, address)) => address.to_owned(),
-        None => entry.to_owned(),
-    }
-}
-
-/// Whether a `WinHTTP` bypass list, entries separated by `;` or whitespace,
-/// names `host` on `port`: an entry is a host pattern in which `*` matches
-/// any run of characters, optionally with a scheme before it and a port
-/// after it; `<local>` names every host without a dot. Loopback is bypassed
-/// unless the list holds `<-loopback>`, as in Windows' own stack.
-fn bypassed(list: &str, host: &str, port: u16) -> bool {
-    let entries = || {
-        list.split(|c: char| c == ';' || c.is_whitespace())
-            .filter(|entry| !entry.is_empty())
-    };
-    let address = host.parse::<IpAddr>().ok();
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || address.is_some_and(|address| address.is_loopback());
-    if loopback && !entries().any(|entry| entry.eq_ignore_ascii_case("<-loopback>")) {
-        return true;
-    }
-    let authority = crate::proxy::Hop::authority(host, port);
-    entries().any(|entry| {
-        if entry.eq_ignore_ascii_case("<local>") {
-            return address.is_none() && !host.contains('.');
-        }
-        let pattern = entry.split_once("://").map_or(entry, |(_, rest)| rest);
-        let pattern = pattern.strip_suffix('/').unwrap_or(pattern);
-        crate::proxy::wildcard(pattern, host)
-            || crate::proxy::wildcard(pattern, &format!("[{host}]"))
-            || crate::proxy::wildcard(pattern, &authority)
     })
 }
 
@@ -400,15 +332,6 @@ fn resolver() -> Option<&'static Resolver> {
     RESOLVER
         .get_or_init(|| Session::open().ok().map(Resolver::new))
         .as_ref()
-}
-
-/// Where a request should go, one choice of a PAC script's ordered list.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Hop {
-    /// Straight to the origin.
-    Direct,
-    /// Through the proxy at this `host:port`.
-    Proxy(String),
 }
 
 /// How the proxy for a URL is found automatically: WPAD discovery, a PAC
@@ -738,21 +661,6 @@ fn failure(code: HRESULT) -> Failure {
     }
 }
 
-/// The hops in a `WinHTTP` proxy list: entries separated by `;` or
-/// whitespace, each a proxy ([`address`]) or `DIRECT`.
-fn hops(list: &str) -> Vec<Hop> {
-    list.split(|c: char| c == ';' || c.is_whitespace())
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| {
-            if entry.eq_ignore_ascii_case("DIRECT") {
-                Hop::Direct
-            } else {
-                Hop::Proxy(address(entry))
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
@@ -775,7 +683,7 @@ mod tests {
 
     use super::{
         Auto, FAILED_FOR, Failure, Hop, Lookup, Memory, PAC_WAIT, Resolver, Session, Source, User,
-        Watch, bypassed, config, current, failure, for_scheme, from_settings, hops, routes,
+        Watch, config, current, failure, from_settings, hops, routes,
     };
     use crate::{NetworkId, ProxyConfig};
 
@@ -822,25 +730,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_fixed_proxy_is_the_entry_for_the_scheme_or_for_every_scheme() {
-        let for_scheme = |list, tls| for_scheme(list, tls).unwrap_or_default();
-        assert_eq!(for_scheme("proxy:3128", false), "proxy:3128");
-        assert_eq!(for_scheme("proxy:3128", true), "proxy:3128");
-        let list = "ftp=f:21; http=http://plain:80 https=secure:443;every:8080";
-        assert_eq!(for_scheme(list, false), "http://plain:80");
-        assert_eq!(for_scheme(list, true), "secure:443");
-        assert_eq!(for_scheme("HTTP=plain:80;every:8080", true), "every:8080");
-        // A SOCKS proxy carries only what no other entry does.
-        let list = "socks=s:1080;http=plain:80";
-        assert_eq!(for_scheme(list, false), "plain:80");
-        assert_eq!(for_scheme(list, true), "socks://s:1080");
-        assert_eq!(for_scheme("socks=s:1080;every:8080", true), "every:8080");
-        assert_eq!(for_scheme("SOCKS=http://s:1080", true), "socks://s:1080");
-        assert_eq!(for_scheme("ftp=f:21", true), "");
-        assert_eq!(for_scheme(" ; ", false), "");
-    }
-
     // A user who sets only a SOCKS proxy must not have traffic sent around
     // it.
     #[test]
@@ -859,26 +748,6 @@ mod tests {
         // Nor where a script names nothing else.
         let error = routes("example.com", &hops("socks=127.0.0.1:1080")).expect_err("SOCKS");
         assert_eq!(error.kind(), crate::ErrorKind::Connect);
-    }
-
-    #[test]
-    fn the_bypass_list_names_patterns_local_names_and_loopback() {
-        let list = "*.internal.example; 10.*  <local>;http://exact.example;*:8443";
-        assert!(bypassed(list, "api.internal.example", 443));
-        assert!(bypassed(list, "API.Internal.Example", 443));
-        assert!(!bypassed(list, "internal.example", 443));
-        assert!(bypassed(list, "10.1.2.3", 80));
-        assert!(bypassed(list, "intranet", 80));
-        assert!(!bypassed(list, "example.com", 80));
-        assert!(bypassed(list, "exact.example", 80));
-        assert!(bypassed(list, "example.com", 8443));
-        // Loopback, unless the list takes it back.
-        assert!(bypassed("", "localhost", 80));
-        assert!(bypassed("", "127.0.0.1", 80));
-        assert!(bypassed("", "::1", 80));
-        assert!(!bypassed("<-loopback>", "127.0.0.1", 80));
-        assert!(!bypassed("<local>;<-loopback>", "::1", 80));
-        assert!(bypassed("[2001:db8::1]", "2001:db8::1", 80));
     }
 
     #[test]
@@ -925,28 +794,6 @@ mod tests {
         if current().is_ok_and(|settings| settings.auto().is_none()) {
             assert_eq!(routes(false, "127.0.0.1", 80).expect("direct"), [None]);
         }
-    }
-
-    #[test]
-    fn proxy_lists_parse_in_order() {
-        assert_eq!(hops("proxy:3128"), [Hop::Proxy("proxy:3128".into())]);
-        assert_eq!(
-            hops("a:1; b:2 DIRECT"),
-            [
-                Hop::Proxy("a:1".into()),
-                Hop::Proxy("b:2".into()),
-                Hop::Direct
-            ]
-        );
-        assert_eq!(
-            hops("http=a:80;https=b:443"),
-            [Hop::Proxy("a:80".into()), Hop::Proxy("b:443".into())]
-        );
-        assert_eq!(
-            hops("socks=s:1080 DIRECT"),
-            [Hop::Proxy("socks://s:1080".into()), Hop::Direct]
-        );
-        assert_eq!(hops(" ; "), []);
     }
 
     // A hosted runner's settings, whatever they are, read as a known

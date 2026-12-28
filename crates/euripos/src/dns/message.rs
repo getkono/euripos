@@ -137,10 +137,54 @@ fn skip_name(message: &[u8], mut at: usize) -> Option<usize> {
     }
 }
 
+/// Checks what must hold for any `message`: it is read without a panic, and
+/// no more is taken from it than it holds.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check(message: &[u8]) {
+    if let Some(Answer::Records(records)) = answer(message) {
+        assert_ne!(records.len(), 0);
+        // A record is at least a one-byte name and ten bytes before its RDATA.
+        let taken: usize = records.iter().map(|record| 11 + record.rdata.len()).sum();
+        assert!(12 + taken <= message.len(), "read past the message");
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CLASS_IN, TYPE_CNAME, TYPE_HTTPS, TYPE_SOA, answer};
+    use super::{CLASS_IN, TYPE_CNAME, TYPE_HTTPS, TYPE_SOA, answer, check};
     use crate::dns::{Answer, Record};
+    use crate::property::{bytes, config};
+    use proptest::collection::vec;
+    use proptest::prelude::{any, prop_assert_eq, proptest};
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn any_message_is_read_within_its_bounds(
+            message in bytes(&response(
+                0,
+                &[(TYPE_CNAME, 60, b"\x03cdn\xc0\x0c"), (TYPE_HTTPS, 300, b"\x00\x01\x00")],
+                &[(TYPE_SOA, 3600, &soa(120))],
+            )),
+        ) {
+            check(&message);
+        }
+
+        #[test]
+        fn every_record_of_a_response_is_read(
+            records in vec((vec(any::<u8>(), 0..64), any::<u32>()), 1..8),
+            cname_ttl in any::<u32>(),
+        ) {
+            let mut answers = vec![(TYPE_CNAME, cname_ttl, &b"\xc0\x0c"[..])];
+            answers.extend(records.iter().map(|(rdata, ttl)| (TYPE_HTTPS, *ttl, &rdata[..])));
+            let expected = records
+                .iter()
+                .map(|(rdata, ttl)| Record { rdata: rdata.clone(), ttl: cname_ttl.min(*ttl) })
+                .collect();
+            prop_assert_eq!(answer(&response(0, &answers, &[])), Some(Answer::Records(expected)));
+        }
+    }
 
     /// A response to a query for `example.com`'s HTTPS records, with
     /// `answers` and `authorities` as `(type, ttl, rdata)` records whose

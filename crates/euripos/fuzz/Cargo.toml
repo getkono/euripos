@@ -1,0 +1,78 @@
+# The fuzz targets of the parsers of untrusted input; see CONTRIBUTING.md,
+# "Fuzzing". `mise run fuzz` runs them with the versions of the workspace's
+# Cargo.lock.
+[package]
+name = "euripos-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own: `cargo fuzz` needs a nightly toolchain, which the
+# workspace's builds, MSRV and dependency checks do not.
+[workspace]
+
+[dependencies]
+euripos = { path = "..", default-features = false, features = ["zstd"] }
+libfuzzer-sys = "=0.4.13"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[[bin]]
+name = "dns_message"
+path = "fuzz_targets/dns_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "https_rr"
+path = "fuzz_targets/https_rr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "location"
+path = "fuzz_targets/location.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "netlink"
+path = "fuzz_targets/netlink.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy"
+path = "fuzz_targets/proxy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_list"
+path = "fuzz_targets/proxy_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "set_cookie"
+path = "fuzz_targets/set_cookie.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zstd"
+path = "fuzz_targets/zstd.rs"
+test = false
+doc = false
+bench = false
