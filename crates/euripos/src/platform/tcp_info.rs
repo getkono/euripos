@@ -4,6 +4,7 @@
 use std::ffi::c_int;
 use std::mem::offset_of;
 use std::os::fd::AsRawFd as _;
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
@@ -32,11 +33,11 @@ const _: () = assert!(offset_of!(TcpInfo, rtt) == 68 && offset_of!(TcpInfo, byte
 ///
 /// `None` before the kernel has measured one, and for a peer on this host,
 /// such as a local proxy: the time to it says nothing about the network.
-pub(crate) fn round_trip_time(stream: &TcpStream) -> Option<RoundTrip> {
-    if stream.peer_addr().ok()?.ip().to_canonical().is_loopback() {
-        return None;
-    }
-    read(stream)
+pub(crate) fn round_trip_time(stream: &mut TcpStream) -> Poll<Option<RoundTrip>> {
+    let remote = stream
+        .peer_addr()
+        .is_ok_and(|peer| !peer.ip().to_canonical().is_loopback());
+    Poll::Ready(if remote { read(stream) } else { None })
 }
 
 fn read(stream: &TcpStream) -> Option<RoundTrip> {
@@ -64,6 +65,8 @@ fn read(stream: &TcpStream) -> Option<RoundTrip> {
 
 #[cfg(test)]
 mod tests {
+    use std::task::Poll;
+
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::{read, round_trip_time};
@@ -76,10 +79,10 @@ mod tests {
                 continue;
             };
             let address = listener.local_addr().expect("an address");
-            let stream = tokio::net::TcpStream::connect(address)
+            let mut stream = tokio::net::TcpStream::connect(address)
                 .await
                 .expect("connect");
-            assert_eq!(round_trip_time(&stream), None);
+            assert_eq!(round_trip_time(&mut stream), Poll::Ready(None));
         }
     }
 

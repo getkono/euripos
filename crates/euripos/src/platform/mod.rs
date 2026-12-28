@@ -4,6 +4,13 @@
 //! the rest of the crate branches on the capabilities reported here.
 
 use std::sync::Arc;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+use std::task::Poll;
 
 use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::CryptoProvider;
@@ -34,7 +41,7 @@ pub(crate) use android::{
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) use apple::{
-    Stream, connect, connection_path, network_source, proxy_routes, query_https,
+    Stream, connect, connection_path, network_source, proxy_routes, query_https, round_trip_time,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{network_source, proxy_routes, query_https};
@@ -173,15 +180,24 @@ pub(crate) struct RoundTrip {
     /// How many sent bytes the peer had acknowledged. Only an acknowledgement
     /// of sent bytes measures a round trip, so while this stays the same
     /// `time` is the same measurement. Always the same where the system does
-    /// not report it.
+    /// not report it. Network.framework reports no acknowledgement: there it
+    /// counts the reports that show a new measurement instead.
     pub(crate) acked: u64,
 }
 
 /// The system's round-trip time to the peer of `stream`, where the platform
-/// has one to read (docs/design/estimator.md). `TODO(#103)`: Apple's.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub(crate) fn round_trip_time(_stream: &Stream) -> Option<RoundTrip> {
-    None
+/// has one to read (docs/design/estimator.md).
+///
+/// It is pending while the system collects the time, which only Apple's does.
+/// The stream then wakes the task that waits to read it, which asks again.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+pub(crate) fn round_trip_time(_stream: &mut Stream) -> Poll<Option<RoundTrip>> {
+    Poll::Ready(None)
 }
 
 /// What the platform says of the path one connection was made on

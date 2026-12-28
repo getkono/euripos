@@ -8,16 +8,19 @@
 use std::ffi::{CString, c_void};
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
+use std::time::Duration;
 
 use block2::RcBlock;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
 
+use super::path::endpoint_address;
 use super::{NwError, Owned, ffi, queue};
-use crate::platform::{ConnectionPath, PathState};
+use crate::platform::{ConnectionPath, PathState, RoundTrip};
 use crate::{Error, ErrorKind};
 
 /// The most one receive asks for.
@@ -35,12 +38,32 @@ const SEND_WINDOW: usize = 256 * 1024;
 /// better network, or failed) fails as [`ErrorKind::Connect`] with the
 /// reason it gave. Dropping the future cancels the connection.
 pub(crate) async fn connect(host: &str, port: u16) -> Result<Stream, Error> {
-    let stream =
+    let mut stream =
         Stream::open(host, port).map_err(|error| Error::with_source(ErrorKind::Connect, error))?;
     poll_fn(|cx| stream.poll_ready(cx))
         .await
         .map_err(|error| Error::with_source(ErrorKind::Connect, error))?;
+    stream.transfers.report = stream.new_report();
     Ok(stream)
+}
+
+/// Network.framework's smoothed round-trip time to the peer of `stream`, in
+/// whole milliseconds (docs/design/estimator.md).
+///
+/// It is collected on the queue every connection shares: this is pending until
+/// then, and the stream wakes its reader. `None` before Network.framework has
+/// measured one or while it is below a millisecond, and for a peer on this
+/// host, such as a local proxy: the time to it says nothing about the network.
+pub(crate) fn round_trip_time(stream: &mut Stream) -> Poll<Option<RoundTrip>> {
+    if !stream.transfers.collecting
+        && stream
+            .peer()
+            .is_none_or(|peer| peer.to_canonical().is_loopback())
+    {
+        return Poll::Ready(None);
+    }
+    let transfer = ready!(stream.poll_transfer());
+    Poll::Ready(transfer.and_then(|transfer| stream.transfers.take(transfer)))
 }
 
 /// What Network.framework says of the path `stream` was made on from here on:
@@ -62,6 +85,83 @@ pub(crate) struct Stream {
     on_received: ReceiveBlock,
     /// The received bytes being read.
     reading: Option<Mapped>,
+    transfers: Transfers,
+}
+
+/// What a connection's data transfer reports have said so far.
+#[derive(Default)]
+struct Transfers {
+    /// Covers what was transferred since the last one was collected. `None`
+    /// where Network.framework made none.
+    report: Option<Owned>,
+    /// One is being collected, and leaves its values in [`State::transfer`].
+    collecting: bool,
+    /// The last round-trip time reported.
+    rtt: Duration,
+    /// How many reports showed a new measurement of it.
+    measured: u64,
+}
+
+/// The values of one collected report.
+#[derive(Debug, Clone, Copy)]
+struct Transfer {
+    /// The transport's smoothed round-trip time, zero where there is none.
+    rtt: Duration,
+    /// Transport bytes sent while the report ran.
+    sent: u64,
+}
+
+impl Transfer {
+    /// The values of `report`.
+    ///
+    /// # Safety
+    ///
+    /// `report` is a live `nw_data_transfer_report_t`.
+    unsafe fn of(report: ffi::nw_data_transfer_report_t) -> Self {
+        /// The only path of a connection without Multipath TCP.
+        const PATH: u32 = 0;
+        // SAFETY: the report is live, and the path is read only where the
+        // report has it.
+        let (rtt, sent) = unsafe {
+            if ffi::nw_data_transfer_report_get_path_count(report) == 0 {
+                (0, 0)
+            } else {
+                (
+                    ffi::nw_data_transfer_report_get_transport_smoothed_rtt_milliseconds(
+                        report, PATH,
+                    ),
+                    ffi::nw_data_transfer_report_get_sent_transport_byte_count(report, PATH),
+                )
+            }
+        };
+        Self {
+            rtt: Duration::from_millis(rtt),
+            sent,
+        }
+    }
+}
+
+impl Transfers {
+    /// Takes in a report's values.
+    ///
+    /// Only an acknowledgement of sent bytes measures a round trip, and no
+    /// report tells of one. So a report during which none were sent repeats
+    /// the measurement before it, unless its time is another one: what was
+    /// sent before it can be acknowledged during it.
+    fn take(&mut self, transfer: Transfer) -> Option<RoundTrip> {
+        let known = !transfer.rtt.is_zero();
+        if transfer.sent > 0 || known && transfer.rtt != self.rtt {
+            self.measured += 1;
+        }
+        if !known {
+            return None;
+        }
+        self.rtt = transfer.rtt;
+        Some(RoundTrip {
+            time: transfer.rtt,
+            acked: self.measured,
+        })
+    }
 }
 
 /// The completion of a receive, made once and used for each of the
@@ -98,6 +198,8 @@ struct State {
     eof: bool,
     read_error: Option<NwError>,
     read_waker: Option<Waker>,
+    /// What the last collected report said, until it is taken.
+    transfer: Option<Transfer>,
 
     /// Bytes handed to Network.framework whose send has not completed.
     unsent: usize,
@@ -196,6 +298,7 @@ impl Stream {
             shared,
             on_received,
             reading: None,
+            transfers: Transfers::default(),
         })
     }
 
@@ -207,6 +310,56 @@ impl Stream {
         }
         state.ready_waker = Some(cx.waker().clone());
         Poll::Pending
+    }
+
+    /// The address the connection sends to. `None` once it is over.
+    fn peer(&self) -> Option<IpAddr> {
+        // SAFETY: the connection is live, and each copied object is owned here
+        // and live for the call it is given to.
+        unsafe {
+            let path = Owned::new(ffi::nw_connection_copy_current_path(self.connection.0))?;
+            let peer = Owned::new(ffi::nw_path_copy_effective_remote_endpoint(path.0))?;
+            endpoint_address(peer.0)
+        }
+    }
+
+    /// A report of what the connection transfers from now on.
+    fn new_report(&self) -> Option<Owned> {
+        // SAFETY: the connection is live; the report returned is owned here.
+        Owned::new(unsafe { ffi::nw_connection_create_new_data_transfer_report(self.connection.0) })
+    }
+
+    /// Collects the report that is running and starts the next one. Ready once
+    /// the values are in, for which the task that waits to read is woken.
+    fn poll_transfer(&mut self) -> Poll<Option<Transfer>> {
+        if !self.transfers.collecting {
+            let next = self.new_report();
+            let Some(report) = std::mem::replace(&mut self.transfers.report, next) else {
+                return Poll::Ready(None);
+            };
+            let shared = self.shared.clone();
+            let collected = RcBlock::new(move |report: ffi::nw_data_transfer_report_t| {
+                // SAFETY: the report is live for the call.
+                let transfer = unsafe { Transfer::of(report) };
+                let mut state = shared.lock();
+                state.transfer = Some(transfer);
+                // The waker stays: a receive may be outstanding.
+                if let Some(waker) = &state.read_waker {
+                    waker.wake_by_ref();
+                }
+            });
+            // SAFETY: the report is live, and Network.framework keeps it until
+            // it is collected; the block is copied by the call and called
+            // once, also where the connection ends first; the queue lives as
+            // long as the process.
+            unsafe { ffi::nw_data_transfer_report_collect(report.0, queue(), &collected) };
+            self.transfers.collecting = true;
+        }
+        let Some(transfer) = self.shared.lock().transfer.take() else {
+            return Poll::Pending;
+        };
+        self.transfers.collecting = false;
+        Poll::Ready(Some(transfer))
     }
 
     /// Ask for the next bytes the peer sends.
@@ -580,8 +733,8 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        ConnectionPath, SEND_WINDOW, Shared, Stream, connect, connection_path, ffi, on_better_path,
-        on_state, on_viability,
+        ConnectionPath, SEND_WINDOW, Shared, Stream, Transfer, Transfers, connect, connection_path,
+        ffi, on_better_path, on_state, on_viability, round_trip_time,
     };
     use crate::ErrorKind;
 
@@ -749,6 +902,112 @@ mod tests {
         .await
         .unwrap();
         assert!(!path.is_left(), "{path:?}");
+    }
+
+    /// Collects the values of the running report as a reader with nothing to
+    /// read does: only the report wakes it.
+    async fn collected(stream: &mut Stream) -> Transfer {
+        let transfer = poll_fn(|cx| {
+            let mut byte = [0; 1];
+            let read = Pin::new(&mut *stream).poll_read(cx, &mut ReadBuf::new(&mut byte));
+            assert!(read.is_pending(), "the peer sent nothing");
+            stream.poll_transfer()
+        });
+        tokio::time::timeout(BOUND, transfer)
+            .await
+            .expect("the report wakes the reader")
+            .expect("a report was running")
+    }
+
+    // Loopback's round-trip time is below the millisecond the reports count
+    // in, so its value is only bounded.
+    #[tokio::test]
+    async fn each_report_covers_what_was_sent_since_the_one_before() {
+        let (mut stream, mut peer) = connected().await;
+        let mut buffer = [0; 5];
+        for _ in 0..2 {
+            stream.write_all(b"hello").await.unwrap();
+            peer.read_exact(&mut buffer).await.unwrap();
+            peer.write_all(b"hello").await.unwrap();
+            stream.read_exact(&mut buffer).await.unwrap();
+            let sent = collected(&mut stream).await;
+            assert!(sent.sent >= 5, "{sent:?}");
+            assert!(sent.rtt < BOUND, "{sent:?}");
+            let idle = collected(&mut stream).await;
+            assert_eq!(idle.sent, 0, "{idle:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_on_this_host_has_no_round_trip_time() {
+        let (mut stream, _peer) = connected().await;
+        assert_eq!(stream.peer(), Some(std::net::Ipv4Addr::LOCALHOST.into()));
+        assert_eq!(round_trip_time(&mut stream), Poll::Ready(None));
+        assert!(!stream.transfers.collecting);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stream_whose_report_is_being_collected_releases_it() {
+        let (mut stream, _peer) = connected().await;
+        let shared = Arc::downgrade(&stream.shared);
+        let _ = stream.poll_transfer();
+        drop(stream);
+        released(shared).await;
+    }
+
+    #[test]
+    fn only_a_report_with_bytes_sent_or_another_time_is_a_new_measurement() {
+        let mut transfers = Transfers::default();
+        let mut take = |rtt, sent| {
+            let rtt = Duration::from_millis(rtt);
+            let taken = transfers.take(Transfer { rtt, sent })?;
+            assert_eq!(taken.time, rtt);
+            Some(taken.acked)
+        };
+        assert_eq!(take(0, 0), None, "nothing is measured yet");
+        let first = take(40, 0).expect("the handshake's");
+        assert_eq!(take(40, 0), Some(first), "nothing was sent");
+        let second = take(40, 9).expect("a time");
+        assert_ne!(second, first, "the same time, measured again");
+        let third = take(41, 0).expect("a time");
+        assert_ne!(third, second, "acknowledged during the report");
+        // Below a millisecond there is no time to give.
+        assert_eq!(take(0, 9), None);
+        assert_ne!(take(41, 0), Some(third), "measured in between");
+    }
+
+    /// For a person at a Mac (docs/design/estimator.md, "Validated by"):
+    /// prints what the reports say of a connection to a server far away, next
+    /// to which `ping` can be read.
+    #[tokio::test]
+    #[ignore = "needs a real network, and a person who compares it with ping"]
+    async fn a_connection_over_a_real_network_has_a_round_trip_time() {
+        const REQUEST: &[u8] = b"HEAD / HTTP/1.1\r\nhost: example.com\r\n\r\n";
+        let mut stream = connect("example.com", 80).await.unwrap();
+        println!("connected to {:?}", stream.peer().unwrap());
+        for _ in 0..5 {
+            stream.write_all(REQUEST).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let start = std::time::Instant::now();
+            let answered = collected(&mut stream).await;
+            println!("answered: {answered:?}, collected in {:?}", start.elapsed());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let idle = collected(&mut stream).await;
+            println!("a second later: {idle:?}");
+            assert!(!answered.rtt.is_zero() && answered.sent > 0);
+            assert_eq!(idle.sent, 0);
+        }
+        let taken = poll_fn(|cx| {
+            let mut byte = [0; 1];
+            let _ = Pin::new(&mut stream).poll_read(cx, &mut ReadBuf::new(&mut byte));
+            round_trip_time(&mut stream)
+        })
+        .await;
+        println!("the estimator is given {taken:?}");
+        assert!(taken.is_some());
     }
 
     /// For a person at a Mac with two networks (docs/design/network-context.md,
