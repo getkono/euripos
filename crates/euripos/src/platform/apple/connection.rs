@@ -580,8 +580,8 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        SEND_WINDOW, Shared, Stream, connect, connection_path, ffi, on_better_path, on_state,
-        on_viability,
+        ConnectionPath, SEND_WINDOW, Shared, Stream, connect, connection_path, ffi, on_better_path,
+        on_state, on_viability,
     };
     use crate::ErrorKind;
 
@@ -751,23 +751,44 @@ mod tests {
         assert!(!path.is_left(), "{path:?}");
     }
 
+    /// For a person at a Mac with two networks (docs/design/network-context.md,
+    /// "Connections whose own path changes"): prints what the system says of
+    /// one connection for a minute.
+    #[tokio::test]
+    #[ignore = "needs a person who changes the Mac's network while it runs"]
+    async fn a_change_of_network_is_reported_on_a_connection() {
+        let stream = connect("example.com", 443).await.unwrap();
+        let path = connection_path(&stream).unwrap();
+        let mut now = stream.shared.path.subscribe();
+        let start = tokio::time::Instant::now();
+        println!("connected; change the network now: {:?}", *now.borrow());
+        let _ = tokio::time::timeout(Duration::from_secs(60), async {
+            while now.changed().await.is_ok() {
+                println!("{:?}: {:?}", start.elapsed(), *now.borrow());
+            }
+        })
+        .await;
+        assert!(path.is_left(), "nothing was reported");
+    }
+
     // No hosted Mac can lose a connection's path, so the handlers' part is
     // called here as Network.framework would call it.
-    #[tokio::test]
-    async fn a_lost_or_a_better_path_is_reported_once_the_connection_is_ready() {
-        let (stream, _peer) = connected().await;
-        let path = || connection_path(&stream).unwrap();
-        let (lost, better) = (path(), path());
-        on_better_path(&stream.shared, false);
-        assert!(!better.is_left());
-        on_better_path(&stream.shared, true);
-        assert!(better.is_left() && better.is_viable());
-        let lost = lost.in_use();
-        assert!(!lost.is_left(), "it was put to use after that");
-        on_viability(&stream.shared, false);
-        assert!(lost.is_left() && !lost.is_viable());
-        on_viability(&stream.shared, true);
-        assert!(lost.is_left() && lost.is_viable());
+    #[test]
+    fn a_lost_or_a_better_path_is_reported_once_the_connection_is_ready() {
+        let shared = Shared::default();
+        on_state(&shared, ffi::NW_CONNECTION_STATE_READY, None);
+        on_viability(&shared, true);
+        let path = ConnectionPath::new(shared.path.subscribe());
+        on_better_path(&shared, false);
+        assert!(!path.is_left());
+        on_better_path(&shared, true);
+        assert!(path.is_left() && path.is_viable());
+        let path = path.in_use();
+        assert!(!path.is_left(), "it was put to use after that");
+        on_viability(&shared, false);
+        assert!(path.is_left() && !path.is_viable());
+        on_viability(&shared, true);
+        assert!(path.is_left() && path.is_viable());
     }
 
     #[test]
