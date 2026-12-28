@@ -254,18 +254,23 @@ fn remove_dot_segments(path: &str) -> String {
     output
 }
 
+/// The request's URI and the `Location` that an input of [`check`] holds, or
+/// `None` for one that `check` skips.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check_input(input: &[u8]) -> Option<(Uri, HeaderValue)> {
+    let mut lines = input.splitn(2, |&byte| byte == b'\n');
+    let base = Uri::try_from(lines.next()?).ok()?;
+    let location = HeaderValue::from_bytes(lines.next()?).ok()?;
+    Some((base, location))
+}
+
 /// Checks what must hold for any `Location`, `input` being the URI of the
 /// request, a line feed and the header's value: it is resolved without a
 /// panic, to an `http` or `https` URI on the origin of the request or on one
 /// that the header names after `//`.
 #[cfg(any(test, fuzzing))]
 pub(crate) fn check(input: &[u8]) {
-    let mut lines = input.splitn(2, |&byte| byte == b'\n');
-    let base = lines.next().and_then(|line| Uri::try_from(line).ok());
-    let location = lines
-        .next()
-        .and_then(|line| HeaderValue::from_bytes(line).ok());
-    let (Some(base), Some(location)) = (base, location) else {
+    let Some((base, location)) = check_input(input) else {
         return;
     };
     let Some(redirect) = follow(StatusCode::FOUND, Some(&location), &Method::GET, &base) else {

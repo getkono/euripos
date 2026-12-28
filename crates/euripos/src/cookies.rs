@@ -421,20 +421,28 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
+/// The request's URI, its host and the headers that an input of [`check`]
+/// holds, or `None` for one that `check` skips.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check_input(input: &[u8]) -> Option<(Uri, String, Vec<HeaderValue>)> {
+    let mut lines = input.split(|&byte| byte == b'\n');
+    let uri = Uri::try_from(lines.next()?).ok()?;
+    let host = host(&uri)?;
+    let headers = lines
+        .filter_map(|line| HeaderValue::from_bytes(line).ok())
+        .collect();
+    Some((uri, host, headers))
+}
+
 /// Checks what must hold for any `Set-Cookie` headers, `input` being the URI
 /// of the request and then the value of each header, one a line: they are
 /// parsed without a panic, the store stays within its limits, and no cookie
 /// is for a host that could not have set it.
 #[cfg(any(test, fuzzing))]
 pub(crate) fn check(input: &[u8]) {
-    let mut lines = input.split(|&byte| byte == b'\n');
-    let uri = lines.next().and_then(|line| Uri::try_from(line).ok());
-    let Some((uri, host)) = uri.and_then(|uri| host(&uri).map(|host| (uri, host))) else {
+    let Some((uri, host, headers)) = check_input(input) else {
         return;
     };
-    let headers: Vec<HeaderValue> = lines
-        .filter_map(|line| HeaderValue::from_bytes(line).ok())
-        .collect();
     let now = UNIX_EPOCH + Duration::from_hours(500_000);
     let jar = Jar::default();
     jar.store_at(&uri, &headers, now);

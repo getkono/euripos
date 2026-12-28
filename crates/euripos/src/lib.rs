@@ -139,7 +139,17 @@ pub mod __fuzz {
                 let files = std::fs::read_dir(seeds.join(target)).expect(target);
                 let mut count = 0;
                 for file in files {
-                    check(&std::fs::read(file.expect("an entry").path()).expect("a seed"));
+                    let path = file.expect("an entry").path();
+                    let seed = std::fs::read(&path).expect("a seed");
+                    // These two skip an input whose first line is no URI,
+                    // as when a checkout converts the line ends.
+                    let read = match target {
+                        "location" => crate::redirect::check_input(&seed).is_some(),
+                        "set_cookie" => crate::cookies::check_input(&seed).is_some(),
+                        _ => true,
+                    };
+                    assert!(read, "{target} skips {}", path.display());
+                    check(&seed);
                     count += 1;
                 }
                 assert!(count > 0, "{target} has no seed");
