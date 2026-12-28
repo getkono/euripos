@@ -15,6 +15,7 @@ use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified},
     pki_types::{ServerName, UnixTime},
 };
+use tokio::sync::watch;
 
 #[cfg(target_os = "android")]
 mod android;
@@ -32,7 +33,9 @@ pub(crate) use android::{
     bind_to_network, network_source, platform_verifier, proxy_routes, query_https, server_verifier,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub(crate) use apple::{Stream, connect, network_source, proxy_routes, query_https};
+pub(crate) use apple::{
+    Stream, connect, connection_path, network_source, proxy_routes, query_https,
+};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{network_source, proxy_routes, query_https};
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -178,6 +181,113 @@ pub(crate) struct RoundTrip {
 /// has one to read (docs/design/estimator.md). `TODO(#103)`: Apple's.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(crate) fn round_trip_time(_stream: &Stream) -> Option<RoundTrip> {
+    None
+}
+
+/// What the platform says of the path one connection was made on
+/// (docs/design/network-context.md, "Connections whose own path changes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PathState {
+    /// Whether the connection can send and receive now.
+    viable: bool,
+    /// How many times it stopped being viable, or a better path than its own
+    /// appeared.
+    departures: u64,
+}
+
+impl Default for PathState {
+    fn default() -> Self {
+        Self {
+            viable: true,
+            departures: 0,
+        }
+    }
+}
+
+#[cfg_attr(
+    not(any(test, target_os = "macos", target_os = "ios")),
+    expect(dead_code, reason = "only Network.framework reports a path's changes")
+)]
+impl PathState {
+    /// The connection can send and receive, or no longer can.
+    pub(crate) fn set_viable(&mut self, viable: bool) {
+        if self.viable && !viable {
+            self.departures += 1;
+        }
+        self.viable = viable;
+    }
+
+    /// A new connection would take a better path than this one's.
+    pub(crate) fn better_path(&mut self) {
+        self.departures += 1;
+    }
+}
+
+/// The path of one connection, followed as the platform reports on it.
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectionPath {
+    now: watch::Receiver<PathState>,
+    /// The departures the connection was put to use after.
+    known: u64,
+}
+
+impl ConnectionPath {
+    #[cfg_attr(
+        not(any(test, target_os = "macos", target_os = "ios")),
+        expect(dead_code, reason = "only Network.framework reports a path's changes")
+    )]
+    pub(crate) fn new(now: watch::Receiver<PathState>) -> Self {
+        Self { now, known: 0 }.in_use()
+    }
+
+    /// The path of a connection put to use now. What was reported while it
+    /// was being made does not count: a better path it did not take then, the
+    /// next connection would not take either. But one that is not viable now
+    /// is left, and stays so once it is viable again.
+    pub(crate) fn in_use(mut self) -> Self {
+        let now = *self.now.borrow();
+        // One that is not viable departed at least once, to become so.
+        self.known = now.departures - u64::from(!now.viable);
+        self
+    }
+
+    /// Whether the connection can send and receive now.
+    pub(crate) fn is_viable(&self) -> bool {
+        self.now.borrow().viable
+    }
+
+    /// Whether later requests should use another connection: this one stopped
+    /// being viable, if only for a while, or has a better path beside it.
+    pub(crate) fn is_left(&self) -> bool {
+        let now = self.now.borrow();
+        !now.viable || now.departures != self.known
+    }
+
+    /// Resolves once [`is_left`](Self::is_left) holds.
+    pub(crate) async fn left(mut self) {
+        let known = self.known;
+        self.reaches(|now| !now.viable || now.departures != known)
+            .await;
+    }
+
+    /// Resolves once the connection is viable, or once it is not.
+    pub(crate) async fn viable(mut self, viable: bool) {
+        self.reaches(|now| now.viable == viable).await;
+    }
+
+    async fn reaches(&mut self, state: impl FnMut(&PathState) -> bool) {
+        if self.now.wait_for(state).await.is_err() {
+            // The connection is gone: nothing more will be said of it.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// The path of the connection `stream` is, where the platform reports on
+/// each connection's. The others tell the pool only of the network
+/// ([`network_source`]).
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub(crate) fn connection_path(_stream: &Stream) -> Option<ConnectionPath> {
     None
 }
 
