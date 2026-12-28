@@ -217,6 +217,27 @@ mod tests {
         next_request(&server, &client, path).await
     }
 
+    /// What each connection carried that the first description in `detail`
+    /// names, in order. Without their numbers and total, because a connection
+    /// from outside the test changes both.
+    fn described(detail: &str) -> Vec<&str> {
+        let (_, connections) = detail
+            .split_once("connections accepted: ")
+            .expect("a description");
+        let (_, each) = connections.split_once('(').expect("a list");
+        let (each, _) = each.split_once(')').expect("its end");
+        each.split(", ")
+            .map(|connection| connection.split_once(": ").expect("a number").1)
+            .collect()
+    }
+
+    /// As [`described`], without the connections that carried no request.
+    fn carrying(detail: &str) -> Vec<&str> {
+        let mut each = described(detail);
+        each.retain(|carried| *carried != "no request");
+        each
+    }
+
     #[tokio::test]
     async fn a_connection_that_carries_no_request_is_reported_and_fails_nothing() {
         for path in ["/then-close", "/then-reset"] {
@@ -230,11 +251,31 @@ mod tests {
             })
             .await;
             let passed = format!("{:?}", verdict.expect("the request moves"));
-            let connections = format!(
-                "connections accepted: 4 (1: no request, 2: /ok /ok {path}, 3: no request, 4: /ok)"
-            );
-            assert!(passed.contains(&connections), "{passed}");
+            let before = format!("/ok /ok {path}");
+            assert_eq!(carrying(&passed), [before.as_str(), "/ok"], "{passed}");
+            // The two of this test, at least.
+            assert!(described(&passed).len() >= 4, "{passed}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_failure_on_the_new_connection_ends_the_check() {
+        // `repeated` allows for an end that arrives late, as the check does.
+        let verdict = repeated(async || {
+            let server = FaultServer::start().await?;
+            let client = ended_while_idle(&server, "/then-close").await?;
+            tokio::time::sleep(SETTLE).await;
+            next_request(&server, &client, "/reset").await
+        })
+        .await;
+        let Err(Stop::Failed(why)) = verdict else {
+            panic!("{verdict:?}");
+        };
+        assert!(
+            why.starts_with("the request after the idle connection ended: "),
+            "{why}"
+        );
+        assert_eq!(carrying(&why), ["/ok /ok /then-close", "/reset"], "{why}");
     }
 
     #[tokio::test]
@@ -250,7 +291,7 @@ mod tests {
             panic!("an answer on the connection used before passed for a new one");
         };
         assert!(why.contains("not answered on a new connection"), "{why}");
-        assert!(why.contains("1: /ok /ok"), "{why}");
+        assert_eq!(carrying(&why), ["/ok /ok"], "{why}");
     }
 
     #[tokio::test]
@@ -268,7 +309,7 @@ mod tests {
             panic!("two connections passed for a reused one");
         };
         assert!(why.contains("did not reuse its connection"), "{why}");
-        assert!(why.contains("accepted: 2 (1: /ok, 2: /ok /ok"), "{why}");
+        assert_eq!(carrying(&why), ["/ok", "/ok /ok /then-close"], "{why}");
     }
 
     #[test]
