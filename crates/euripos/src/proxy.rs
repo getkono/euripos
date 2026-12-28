@@ -357,8 +357,12 @@ pub(crate) fn check(input: &[u8]) {
         Ok(hop) => {
             assert_ne!(hop.host, "");
             assert!(hop.auth.as_ref().is_none_or(HeaderValue::is_sensitive));
-            let named = proxy_value(&Hop::authority(&hop.host, hop.port)).expect("a proxy");
-            assert_eq!(named, Hop { auth: None, ..hop });
+            // A name written in brackets has lost them, and with them the only
+            // place that `http` allows a `%` in a host.
+            if hop.host.contains(':') || !hop.host.contains('%') {
+                let named = proxy_value(&Hop::authority(&hop.host, hop.port)).expect("a proxy");
+                assert_eq!(named, Hop { auth: None, ..hop });
+            }
         }
         Err(error) => assert_eq!(error.kind(), ErrorKind::Connect),
     }
