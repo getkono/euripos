@@ -2206,7 +2206,7 @@ mod tests {
     use crate::monitor::Reading;
     use crate::platform::{ConnectionPath, PathState};
     use crate::timeout::Timeouts;
-    use crate::tls::Trust;
+    use crate::tls::{Roots, Settings, Trust};
     use crate::{Body, Error, ErrorKind, TimeoutKind};
     use http::{HeaderValue, Request, Uri, header};
     use std::future::{Ready, ready};
@@ -2977,7 +2977,12 @@ mod tests {
     async fn a_request_still_connecting_when_a_block_ends_starts_over() {
         // A build without `crypto-ring` takes the process's provider.
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let (pool, monitor) = monitored(Trust::platform());
+        // Android's verifier is unavailable outside an app, and no handshake
+        // gets as far as a certificate.
+        let (pool, monitor) = monitored(Trust::new(Settings {
+            roots: Roots::Only(Vec::new()),
+            identity: None,
+        }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut routes = over_network(&pool, listener.local_addr().unwrap());
         routes[0].tls = true;
