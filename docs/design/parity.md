@@ -270,6 +270,70 @@ Each decoder is pure Rust, so every target builds it with the toolchain it alrea
 
 `decompress::tests` (the `Accept-Encoding` each feature set sends; unknown and stacked codings left alone; each coding decoded fed one byte, seven bytes and 4 KiB at a time, and refused truncated or, for the checksummed codings, corrupted; an empty body decoded to an empty body in each coding; zstd frame after frame across many blocks; skippable frames before and after a frame skipped in pieces of any size and refused truncated, and one that declares 4 GiB held in no memory as it arrives; 4 MiB of zeros, a few bytes in each coding, arriving as one piece and read out in chunks of at most 64 KiB); `tests/parity/decompress.rs`: each enabled coding arrives decoded with its headers removed after the client asked for it, a corrupt gzip body fails as `Decode`, an empty encoded `200` is an empty body in each enabled coding, a `HEAD` response, a `204` and a `304` with `Content-Encoding: gzip` are returned as sent, a caller's `Accept-Encoding` and a range request get the body as sent, and with no feature nothing is asked for. `mise run test` and `mise run lint` run with all features as well as the defaults, so CI reaches the feature-gated code.
 
+## Addresses for a host
+
+### Problem
+
+A test, a split environment or a move to a new server needs a client to reach a server by a name that does not lead there yet (#123). Writing the address in the URL changes the `Host` header, the name TLS asks for and the name the certificate is checked for.
+
+### Constraints
+
+- It holds on every path that looks a name up: the plain connector, a race, HTTPS records, Android's lookup for one network, and Apple, where Network.framework connects by name.
+- The pool key says where a connection goes, so two URLs that mean the same origin (`https://h/` and `https://h:443/`, RFC 9110 §4.2.3) go to the same place.
+- `ClientBuilder::build` cannot fail.
+- reqwest's `resolve` and `resolve_to_addrs` take a `SocketAddr`: port 0 is the port of the URL, and any port the URL names wins over the address's. Its URL parser drops a port that is the scheme's default, so the address's port replaces a default one, written or not.
+
+### Alternatives
+
+For what is given:
+
+1. `ClientBuilder::resolve(&str, impl IntoIterator<Item = SocketAddr>)`, with reqwest's rule for ports.
+2. The same with `IpAddr`, on the URL's port always.
+3. A resolver trait, which is out of scope ("Remaining reqwest gaps").
+
+For how several addresses are tried:
+
+1. In `pool.rs`, one platform connection to each address, in turn or 250 ms apart.
+2. Through `platform/race.rs`, with the addresses in place of its lookups.
+
+For a host with no address:
+
+1. The request fails.
+2. The name is looked up.
+
+### Choice
+
+The first of each. The addresses become part of the pool key when the route of a request is chosen, and the connector gives the platform each address as an IP address, never the name. TLS keeps the name from the URL.
+
+| Case | What happens |
+|---|---|
+| Several addresses | Tried in the order given, each once the one before has failed. With `happy_eyeballs`, each 250 ms after the one before, or at once when that fails; the first to connect wins. `connect_timeout` bounds all of them |
+| HTTPS records | Not asked for: a record would send the request elsewhere |
+| Android | No lookup, so none on a network; the socket is bound to the network as always |
+| macOS, iOS | The endpoint is the address, so Network.framework looks nothing up. It cannot race separate endpoints, so `happy_eyeballs` decides here too, its one effect on these platforms |
+| Network change and measurements | The addresses, not the name, say whether a connection leaves this host. Only where all are loopback does it belong to no network and go unmeasured |
+| Proxy | The client connects to the proxy, so the proxy's own name can be pinned. An origin behind a proxy is looked up by the proxy, and its addresses are not used, as in reqwest |
+| Redirect | A redirect to a pinned host goes to its addresses |
+| Host given | Matched without case or a final dot, and without subdomains. An internationalized name is given in its `xn--` form, the only one a URI holds. An IP address is not looked up, so it is not pinned |
+| Same host twice | The last call wins |
+| No address | `ErrorKind::Connect` |
+
+Connections are not shared between clients, since each has its own pool, nor between two hosts pinned to one address, since the host is in the key.
+
+### Rationale
+
+With `IpAddr` alone (option 2) a test could not serve `https://api.example.com/` from a port it may bind, which reqwest allows. "The URL's port wins when it names one" would tell `https://h/` and `https://h:443/` apart; comparing with the default port gives the same result as reqwest and keeps them one origin.
+
+The race in `platform/race.rs` exists to order answers that arrive at different times, takes one port for all of them, and is not built for Apple. Given addresses need none of that, and one small loop above the platform treats every platform alike. It takes them in the caller's order, not IPv6 first: the caller chose it. An attempt that failed before a suspend or a resume is not made again; those in progress start over, as in a race.
+
+A pinned host that is looked up after all when its list is empty (option 2) could reach the server the caller meant to avoid.
+
+### Validated by
+
+`crates/euripos/tests/resolve.rs`, on every platform's CI job that runs integration tests: the address is used with the URL's `Host`; both port rules; the next address after one that refuses, with and without `happy_eyeballs`; no address; the last call; a redirect; a proxy's name; and TLS asks for and verifies the URL's host. `pool::tests`: name matching, HTTPS records, which connections belong to a network, IPv6 zones, and on a paused clock the order and times of the attempts.
+
+Coverage gaps: no test connects to an address with an IPv6 zone, or meets a pinned address that drops packets outside the paused clock.
+
 ## Remaining reqwest gaps
 
 ### Problem
@@ -318,7 +382,7 @@ Each decoder is pure Rust, so every target builds it with the toolchain it alrea
 | HTTP/2 without TLS | Exclude | It serves traffic inside a cluster, not an app on a changing network; `http` stays HTTP/1.1 ([baseline.md](../baseline.md), "Transport") |
 | Local address and interface | Exclude | Choosing the network is the client's job (`docs/scope.md`, "Why not reqwest"), and a fixed address or interface breaks at the first handover |
 | Unix socket | Exclude | It reaches a local daemon, with no network to adapt to |
-| Custom resolver trait | Defer | #123 pins a host to addresses. Reopened by a caller that must resolve names it does not know in advance; on Apple the platform connects by name, which a resolver would have to replace |
+| Custom resolver trait | Defer | `ClientBuilder::resolve` pins a host to addresses ("Addresses for a host"). Reopened by a caller that must resolve names it does not know in advance; on Apple the platform connects by name, which a resolver would have to replace |
 | Tower connector layers | Exclude | They make the connector and its stream type public, and both differ per platform |
 | `deflate` | Exclude | Servers disagree on whether it means zlib or raw deflate (RFC 9110 §8.4.1.2), and gzip is the same compression without the doubt |
 | HTTP/1 parser leniency | Exclude | Accepting malformed heads is how two parsers come to disagree about where a message ends, which is request and response smuggling |
