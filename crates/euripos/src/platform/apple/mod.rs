@@ -130,6 +130,9 @@ impl NwError {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+    use std::time::Instant;
+
     use super::{NwError, ffi};
 
     #[test]
@@ -142,5 +145,23 @@ mod tests {
         }
         .to_io();
         assert!(dns.to_string().contains("-65554"), "{dns}");
+    }
+
+    // What a request pays to have the proxy settings read (docs/baseline.md,
+    // "Work done for each request"). Nothing is asserted of the time: it is
+    // printed, past the harness's capture, for a person to read.
+    #[tokio::test]
+    async fn the_time_to_ask_for_the_proxy_is_printed() {
+        const TIMES: u32 = 200;
+        let ask = || super::proxy_routes(true, "example.com", 443);
+        // The first may load what the framework needs.
+        ask().await.expect("the settings are usable");
+        let start = Instant::now();
+        for _ in 0..TIMES {
+            ask().await.expect("the settings are usable");
+        }
+        let mean = start.elapsed() / TIMES;
+        let line = format!("proxy settings: {mean:?} a request, mean of {TIMES}\n");
+        std::io::stderr().write_all(line.as_bytes()).unwrap();
     }
 }
