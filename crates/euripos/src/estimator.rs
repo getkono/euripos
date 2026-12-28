@@ -88,8 +88,8 @@ impl NetworkQuality {
     /// connected to.
     ///
     /// It comes from the system's own measurement of each connection, which
-    /// the client can read on Linux and Android. Elsewhere it is `None`,
-    /// unless it was seeded.
+    /// the client can read on Linux, Android, macOS and iOS. On Windows it is
+    /// `None`, unless it was seeded.
     #[must_use]
     pub fn rtt(&self) -> Option<Duration> {
         self.rtt
@@ -477,10 +477,13 @@ pub(crate) struct Observed<IO> {
     /// `None` for a connection to this host, or where the platform does not
     /// report the network: there is nothing to measure.
     meter: Option<Arc<Meter>>,
-    /// Reads the platform's round-trip time of `io`.
-    rtt: fn(&IO) -> Option<RoundTrip>,
-    /// When it was last read.
+    /// Reads the platform's round-trip time of `io`. While it is pending the
+    /// stream wakes its reader once there is an answer.
+    rtt: fn(&mut IO) -> Poll<Option<RoundTrip>>,
+    /// When it was last asked for.
     rtt_at: Option<Instant>,
+    /// It was asked for and has not answered yet.
+    rtt_pending: bool,
     /// [`RoundTrip::acked`] of the last one the estimator took.
     rtt_acked: Option<u64>,
 }
@@ -489,13 +492,14 @@ impl<IO> Observed<IO> {
     pub(crate) fn new(
         io: IO,
         meter: Option<Arc<Meter>>,
-        rtt: fn(&IO) -> Option<RoundTrip>,
+        rtt: fn(&mut IO) -> Poll<Option<RoundTrip>>,
     ) -> Self {
         Self {
             io,
             meter,
             rtt,
             rtt_at: None,
+            rtt_pending: false,
             rtt_acked: None,
         }
     }
@@ -524,14 +528,20 @@ impl<IO: AsyncRead + Unpin> AsyncRead for Observed<IO> {
                 .is_none_or(|at| now.saturating_duration_since(at) >= RTT_INTERVAL)
             {
                 this.rtt_at = Some(now);
-                // While a connection only receives, its round-trip time stays
-                // the one measured before: that is not another sample.
-                if let Some(rtt) = (this.rtt)(&this.io)
-                    && this.rtt_acked != Some(rtt.acked)
-                    && meter.estimator.record(&meter.stay, Sample::Rtt(rtt.time))
-                {
-                    this.rtt_acked = Some(rtt.acked);
-                }
+                this.rtt_pending = true;
+            }
+        }
+        if this.rtt_pending
+            && let Poll::Ready(rtt) = (this.rtt)(&mut this.io)
+        {
+            this.rtt_pending = false;
+            // While a connection only receives, its round-trip time stays the
+            // one measured before: that is not another sample.
+            if let Some(rtt) = rtt
+                && this.rtt_acked != Some(rtt.acked)
+                && meter.estimator.record(&meter.stay, Sample::Rtt(rtt.time))
+            {
+                this.rtt_acked = Some(rtt.acked);
             }
         }
         read
@@ -572,6 +582,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for Observed<IO> {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::task::Poll;
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
@@ -698,7 +709,7 @@ mod tests {
     fn connection(
         estimator: &Arc<Estimator>,
         stay: Stay,
-        rtt: fn(&DuplexStream) -> Option<RoundTrip>,
+        rtt: fn(&mut DuplexStream) -> Poll<Option<RoundTrip>>,
     ) -> (Observed<DuplexStream>, DuplexStream, Arc<Meter>) {
         let (near, far) = duplex(1 << 20);
         let meter = Meter::new(estimator.clone(), stay);
@@ -733,7 +744,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn throughput_is_the_rate_a_response_arrives_at() {
         let (estimator, stay, _number) = estimator();
-        let (mut near, mut far, meter) = connection(&estimator, stay, |_| None);
+        let (mut near, mut far, meter) = connection(&estimator, stay, |_| Poll::Ready(None));
         // What arrives before a response's head is not part of its body.
         receive(&mut near, &mut far, 10, 10_000, millis(1)).await;
         let response = meter.receive();
@@ -748,7 +759,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_long_response_is_sampled_while_it_arrives() {
         let (estimator, stay, _number) = estimator();
-        let (mut near, mut far, meter) = connection(&estimator, stay, |_| None);
+        let (mut near, mut far, meter) = connection(&estimator, stay, |_| Poll::Ready(None));
         let _response = meter.receive();
         receive(&mut near, &mut far, 101, 10_000, millis(10)).await;
         assert_eq!(throughput(&estimator), Some(1_000_000));
@@ -757,7 +768,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn responses_that_share_a_connection_are_measured_together() {
         let (estimator, stay, _number) = estimator();
-        let (mut near, mut far, meter) = connection(&estimator, stay, |_| None);
+        let (mut near, mut far, meter) = connection(&estimator, stay, |_| Poll::Ready(None));
         let first = meter.receive();
         receive(&mut near, &mut far, 5, 10_000, millis(10)).await;
         let second = meter.receive();
@@ -771,7 +782,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_response_that_tells_no_rate_is_left_out() {
         let (estimator, stay, _number) = estimator();
-        let (mut near, mut far, meter) = connection(&estimator, stay, |_| None);
+        let (mut near, mut far, meter) = connection(&estimator, stay, |_| Poll::Ready(None));
 
         // Too few bytes, and small responses do not add up.
         for _ in 0..10 {
@@ -796,7 +807,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_reader_slower_than_the_network_is_not_measured() {
         let (estimator, stay, _number) = estimator();
-        let (mut near, mut far, meter) = connection(&estimator, stay, |_| None);
+        let (mut near, mut far, meter) = connection(&estimator, stay, |_| Poll::Ready(None));
         far.write_all(&vec![0; 500_000]).await.expect("send");
         let response = meter.receive();
         let mut buffer = vec![0; 10_000];
@@ -814,10 +825,10 @@ mod tests {
         let (estimator, stay, _number) = estimator();
         let (mut near, mut far, _meter) = connection(&estimator, stay, |_| {
             READS.fetch_add(1, Ordering::Relaxed);
-            Some(RoundTrip {
+            Poll::Ready(Some(RoundTrip {
                 time: millis(40),
                 acked: 1,
-            })
+            }))
         });
         receive(&mut near, &mut far, 1, 1, millis(1)).await;
         assert_eq!(estimator.quality(network(0)).rtt(), Some(millis(40)));
@@ -834,10 +845,10 @@ mod tests {
         static ACKED: AtomicU64 = AtomicU64::new(1);
         let (estimator, stay, _number) = estimator();
         let (mut near, mut far, _meter) = connection(&estimator, stay.clone(), |_| {
-            Some(RoundTrip {
+            Poll::Ready(Some(RoundTrip {
                 time: millis(100),
                 acked: ACKED.load(Ordering::Relaxed),
-            })
+            }))
         });
         receive(&mut near, &mut far, 1, 1, millis(1)).await;
         // A download that sends nothing for as long as a half-life.
@@ -860,16 +871,42 @@ mod tests {
             KNOWN.load(Ordering::Relaxed).then(|| network(0))
         }));
         let (mut near, mut far, _meter) = connection(&estimator, Stay::current(&now), |_| {
-            Some(RoundTrip {
+            Poll::Ready(Some(RoundTrip {
                 time: millis(40),
                 acked: 1,
-            })
+            }))
         });
         receive(&mut near, &mut far, 1, 1, millis(1)).await;
         KNOWN.store(true, Ordering::Relaxed);
         assert_eq!(estimator.quality(network(0)).rtt(), None);
         receive(&mut near, &mut far, 1, 1, Duration::from_secs(1)).await;
         assert_eq!(estimator.quality(network(0)).rtt(), Some(millis(40)));
+    }
+
+    /// As Network.framework's does, which collects it on a thread of its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_round_trip_time_that_comes_later_is_taken_without_more_bytes() {
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        let (estimator, stay, _number) = estimator();
+        let (mut near, mut far, _meter) = connection(&estimator, stay, |_| {
+            if ASKED.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Poll::Pending;
+            }
+            Poll::Ready(Some(RoundTrip {
+                time: millis(40),
+                acked: 1,
+            }))
+        });
+        receive(&mut near, &mut far, 1, 1, millis(1)).await;
+        assert_eq!(estimator.quality(network(0)).rtt(), None);
+        // The reader is woken and finds nothing to read, twice.
+        for _ in 0..2 {
+            let mut byte = [0; 1];
+            let read = tokio::time::timeout(Duration::ZERO, near.read(&mut byte)).await;
+            assert!(read.is_err(), "nothing was sent");
+            assert_eq!(estimator.quality(network(0)).rtt(), Some(millis(40)));
+        }
+        assert_eq!(ASKED.load(Ordering::Relaxed), 2, "it is not asked again");
     }
 
     #[tokio::test]

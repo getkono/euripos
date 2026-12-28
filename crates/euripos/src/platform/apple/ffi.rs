@@ -27,6 +27,7 @@ pub(crate) type nw_protocol_options_t = nw_object_t;
 pub(crate) type nw_connection_t = nw_object_t;
 pub(crate) type nw_content_context_t = nw_object_t;
 pub(crate) type nw_error_t = nw_object_t;
+pub(crate) type nw_data_transfer_report_t = nw_object_t;
 pub(crate) type nw_path_monitor_t = nw_object_t;
 pub(crate) type nw_path_t = nw_object_t;
 pub(crate) type nw_interface_t = nw_object_t;
@@ -117,6 +118,25 @@ unsafe extern "C" {
         completion: &Block<dyn Fn(nw_error_t)>,
     );
 
+    pub(crate) fn nw_connection_copy_current_path(connection: nw_connection_t) -> nw_path_t;
+    pub(crate) fn nw_connection_create_new_data_transfer_report(
+        connection: nw_connection_t,
+    ) -> nw_data_transfer_report_t;
+    pub(crate) fn nw_data_transfer_report_collect(
+        report: nw_data_transfer_report_t,
+        queue: dispatch_queue_t,
+        collect_block: &Block<dyn Fn(nw_data_transfer_report_t)>,
+    );
+    pub(crate) fn nw_data_transfer_report_get_path_count(report: nw_data_transfer_report_t) -> u32;
+    pub(crate) fn nw_data_transfer_report_get_sent_transport_byte_count(
+        report: nw_data_transfer_report_t,
+        path_index: u32,
+    ) -> u64;
+    pub(crate) fn nw_data_transfer_report_get_transport_smoothed_rtt_milliseconds(
+        report: nw_data_transfer_report_t,
+        path_index: u32,
+    ) -> u64;
+
     /// `NW_CONNECTION_DEFAULT_STREAM_CONTEXT`.
     pub(crate) static _nw_content_context_default_stream: nw_content_context_t;
     /// `NW_CONNECTION_FINAL_MESSAGE_CONTEXT`.
@@ -134,6 +154,7 @@ unsafe extern "C" {
     pub(crate) fn nw_path_monitor_start(monitor: nw_path_monitor_t);
     pub(crate) fn nw_path_monitor_cancel(monitor: nw_path_monitor_t);
 
+    pub(crate) fn nw_path_copy_effective_remote_endpoint(path: nw_path_t) -> nw_endpoint_t;
     pub(crate) fn nw_path_get_status(path: nw_path_t) -> u32;
     pub(crate) fn nw_path_is_expensive(path: nw_path_t) -> bool;
     pub(crate) fn nw_path_is_constrained(path: nw_path_t) -> bool;
