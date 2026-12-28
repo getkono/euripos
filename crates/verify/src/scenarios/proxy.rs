@@ -1,6 +1,7 @@
 //! Proxies: one that wants credentials, and the one the device is configured
 //! with, by address or by a PAC script. Each is the local fault server.
 
+use std::io;
 use std::time::{Duration, Instant};
 
 use euripos::http::StatusCode;
@@ -76,7 +77,8 @@ pub(crate) async fn credentials(_: &Context<'_>) -> Verdict {
 /// Requests go through the proxy the device is configured with.
 pub(crate) async fn configured(context: &Context<'_>) -> Verdict {
     let device = ThisDevice(Client::builder().total_timeout(TRY).build());
-    platform(context, &device, ProxyConfig::Manual, |server| {
+    let server = suite_proxy(context);
+    platform(context, &device, ProxyConfig::Manual, server, |server| {
         format!(
             "Set the device's HTTP proxy to {}, port {}",
             server.address.ip(),
@@ -89,7 +91,8 @@ pub(crate) async fn configured(context: &Context<'_>) -> Verdict {
 /// Requests go through the proxy the device's PAC script picks.
 pub(crate) async fn pac_script(context: &Context<'_>) -> Verdict {
     let device = ThisDevice(Client::builder().total_timeout(TRY).build());
-    platform(context, &device, ProxyConfig::Automatic, |server| {
+    let server = suite_proxy(context);
+    platform(context, &device, ProxyConfig::Automatic, server, |server| {
         format!(
             "Set the device's proxy configuration URL (PAC) to {}",
             server.url("/proxy.pac")
@@ -98,10 +101,19 @@ pub(crate) async fn pac_script(context: &Context<'_>) -> Verdict {
     .await
 }
 
+/// Starts the server that is the device's proxy, on the port the settings
+/// name, or on any free one.
+async fn suite_proxy(context: &Context<'_>) -> io::Result<FaultServer> {
+    FaultServer::start_on(context.settings.proxy_port.unwrap_or(0), None).await
+}
+
+/// Checks `device` for `configuration`. `server` starts the suite's proxy,
+/// and is awaited only when the check is not skipped for want of a device.
 async fn platform(
     context: &Context<'_>,
     device: &impl Device,
     configuration: ProxyConfig,
+    server: impl Future<Output = io::Result<FaultServer>>,
     instruction: fn(&FaultServer) -> String,
 ) -> Verdict {
     let port = context.settings.proxy_port;
@@ -115,7 +127,7 @@ async fn platform(
              `proxy_port` setting; its proxy is {reported:?}"
         ));
     }
-    let server = FaultServer::start_on(port.unwrap_or(0), None).await?;
+    let server = server.await?;
     let through =
         async || matches!(device.get(UNRESOLVABLE).await, Ok((_, body)) if body == VIA_PROXY);
     // Whatever was configured beforehand; with any free port, nothing was.
@@ -305,17 +317,17 @@ mod tests {
         before: ProxyConfig,
         asked: Option<ProxyConfig>,
     ) -> Verdict {
-        let free = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .expect("a free port")
-            .port();
+        // Already serving: a port chosen now and bound later could be taken in
+        // between, which `platform` reports as a failed check.
+        let server = FaultServer::start().await.expect("a server");
+        let port = server.address.port();
         let settings = Settings {
-            proxy_port: Some(free),
+            proxy_port: Some(port),
             step_timeout_secs: 10,
             ..Settings::default()
         };
         let device = StandIn {
-            port: free,
+            port,
             actual: Cell::new(before),
             reported: Unknown,
             direct: NOWHERE.into(),
@@ -328,7 +340,8 @@ mod tests {
             settings: &settings,
             announce: asked.is_some().then_some(&follow as &dyn Fn(&str)),
         };
-        platform(&context, &device, wanted, |_| "Set".into()).await
+        let server = std::future::ready(Ok(server));
+        platform(&context, &device, wanted, server, |_| "Set".into()).await
     }
 
     #[tokio::test]

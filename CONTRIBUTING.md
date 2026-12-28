@@ -124,4 +124,14 @@ The `size-budget` workflow fails when the stripped minimal client on any target 
 
 ## Releases
 
-release-plz opens a release pull request on every push to `main`, with the version bump, the changelog entry built from the Conventional Commits since the last tag, and a `cargo-semver-checks` report. A maintainer merges it; the release job then tags `vX.Y.Z` and creates the GitHub release. Nothing is published to crates.io until a maintainer enables it in `release-plz.toml`.
+release-plz opens or updates a release pull request on every push to `main`, once the release app below is set up, with the version bump, the changelog entry built from the Conventional Commits since the last tag, and a `cargo-semver-checks` report. A maintainer merges it; the release job then tags `vX.Y.Z` and creates the GitHub release. Nothing is published to crates.io until a maintainer enables it in `release-plz.toml`.
+
+The release pull request is opened by a GitHub App, because one opened with `GITHUB_TOKEN` would not start CI. A maintainer sets it up once:
+
+1. Create a GitHub App with the repository permissions "Contents: read and write" and "Pull requests: read and write", and install it on this repository only.
+2. Set the Actions variable `RELEASE_APP_CLIENT_ID` to the app's client ID.
+3. Set the Actions secret `RELEASE_APP_PRIVATE_KEY` to a private key generated for the app.
+
+While `RELEASE_APP_CLIENT_ID` is unset, the `release-pr` job is skipped without a message and no release pull request is opened or updated. Tags and GitHub releases use `GITHUB_TOKEN` and need no app.
+
+A new unpublished crate gets an entry in `release-plz.toml` with `release = false` and its own `git_tag_name`, as `verify` has. Without them release-plz releases it too, or fails because the last `vX.Y.Z` tag does not hold it.
