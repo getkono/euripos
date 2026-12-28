@@ -53,7 +53,7 @@ The pool sees only the connection that won, and the estimator measures only that
 |---|---|---|
 | Linux, Android | `getaddrinfo` with `ai_family` (`platform/addresses.rs`) | as above; on Android each socket is bound to the network first |
 | Windows | `GetAddrInfoW` with `ai_family` (`platform/windows/dns.rs`) | as above |
-| macOS, iOS | none | the option changes nothing: Network.framework resolves the name and races its addresses itself, with the option on or off ([ADR 0003](../adr/0003-apple-network-framework.md)) |
+| macOS, iOS | none | for a name, the option changes nothing: Network.framework resolves it and races its addresses itself, with the option on or off ([ADR 0003](../adr/0003-apple-network-framework.md)). For a host given addresses with `resolve`, the option decides whether the client races them ([parity.md](parity.md), "Addresses for a host") |
 
 A connection to a proxy is raced too, over the proxy's addresses.
 
