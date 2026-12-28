@@ -13,6 +13,7 @@ use crate::cookies::Jar;
 use crate::decompress;
 use crate::marker::NotUnwindSafe;
 use crate::monitor::{NetworkFactsWatcher, NetworkMonitor};
+use crate::platform::Racing;
 use crate::pool::{Dst, Lease, Pool, Sent};
 use crate::retry::{Attempts, Policy};
 use crate::timeout::{Timeouts, deadline, until};
@@ -446,12 +447,13 @@ impl Default for Client {
 /// The settings are the four timeouts, how many redirects to follow, how
 /// many times to retry, whether to keep cookies, the headers and the
 /// `User-Agent` every request carries, the proxy, the root certificates to
-/// trust, and the certificate to present. Each timeout is finite: it can be
+/// trust, the certificate to present, and whether to race connection
+/// attempts. Each timeout is finite: it can be
 /// changed but not turned off. The defaults are 10 seconds to connect, 10
 /// seconds for the TLS handshake, 30 seconds for the whole request, 30
 /// seconds for a read that receives nothing, 10 redirects, no retry, no
 /// cookie store, no headers and no `User-Agent`, the platform's proxy, the
-/// platform's root certificates, and no client certificate.
+/// platform's root certificates, no client certificate, and no racing.
 #[derive(Debug)]
 #[must_use]
 pub struct ClientBuilder {
@@ -462,6 +464,7 @@ pub struct ClientBuilder {
     default_headers: DefaultHeaders,
     proxy: proxy::Setting,
     tls: tls::Settings,
+    happy_eyeballs: bool,
 }
 
 impl ClientBuilder {
@@ -475,6 +478,7 @@ impl ClientBuilder {
             default_headers: DefaultHeaders::default(),
             proxy: proxy::Setting::default(),
             tls: tls::Settings::default(),
+            happy_eyeballs: false,
         }
     }
 
@@ -674,6 +678,36 @@ impl ClientBuilder {
         self
     }
 
+    /// Whether the client tries the addresses of a server a short while apart,
+    /// and uses the first that connects (Happy Eyeballs). Defaults to `false`.
+    ///
+    /// By default the client tries the addresses in the order the system lists
+    /// them, each once the one before has failed. An address that does not
+    /// answer at all, such as an IPv6 one on a network where IPv6 is broken,
+    /// then holds the request until
+    /// [`connect_timeout`](Self::connect_timeout) fails it, even where another
+    /// address works.
+    ///
+    /// With `true`, the client looks up the IPv6 and the IPv4 addresses at the
+    /// same time and takes them in turn, IPv6 first even where the system is
+    /// set to prefer IPv4. It starts a new attempt 250 milliseconds after the
+    /// last one, or at once when that one fails. The first to connect is used
+    /// and the others are closed, so a server may see connections that close
+    /// without sending anything. After a [`suspend`](Client::suspend) or a
+    /// [`resume`](Client::resume), attempts still in progress start over.
+    ///
+    /// With the `https-records` feature on, the client also asks for the
+    /// HTTPS records (RFC 9460) of the server of an `https` request, and tries
+    /// the hosts and ports they name before the request's own. The certificate
+    /// is still checked for the request's host.
+    ///
+    /// On macOS and iOS this changes nothing: the system resolves names and
+    /// races addresses itself, whatever this is set to.
+    pub fn happy_eyeballs(mut self, enabled: bool) -> Self {
+        self.happy_eyeballs = enabled;
+        self
+    }
+
     /// How long establishing the transport connection may take, from
     /// resolving the name to the connection being open. Defaults to 10
     /// seconds.
@@ -729,7 +763,11 @@ impl ClientBuilder {
             cookies: self.cookie_store.then(Arc::default),
             default_headers: Arc::new(self.default_headers),
             proxy: Arc::new(self.proxy),
-            pool: Arc::new(Pool::new(self.timeouts, trust)),
+            pool: Arc::new(Pool::new(
+                self.timeouts,
+                trust,
+                self.happy_eyeballs.then(Racing::default),
+            )),
             _unwind: NotUnwindSafe::default(),
         }
     }

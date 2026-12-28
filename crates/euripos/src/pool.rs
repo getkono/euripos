@@ -61,7 +61,7 @@ use tower_service::Service;
 
 use crate::estimator::{self, Estimator, Meter, Observed, Receiving};
 use crate::monitor::{NetworkMonitor, Stay};
-use crate::platform::ConnectionPath;
+use crate::platform::{ConnectionPath, Race, Racing};
 use crate::proxy::{Hop, Setting};
 use crate::timeout::{POOL_IDLE, Progress, Stall, Timeouts, deadline, until};
 use crate::tls::{Trust, negotiated_h2};
@@ -165,6 +165,12 @@ impl Dst {
         self.proxy.is_some() && !self.tls
     }
 
+    /// Whether the origin's HTTPS records may say where to connect: it speaks
+    /// TLS, and is reached directly and over the network.
+    fn reads_https_records(&self) -> bool {
+        self.tls && self.proxy.is_none() && !is_loopback(&self.host)
+    }
+
     /// Whether `status` is a proxy's refusal of a request sent to it whole.
     ///
     /// Such a proxy answers for itself only when it refuses the request; no
@@ -198,7 +204,9 @@ fn invalid_uri(reason: &'static str) -> Error {
 pub(crate) struct Pool {
     send: Box<SendFn>,
     network: Arc<StayFn>,
-    set_suspended: Box<dyn Fn(bool) + Send + Sync>,
+    set_suspended: Box<dyn Fn(bool) -> bool + Send + Sync>,
+    /// The connector's, set where connection attempts are raced.
+    racing: Option<Arc<Racing>>,
     estimator: Arc<Estimator>,
     /// How many origins the pool holds an entry for.
     #[cfg(test)]
@@ -231,15 +239,24 @@ impl fmt::Debug for Pool {
 }
 
 impl Pool {
-    pub(crate) fn new(timeouts: Timeouts, trust: Trust) -> Self {
-        Self::on(timeouts, trust, Arc::new(NetworkMonitor::stay))
+    /// The client's pool, which races its connection attempts with `racing`.
+    pub(crate) fn new(timeouts: Timeouts, trust: Trust, racing: Option<Racing>) -> Self {
+        Self::watching(
+            timeouts,
+            trust,
+            racing,
+            Arc::new(NetworkMonitor::stay),
+            Arc::new(platform::connection_path),
+        )
     }
 
     /// A pool on the network `network` reports.
+    #[cfg(test)]
     pub(crate) fn on(timeouts: Timeouts, trust: Trust, network: Arc<StayFn>) -> Self {
         Self::watching(
             timeouts,
             trust,
+            None,
             network,
             Arc::new(platform::connection_path),
         )
@@ -247,8 +264,15 @@ impl Pool {
 
     /// A pool on the network `network` reports, whose connections take the
     /// paths `path` reports.
-    fn watching(timeouts: Timeouts, trust: Trust, network: Arc<StayFn>, path: Arc<PathFn>) -> Self {
-        let connector = Connector::new(timeouts, trust, path);
+    fn watching(
+        timeouts: Timeouts,
+        trust: Trust,
+        racing: Option<Racing>,
+        network: Arc<StayFn>,
+        path: Arc<PathFn>,
+    ) -> Self {
+        let connector = Connector::new(timeouts, trust, racing, path);
+        let racing = connector.racing.clone();
         let path_left = connector.path_left.clone();
         let estimator = connector.estimator.clone();
         let make = move || {
@@ -285,8 +309,6 @@ impl Pool {
             let origins = origins.clone();
             Box::new(move |suspended| Origins::set_suspended(&origins, suspended))
         };
-        let read_stall = timeouts.read_stall;
-
         let send = move |routes: Vec<Dst>, request: Request<Body>| -> BoxFuture<_> {
             let origins = origins.clone();
             Box::pin(async move {
@@ -325,7 +347,7 @@ impl Pool {
                     };
                     let again = resent < UNPROCESSED_RETRIES;
                     let (response, lease) =
-                        match exchange(lease, request, read_stall, again).await? {
+                        match exchange(lease, request, timeouts.read_stall, again).await? {
                             Exchanged::Answered(response, lease) => (response, lease),
                             Exchanged::Unprocessed(unprocessed) => {
                                 resent += 1;
@@ -347,6 +369,7 @@ impl Pool {
             send: Box::new(send),
             network,
             set_suspended,
+            racing,
             estimator,
             #[cfg(test)]
             origins: count,
@@ -366,7 +389,13 @@ impl Pool {
 
     /// Suspends the pool, or resumes it. See [`Origins::set_suspended`].
     pub(crate) fn set_suspended(&self, suspended: bool) {
-        (self.set_suspended)(suspended);
+        // An attempt from before the process was frozen may never end, however
+        // soon a new one would.
+        if (self.set_suspended)(suspended)
+            && let Some(racing) = &self.racing
+        {
+            racing.restart();
+        }
     }
 
     /// Sends `request` by the first of `routes` that connects, trying them
@@ -417,17 +446,18 @@ impl<S: Clone + Send + 'static> Origins<S> {
         }))
     }
 
-    /// Suspends the origins, or resumes them; nothing if they already are.
+    /// Suspends the origins, or resumes them, and returns whether it did;
+    /// nothing if they already are.
     ///
     /// Either way every entry goes, and the reapers with their timers. An
     /// idle connection closes now, and one a request is using, with no entry
     /// to go back to, when that request ends: the process may have been frozen
     /// since the connection was made, and a dead one can look alive. No later
     /// request finds either.
-    fn set_suspended(this: &Mutex<Self>, suspended: bool) {
+    fn set_suspended(this: &Mutex<Self>, suspended: bool) -> bool {
         let mut origins = lock(this);
         if origins.suspended == suspended {
-            return;
+            return false;
         }
         origins.suspended = suspended;
         origins.turn += 1;
@@ -438,6 +468,7 @@ impl<S: Clone + Send + 'static> Origins<S> {
         drop(origins);
         // Closes connections, which wakes their tasks: not under the lock.
         drop(left);
+        true
     }
 
     /// Counts a request to `dst` in, making its entry if there is none, and
@@ -1159,6 +1190,8 @@ where
 struct Connector {
     timeouts: Timeouts,
     trust: Trust,
+    /// Set where connection attempts are raced.
+    racing: Option<Arc<Racing>>,
     estimator: Arc<Estimator>,
     path: Arc<PathFn>,
     /// Told by each connection it opened that its own path is left.
@@ -1166,10 +1199,11 @@ struct Connector {
 }
 
 impl Connector {
-    fn new(timeouts: Timeouts, trust: Trust, path: Arc<PathFn>) -> Self {
+    fn new(timeouts: Timeouts, trust: Trust, racing: Option<Racing>, path: Arc<PathFn>) -> Self {
         Self {
             timeouts,
             trust,
+            racing: racing.map(Arc::new),
             estimator: Arc::default(),
             path,
             path_left: Arc::default(),
@@ -1190,6 +1224,7 @@ impl Service<Dst> for Connector {
         let Self {
             timeouts,
             trust,
+            racing,
             estimator,
             path,
             path_left,
@@ -1200,8 +1235,12 @@ impl Service<Dst> for Connector {
                 Some(proxy) => (proxy.host.as_str(), proxy.port),
                 None => (dst.host.as_str(), dst.port),
             };
+            let race = racing.as_deref().map(|racing| Race {
+                racing,
+                records: dst.reads_https_records(),
+            });
             let (tcp, path) = until(deadline(timeouts.connect), TimeoutKind::Connect, async {
-                let tcp = platform::connect(host, port).await?;
+                let tcp = platform::connect(host, port, race).await?;
                 let path = path(&tcp);
                 let tcp = Observed::new(tcp, meter.clone(), platform::round_trip_time);
                 let raw = match &dst.proxy {
@@ -2104,7 +2143,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let mut io = Http1Io {
             io: Io::Tcp(Observed::new(
-                platform::connect("127.0.0.1", port).await.unwrap(),
+                platform::connect("127.0.0.1", port, None).await.unwrap(),
                 None,
                 platform::round_trip_time,
             )),
@@ -2277,6 +2316,24 @@ mod tests {
         assert_eq!(route(&direct, Setting::Direct).await, direct);
     }
 
+    #[tokio::test]
+    async fn only_a_direct_https_origin_off_this_host_reads_https_records() {
+        let origin = |uri| Dst::from_uri(&Uri::from_static(uri)).expect("origin");
+        assert!(origin("https://example.com/").reads_https_records());
+        for uri in [
+            "http://example.com/",
+            "https://localhost/",
+            "https://app.localhost/",
+            "https://127.0.0.1/",
+            "https://[::1]/",
+        ] {
+            assert!(!origin(uri).reads_https_records(), "{uri}");
+        }
+        let proxy = crate::Proxy::new("http://proxy.example:3128").expect("proxy");
+        let tunnelled = route(&origin("https://example.com/"), Setting::Fixed(proxy)).await;
+        assert!(!tunnelled.reads_https_records());
+    }
+
     /// Answers every connection with one `200 OK` whose body is `body`,
     /// on loopback, for the rest of the test, and leaves closing it to the
     /// client.
@@ -2403,7 +2460,7 @@ mod tests {
     /// the last request leaves none, else when the idle one endings.
     #[tokio::test]
     async fn an_origin_with_no_connection_and_no_request_leaves_the_pool() {
-        let pool = Pool::new(Timeouts::default(), Trust::platform());
+        let pool = Pool::new(Timeouts::default(), Trust::platform(), None);
         let first = answering("first").await;
         let second = answering("second").await;
         let closed = closed_port().await;
@@ -2546,7 +2603,7 @@ mod tests {
         use tokio::time::{Instant, pause, resume, sleep};
 
         let (origin, trust, mut endings) = h2_origin().await;
-        let pool = Pool::new(Timeouts::default(), trust);
+        let pool = Pool::new(Timeouts::default(), trust, None);
         let send = || {
             let request = Request::get(origin.clone())
                 .body(Body::empty())
@@ -2735,7 +2792,7 @@ mod tests {
             Some(ConnectionPath::new(now))
         };
         let timeouts = Timeouts::default();
-        let pool = Pool::watching(timeouts, trust, Arc::new(|| None), Arc::new(path));
+        let pool = Pool::watching(timeouts, trust, None, Arc::new(|| None), Arc::new(path));
         (pool, paths)
     }
 
@@ -2878,6 +2935,7 @@ mod tests {
         let pool = Pool::watching(
             Timeouts::default(),
             Trust::platform(),
+            None,
             Arc::new(|| None),
             Arc::new(path),
         );
@@ -2904,6 +2962,7 @@ mod tests {
         let pool = Pool::watching(
             Timeouts::default(),
             Trust::platform(),
+            None,
             Arc::new(|| None),
             Arc::new(path),
         );
@@ -3108,7 +3167,7 @@ mod tests {
     // gives way to the next proxy, and that to the origin directly.
     #[tokio::test]
     async fn a_route_that_cannot_connect_gives_way_to_the_next() {
-        let pool = Pool::new(Timeouts::default(), Trust::platform());
+        let pool = Pool::new(Timeouts::default(), Trust::platform(), None);
         let origin = answering("origin").await;
         let proxy = answering("proxy").await;
         let closed = closed_port().await;
@@ -3183,7 +3242,7 @@ mod tests {
             .build()
             .expect("runtime");
         runtime.block_on(async {
-            let pool = Pool::new(Timeouts::default(), Trust::platform());
+            let pool = Pool::new(Timeouts::default(), Trust::platform(), None);
             let mut routes = routes(address, &[Some(proxy_port), None]);
             if let Some(hop) = &mut routes[0].proxy {
                 hop.auth = Some(HeaderValue::from_static("Basic dTpw"));
@@ -3252,7 +3311,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_last_route_that_cannot_connect_fails_the_request() {
-        let pool = Pool::new(Timeouts::default(), Trust::platform());
+        let pool = Pool::new(Timeouts::default(), Trust::platform(), None);
         let origin = answering("origin").await;
         let closed = closed_port().await;
         let request = Request::get(format!("http://{origin}/"))
@@ -3305,7 +3364,7 @@ mod tests {
                 }
             }
         });
-        let pool = Pool::new(Timeouts::default(), Trust::platform());
+        let pool = Pool::new(Timeouts::default(), Trust::platform(), None);
         let routes = [Some(refusing_port), Some(next_port)]
             .into_iter()
             .map(|port| Dst {

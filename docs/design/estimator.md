@@ -1,6 +1,6 @@
 # Network quality
 
-What the client has measured on each network it was on (#21): the round-trip time and the rate at which responses arrive. HTTP/2 window sizing (#22), the connection attempt delay (#15) and protocol selection (#20) are to read it. None of them does yet.
+What the client has measured on each network it was on (#21): the round-trip time and the rate at which responses arrive. HTTP/2 window sizing (#22), the connection attempt delay (#242) and protocol selection (#20) are to read it. None of them does yet.
 
 The estimator **only observes**. No request, connection or timer depends on an estimate, so nothing here departs from a plain hyper client in the sense of `docs/scope.md` Principle 3, and no netlab win gates it. A consumer that acts on an estimate is gated.
 

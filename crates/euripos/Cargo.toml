@@ -23,6 +23,10 @@ crypto-ring = ["rustls/ring", "tokio-rustls/ring"]
 gzip = ["dep:flate2"]
 brotli = ["dep:brotli-decompressor"]
 zstd = ["dep:ruzstd"]
+# Reads a server's HTTPS records where connection attempts are raced
+# (`ClientBuilder::happy_eyeballs`). Off by default for its size: it links
+# hickory on Linux (docs/design/happy-eyeballs.md, "HTTPS records").
+https-records = []
 
 [dependencies]
 brotli-decompressor = { version = "6", optional = true }

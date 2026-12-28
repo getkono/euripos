@@ -7,12 +7,12 @@
 //! RDATA ([`Answer`]); this module parses them, follows aliases, and caches
 //! the result per network for its TTL.
 
-// TODO(#15): Happy Eyeballs v3 reads the records when it races connection
-// attempts, and HTTP/3 (#18) skips origins whose records exclude it. Until
-// then only the tests and the device verification suite call the resolver.
+// TODO(#18): HTTP/3 skips origins whose records exclude it. Until then what
+// only it reads is unused, and on macOS and iOS, where Network.framework
+// connects by name, so is the client's resolver.
 #![allow(
     dead_code,
-    reason = "the consumers are Happy Eyeballs v3 (#15) and HTTP/3 (#18)"
+    reason = "HTTP/3 (#18) reads what the race for a TCP connection does not"
 )]
 
 mod cache;
@@ -32,7 +32,7 @@ use crate::NetworkId;
 
 /// How long one query may take before the lookup gives up and the origin's
 /// records are [`HttpsRecords::Unknown`]. A connection does not wait on it:
-/// Happy Eyeballs v3 starts on addresses while the query runs.
+/// a race starts on addresses while the query runs.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many `AliasMode` records a lookup follows before it gives up (RFC 9460,

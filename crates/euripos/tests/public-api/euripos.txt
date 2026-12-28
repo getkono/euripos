@@ -281,6 +281,7 @@ pub fn euripos::ClientBuilder::connect_timeout(self, core::time::Duration) -> Se
 pub fn euripos::ClientBuilder::cookie_store(self, bool) -> Self
 pub fn euripos::ClientBuilder::default_headers(self, http::header::map::HeaderMap) -> Self
 pub fn euripos::ClientBuilder::extra_root_certificates(self, impl core::iter::traits::collect::IntoIterator<Item = euripos::Certificate>) -> Self
+pub fn euripos::ClientBuilder::happy_eyeballs(self, bool) -> Self
 pub fn euripos::ClientBuilder::identity(self, euripos::Identity) -> Self
 pub fn euripos::ClientBuilder::max_redirects(self, u32) -> Self
 pub fn euripos::ClientBuilder::max_retries(self, u32) -> Self

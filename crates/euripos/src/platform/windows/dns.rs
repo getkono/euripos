@@ -1,4 +1,7 @@
-//! HTTPS records through `DnsQueryEx`, answered by the DNS Client service
+//! Names resolved by Windows: HTTPS records, and a name's addresses in one
+//! family ([`addresses`]).
+//!
+//! HTTPS records go through `DnsQueryEx`, answered by the DNS Client service
 //! with the system's resolution policy: the NRPT, per-interface servers,
 //! Windows' DNS over HTTPS and its cache. See docs/design/https-svcb.md,
 //! "Windows", and docs/adr/0002-windows-dns.md.
@@ -9,11 +12,13 @@
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
+use std::io;
 use std::iter;
 use std::mem::offset_of;
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tokio::sync::oneshot;
 use windows::Win32::Foundation::{
@@ -25,10 +30,15 @@ use windows::Win32::NetworkManagement::Dns::{
     DNS_TYPE_SOA, DNS_UNKNOWN_DATA, DNSREC_ANSWER, DNSREC_SECTION, DnsCancelQuery, DnsFree,
     DnsFreeRecordList, DnsQueryEx,
 };
+use windows::Win32::Networking::WinSock::{
+    ADDRINFOW, AF_INET, AF_INET6, FreeAddrInfoW, GetAddrInfoW, SOCK_STREAM, SOCKADDR, SOCKADDR_IN,
+    SOCKADDR_IN6, WSADATA, WSAStartup,
+};
 use windows::core::PCWSTR;
 
 use crate::NetworkId;
 use crate::dns::{Answer, Record};
+use crate::platform::race::Family;
 
 /// The query succeeded.
 const SUCCESS: i32 = NO_ERROR.0.cast_signed();
@@ -328,6 +338,111 @@ unsafe fn soa(record: *const DNS_RECORDW) -> Option<u32> {
     unsafe {
         ((*record).wType == DNS_TYPE_SOA.0)
             .then(|| (*record).dwTtl.min((*record).Data.Soa.dwDefaultTtl))
+    }
+}
+
+/// The addresses of `name` in `family`, in the order the system prefers them,
+/// each with port 0, through `GetAddrInfoW` as the standard library asks for
+/// both. Dropping the future does not stop the lookup, which holds a thread of
+/// the runtime's blocking pool until it ends. See
+/// docs/design/happy-eyeballs.md.
+pub(crate) async fn addresses(name: Arc<str>, family: Family) -> io::Result<Vec<SocketAddr>> {
+    tokio::task::spawn_blocking(move || resolve(&name, family))
+        .await
+        .map_err(io::Error::other)?
+}
+
+fn resolve(name: &str, family: Family) -> io::Result<Vec<SocketAddr>> {
+    if name.contains('\0') {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    start_winsock()?;
+    let name: Vec<u16> = name.encode_utf16().chain(iter::once(0)).collect();
+    let hints = ADDRINFOW {
+        ai_family: i32::from(match family {
+            Family::V6 => AF_INET6.0,
+            Family::V4 => AF_INET.0,
+        }),
+        ai_socktype: SOCK_STREAM.0,
+        ..ADDRINFOW::default()
+    };
+    let mut list = ptr::null_mut();
+    // SAFETY: `name` is NUL-terminated and, with `hints`, outlives the call,
+    // which writes `list` only where it succeeds.
+    let status = unsafe {
+        GetAddrInfoW(
+            PCWSTR(name.as_ptr()),
+            PCWSTR::null(),
+            Some(&raw const hints),
+            &raw mut list,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status));
+    }
+    let list = AddressList(list);
+    let mut addresses = Vec::new();
+    let mut next = list.0;
+    // SAFETY: each entry is null or one of `list`, which is not freed yet.
+    while let Some(entry) = unsafe { next.as_ref() } {
+        // SAFETY: `ai_addr` is a socket address of the family it names.
+        addresses.extend(unsafe { address(entry.ai_addr) });
+        next = entry.ai_next;
+    }
+    Ok(addresses)
+}
+
+/// Winsock, started once for the process: nothing else may have used it yet.
+fn start_winsock() -> io::Result<()> {
+    static STARTED: OnceLock<i32> = OnceLock::new();
+    let status = *STARTED.get_or_init(|| {
+        let mut data = WSADATA::default();
+        // SAFETY: `data` outlives the call, which writes it. 2.2 is the
+        // version every supported Windows has.
+        unsafe { WSAStartup(0x0202, &raw mut data) }
+    });
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status))
+    }
+}
+
+/// The list `GetAddrInfoW` returned.
+struct AddressList(*mut ADDRINFOW);
+
+impl Drop for AddressList {
+    fn drop(&mut self) {
+        // SAFETY: the list is `GetAddrInfoW`'s and is freed once, here.
+        unsafe { FreeAddrInfoW(Some(self.0)) };
+    }
+}
+
+/// `address` with port 0; `None` where it is null or of another family.
+///
+/// # Safety
+///
+/// `address` is null or points to a socket address of the family it names.
+unsafe fn address(address: *const SOCKADDR) -> Option<SocketAddr> {
+    // SAFETY: the caller's contract; every socket address starts so.
+    match unsafe { address.as_ref()? }.sa_family {
+        AF_INET => {
+            // SAFETY: the caller's contract, by the family.
+            let v4 = unsafe { address.cast::<SOCKADDR_IN>().read_unaligned() };
+            // SAFETY: every member of the union is the same 32 bits.
+            let ip = unsafe { v4.sin_addr.S_un.S_addr }.to_ne_bytes();
+            Some(SocketAddrV4::new(ip.into(), 0).into())
+        }
+        AF_INET6 => {
+            // SAFETY: the caller's contract, by the family.
+            let v6 = unsafe { address.cast::<SOCKADDR_IN6>().read_unaligned() };
+            // SAFETY: both members of the union are the same 32 bits.
+            let scope = unsafe { v6.Anonymous.sin6_scope_id };
+            // SAFETY: both members of the union are the same 128 bits.
+            let ip = unsafe { v6.sin6_addr.u.Byte };
+            Some(SocketAddrV6::new(ip.into(), 0, 0, scope).into())
+        }
+        _ => None,
     }
 }
 
