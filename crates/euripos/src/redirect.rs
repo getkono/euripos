@@ -119,7 +119,9 @@ pub(crate) fn resolve(base: &Uri, reference: &str) -> Option<Uri> {
     let (scheme, authority, path, query) = if let Some(scheme) = parts.scheme {
         (
             scheme,
-            parts.authority.unwrap_or_default(),
+            // Without `//` it names no host (RFC 9110 §4.2.1); the path is
+            // not one.
+            parts.authority?,
             remove_dot_segments(parts.path),
             parts.query,
         )
@@ -371,6 +373,22 @@ mod tests {
         assert_eq!(follow(found, None, &Method::GET, &uri), None);
         let ftp = location("ftp://a/file");
         assert_eq!(follow(found, Some(&ftp), &Method::GET, &uri), None);
+    }
+
+    /// Its path must not be taken for the host the redirect leads to.
+    #[test]
+    fn a_location_with_a_scheme_and_no_host_is_not_followed() {
+        let uri: Uri = "https://a/x".parse().expect("a URI");
+        for text in [
+            "https:b",
+            "http:b/c",
+            "https:b:8443/c",
+            "https:/b",
+            "https:///b",
+        ] {
+            let followed = follow(StatusCode::FOUND, Some(&location(text)), &Method::GET, &uri);
+            assert_eq!(followed, None, "{text}");
+        }
     }
 
     #[test]
