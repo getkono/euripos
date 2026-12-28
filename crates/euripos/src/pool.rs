@@ -235,13 +235,7 @@ impl Dst {
         };
         let delay = race.map(|_| PINNED_DELAY);
         connect_to_first(pinned, delay, |address| {
-            // The port of the URL wins over the address's, unless it is the
-            // scheme's own, which a URL need not name.
-            let port = if address.port() == 0 || port != default_port {
-                port
-            } else {
-                address.port()
-            };
+            let port = pinned_port(address, port, default_port);
             async move { platform::connect(&literal(address), port, race).await }
         })
         .await
@@ -253,6 +247,16 @@ impl Dst {
     /// origin sends a `407` (RFC 9110 §15.5.8).
     fn refused(&self, status: StatusCode) -> bool {
         self.forwarded() && status == StatusCode::PROXY_AUTHENTICATION_REQUIRED
+    }
+}
+
+/// The port to connect to `address` on for a URL on `port`, which wins over the
+/// address's own unless it is `default_port`, the one a URL need not name.
+fn pinned_port(address: SocketAddr, port: u16, default_port: u16) -> u16 {
+    if address.port() == 0 || port != default_port {
+        port
+    } else {
+        address.port()
     }
 }
 
@@ -2332,7 +2336,8 @@ mod tests {
         BoxError, Dst, Form, GRACE, Hop, Http1Io, Http1Sender, Http2Sender, Io, Lease, Observed,
         Origin, Origins, PINNED_DELAY, POOL_IDLE, Pins, Pool, Progress, Refused, Resumes, Sent,
         Setting, Stay, StayFn, TokioExecutor, TokioIo, Unused, Wait, absolute_form,
-        connect_to_first, fails_over, http1, http2, literal, origin_form, platform, shared, unsent,
+        connect_to_first, fails_over, http1, http2, literal, origin_form, pinned_port, platform,
+        shared, unsent,
     };
     use crate::NetworkFacts;
     use crate::monitor::Reading;
@@ -2618,6 +2623,15 @@ mod tests {
             let proxied = pinned_route(uri, Setting::Fixed(proxy), &pins).await;
             assert!(proxied.stay.is_some(), "{host} at {addresses:?}");
         }
+    }
+
+    #[test]
+    fn the_port_of_a_pinned_address_replaces_only_a_default_one() {
+        let on = |port| ([192, 0, 2, 1], port).into();
+        assert_eq!(pinned_port(on(0), 443, 443), 443);
+        assert_eq!(pinned_port(on(8443), 443, 443), 8443);
+        assert_eq!(pinned_port(on(0), 9443, 443), 9443);
+        assert_eq!(pinned_port(on(8443), 9443, 443), 9443);
     }
 
     #[test]
