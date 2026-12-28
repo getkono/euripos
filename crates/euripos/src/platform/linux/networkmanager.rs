@@ -8,7 +8,9 @@ use std::pin::pin;
 
 use futures_core::Stream;
 use tokio::sync::watch;
+use tokio::time::{Instant, sleep};
 
+use super::{RETRY_MAX, retry_after};
 use crate::Metering;
 
 const DESTINATION: &str = "org.freedesktop.NetworkManager";
@@ -23,16 +25,41 @@ const INTERFACE: &str = "org.freedesktop.NetworkManager";
 pub(super) fn watch_metering() -> watch::Receiver<Metering> {
     let (tx, rx) = watch::channel(Metering::Unknown);
     tokio::spawn(async move {
-        let _ = async {
-            let connection = zbus::Connection::system().await?;
-            follow(&connection, DESTINATION, &tx).await
-        }
-        .await;
-        tx.send_replace(Metering::Unknown);
+        keep_following(zbus::Connection::system, DESTINATION, &tx).await;
         // Keep the sender, so the receiver reads `Unknown` rather than closed.
         std::future::pending::<()>().await;
     });
     rx
+}
+
+/// [`follow`] `destination` on the bus `connect` reaches, on a new connection
+/// each time one fails. Returns only where the first cannot be made: a host
+/// with no bus, which is not asked for one again.
+async fn keep_following<C>(connect: impl Fn() -> C, destination: &str, tx: &watch::Sender<Metering>)
+where
+    C: Future<Output = zbus::Result<zbus::Connection>>,
+{
+    let Ok(mut connection) = connect().await else {
+        tx.send_replace(Metering::Unknown);
+        return;
+    };
+    let mut failures = 0;
+    loop {
+        let since = Instant::now();
+        let _ = follow(&connection, destination, tx).await;
+        tx.send_replace(Metering::Unknown);
+        if since.elapsed() > RETRY_MAX {
+            // It worked for a while, so this is a new failure.
+            failures = 0;
+        }
+        connection = loop {
+            failures += 1;
+            sleep(retry_after(failures)).await;
+            if let Ok(connection) = connect().await {
+                break connection;
+            }
+        };
+    }
 }
 
 /// Publish to `tx` the `Metered` of whichever process owns `destination`
@@ -105,13 +132,20 @@ pub(super) fn metering(value: u32) -> Metering {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::future::poll_fn;
+    use std::io::{BufRead as _, BufReader};
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::process::{Child, Command, Stdio};
     use std::sync::Arc;
     use std::time::Duration;
 
+    use futures_core::Stream as _;
     use tokio::sync::watch;
     use tokio::time::timeout;
 
-    use super::{follow, metering};
+    use super::{DESTINATION, follow, keep_following, metering};
     use crate::Metering;
 
     // The owner-tracking path, against a name this test owns on the session
@@ -156,6 +190,117 @@ mod tests {
         assert_eq!(*rx.borrow_and_update(), Metering::Unknown);
 
         follower.abort();
+    }
+
+    /// A message bus of its own at `path`, killed on drop; `None` where the
+    /// host has no `dbus-daemon`, except in CI, whose Linux jobs have one.
+    fn bus(path: &Path) -> Option<Bus> {
+        let _ = std::fs::remove_file(path);
+        let daemon = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address"])
+            .arg(format!("--address=unix:path={}", path.display()))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let mut daemon = match daemon {
+            Ok(daemon) => Bus(daemon),
+            Err(error) => {
+                assert!(std::env::var_os("CI").is_none(), "dbus-daemon: {error}");
+                return None;
+            }
+        };
+        // It prints its address once it listens.
+        let mut address = String::new();
+        let output = daemon.0.stdout.take().unwrap();
+        BufReader::new(output).read_line(&mut address).unwrap();
+        assert!(address.starts_with("unix:path="), "{address}");
+        Some(daemon)
+    }
+
+    struct Bus(Child);
+
+    impl Drop for Bus {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn builder(address: &str) -> zbus::connection::Builder<'static> {
+        zbus::connection::Builder::address(address)
+    }
+
+    /// A stand-in for `NetworkManager` on the bus at `address`, as `name`: it
+    /// answers every call, which are all for its properties, that it is
+    /// metered.
+    async fn manager(address: &str, name: &'static str) -> tokio::task::JoinHandle<()> {
+        let mut calls = builder(address)
+            .name(name)
+            .build_message_stream()
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            while let Some(Ok(call)) = poll_fn(|cx| Pin::new(&mut calls).poll_next(cx)).await {
+                let header = call.header();
+                if header.message_type() == zbus::message::Type::MethodCall {
+                    let properties = HashMap::from([("Metered", zbus::Variant::U32(1))]);
+                    let bus = zbus::Connection::from(&calls);
+                    let _ = bus.reply(&header, &properties).await;
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn metering_is_followed_again_once_the_bus_is_back() {
+        const NAME: &str = "org.euripos.Test";
+        let path = std::env::temp_dir().join(format!("euripos-bus-{}", std::process::id()));
+        let address = format!("unix:path={}", path.display());
+        let Some(first) = bus(&path) else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        let serving = manager(&address, NAME).await;
+        let (tx, mut rx) = watch::channel(Metering::Unknown);
+        let connect = {
+            let address = address.clone();
+            move || builder(&address).build()
+        };
+        let follower = tokio::spawn(async move { keep_following(connect, NAME, &tx).await });
+        let mut reads = async |metering| {
+            timeout(Duration::from_secs(30), rx.wait_for(|now| *now == metering))
+                .await
+                .expect("the metering is followed")
+                .unwrap();
+        };
+        reads(Metering::Metered).await;
+
+        drop(first);
+        reads(Metering::Unknown).await;
+        serving.abort();
+
+        let _second = bus(&path).unwrap();
+        let _serving = manager(&address, NAME).await;
+        reads(Metering::Metered).await;
+
+        follower.abort();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_host_without_a_bus_is_not_asked_again() {
+        let (tx, mut rx) = watch::channel(Metering::Unknown);
+        let absent = || async { Err(zbus::Error::InvalidReply) };
+        // Returns, rather than waiting to try again.
+        timeout(
+            Duration::from_secs(30),
+            keep_following(absent, DESTINATION, &tx),
+        )
+        .await
+        .unwrap();
+        // The answer is in.
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), Metering::Unknown);
     }
 
     #[test]

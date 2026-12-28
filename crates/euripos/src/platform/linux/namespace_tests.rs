@@ -195,6 +195,48 @@ fn a_route_change_is_followed() {
     });
 }
 
+// RFC 5549 and RFC 8950: an IPv4 route through an IPv6 router, as FRR and
+// systemd-networkd install.
+#[test]
+fn an_ipv6_next_hop_of_the_ipv4_route_is_followed() {
+    in_namespace(
+        "an_ipv6_next_hop_of_the_ipv4_route_is_followed",
+        async || {
+            uplink();
+            ip("address add 192.0.2.7/24 dev uplink");
+            ip("-4 route add default via inet6 fe80::1 dev uplink");
+            let (monitor, mut changes, home) = monitor();
+            assert_eq!(home.ipv4, IpAvailability::Available);
+
+            ip("-4 route replace default via inet6 fe80::2 dev uplink");
+            moves(monitor, &mut changes, &home).await;
+        },
+    );
+}
+
+// Each is the kernel's answer that nothing routes there, with an `errno` of
+// its own; none is a failure to answer.
+#[test]
+fn a_route_that_refuses_traffic_is_no_route() {
+    in_namespace("a_route_that_refuses_traffic_is_no_route", async || {
+        uplink();
+        ip("address add 192.0.2.7/24 dev uplink");
+        ip("address add 2001:db8:1::7/64 dev uplink nodad");
+        let mut source = network_source().await.unwrap();
+        for kind in ["", "unreachable", "prohibit", "blackhole", "throw"] {
+            if !kind.is_empty() {
+                ip(&format!("-4 route add {kind} default"));
+                ip(&format!("-6 route add {kind} default"));
+            }
+            let facts = source.observe();
+            assert_eq!(facts.ipv4, IpAvailability::Unavailable, "{kind}");
+            assert_eq!(facts.ipv6, IpAvailability::Unavailable, "{kind}");
+            ip("-4 route flush root default");
+            ip("-6 route flush root default");
+        }
+    });
+}
+
 // The route names no source address, so the kernel takes the link's first,
 // and removing that one changes no route outside the local table.
 #[test]
