@@ -349,6 +349,7 @@ The reqwest-parity features (#8) add the knobs whose right value only the caller
 | `cookie_store` (default off) | reqwest's `cookie_store`; a session behind a login needs it, and a plain client sends no cookie it was not given ([parity.md](parity.md), "Cookies") |
 | `default_headers` and `user_agent` (default: none) | reqwest's `default_headers` and `user_agent`; some servers refuse a request without a `User-Agent`, and only the app knows its name ([parity.md](parity.md), "Default headers and User-Agent") |
 | `proxy(Proxy)` and `no_proxy()` (default: the platform's proxy) | reqwest's `proxy` and `no_proxy`; a network reachable only through a proxy, or a proxy that needs credentials, has no other way in ([proxy.md](proxy.md)) |
+| `resolve` (default: every host is looked up) | reqwest's `resolve` and `resolve_to_addrs`; a test or a move to a new server has to reach a name where DNS does not lead yet, with TLS still checking that name ([parity.md](parity.md), "Addresses for a host") |
 | `extra_root_certificates` and `only_root_certificates` (default: the platform's roots) | reqwest's `tls_certs_merge` and `tls_certs_only`; a server whose certificate a private CA issued has no other way in ([tls.md](tls.md), "Root certificates") |
 | `identity(Identity)` (default: none) | reqwest's `identity`; a server that requires mutual TLS has no other way in ([tls.md](tls.md), "Client certificate") |
 

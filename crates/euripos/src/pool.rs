@@ -38,7 +38,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -87,6 +87,39 @@ const UNPROCESSED_RETRIES: usize = 3;
 /// after one second, and after two more (RFC 6298 §2).
 const GRACE: Duration = Duration::from_secs(3);
 
+/// How long after an attempt at one of a pinned host's addresses the next one
+/// starts, where attempts are raced and that one has not failed first: the
+/// delay `platform::race` leaves between the addresses it looks up.
+const PINNED_DELAY: Duration = Duration::from_millis(250);
+
+/// The addresses the caller gave for hosts, which are connected to in place of
+/// those a lookup of the host would find. See docs/design/parity.md,
+/// "Addresses for a host".
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Pins(HashMap<String, Arc<[SocketAddr]>>);
+
+impl Pins {
+    /// Pins `host` to `addresses`, in place of those it had. Does nothing for
+    /// an IP address, which is not looked up.
+    pub(crate) fn insert(&mut self, host: &str, addresses: impl IntoIterator<Item = SocketAddr>) {
+        let host = without_root(host);
+        if host.parse::<IpAddr>().is_err() {
+            self.0
+                .insert(host.to_ascii_lowercase(), addresses.into_iter().collect());
+        }
+    }
+
+    /// The addresses of `host`, a lowercase name.
+    fn get(&self, host: &str) -> Option<Arc<[SocketAddr]>> {
+        self.0.get(without_root(host)).cloned()
+    }
+}
+
+/// `host` without the dot that ends a fully qualified name.
+fn without_root(host: &str) -> &str {
+    host.strip_suffix('.').unwrap_or(host)
+}
+
 /// An origin, the proxy it is reached through and the stay on a network it is
 /// reached in: the pool key, and what the connector connects to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -97,6 +130,9 @@ pub(crate) struct Dst {
     port: u16,
     /// The proxy, when the origin is reached through one.
     proxy: Option<Hop>,
+    /// The addresses of the host to connect to, the proxy or else the origin,
+    /// where the caller pinned it. Never looked up then, even when empty.
+    pinned: Option<Arc<[SocketAddr]>>,
     /// The stay a connection to it belongs to. `None` where the platform does
     /// not report the network, or the connection does not leave the host.
     stay: Option<Stay>,
@@ -132,28 +168,39 @@ impl Dst {
             host: host.to_ascii_lowercase(),
             port: proxy::port(authority)?.unwrap_or(if tls { 443 } else { 80 }),
             proxy: None,
+            pinned: None,
             stay: None,
         })
     }
 
-    /// The origin reached by each route `setting` gives it during `stay`, in
-    /// the order to try them. Never empty.
+    /// The origin reached by each route `setting` gives it during `stay`, at
+    /// the addresses `pins` has for the first host of that route, in the order
+    /// to try them. Never empty.
     pub(crate) async fn routes(
         self,
         setting: &Setting,
+        pins: &Pins,
         stay: Option<Stay>,
     ) -> Result<Vec<Self>, Error> {
         let routes = setting.routes(self.tls, &self.host, self.port).await?;
         Ok(routes
             .into_iter()
-            .map(|proxy| Self {
-                // A proxy on this host still sends the request on over the
-                // network.
-                stay: stay
-                    .clone()
-                    .filter(|_| proxy.is_some() || !is_loopback(&self.host)),
-                proxy,
-                ..self.clone()
+            .map(|proxy| {
+                let pinned = pins.get(proxy.as_ref().map_or(&self.host, |proxy| &proxy.host));
+                let on_this_host = match &pinned {
+                    Some(addresses) => addresses
+                        .iter()
+                        .all(|address| address.ip().to_canonical().is_loopback()),
+                    None => is_loopback(&self.host),
+                };
+                Self {
+                    // A proxy on this host still sends the request on over the
+                    // network.
+                    stay: stay.clone().filter(|_| proxy.is_some() || !on_this_host),
+                    proxy,
+                    pinned,
+                    ..self.clone()
+                }
             })
             .collect())
     }
@@ -170,9 +217,34 @@ impl Dst {
     }
 
     /// Whether the origin's HTTPS records may say where to connect: it speaks
-    /// TLS, and is reached directly and over the network.
+    /// TLS, and is reached directly and over the network. Where the caller
+    /// pinned it, that is where to connect.
     fn reads_https_records(&self) -> bool {
-        self.tls && self.proxy.is_none() && !is_loopback(&self.host)
+        self.tls && self.proxy.is_none() && self.pinned.is_none() && !is_loopback(&self.host)
+    }
+
+    /// Opens a connection to the first host of the route: the proxy, or else
+    /// the origin.
+    async fn connect(&self, race: Option<Race<'_>>) -> Result<platform::Stream, Error> {
+        let (host, port, default_port) = match &self.proxy {
+            Some(proxy) => (&proxy.host, proxy.port, 80),
+            None => (&self.host, self.port, if self.tls { 443 } else { 80 }),
+        };
+        let Some(pinned) = &self.pinned else {
+            return platform::connect(host, port, race).await;
+        };
+        let delay = race.map(|_| PINNED_DELAY);
+        connect_to_first(pinned, delay, |address| {
+            // The port of the URL wins over the address's, unless it is the
+            // scheme's own, which a URL need not name.
+            let port = if address.port() == 0 || port != default_port {
+                port
+            } else {
+                address.port()
+            };
+            async move { platform::connect(&literal(address), port, race).await }
+        })
+        .await
     }
 
     /// Whether `status` is a proxy's refusal of a request sent to it whole.
@@ -181,6 +253,70 @@ impl Dst {
     /// origin sends a `407` (RFC 9110 §15.5.8).
     fn refused(&self, status: StatusCode) -> bool {
         self.forwarded() && status == StatusCode::PROXY_AUTHENTICATION_REQUIRED
+    }
+}
+
+/// The IP address of `address` as a host to connect to, with its IPv6 zone.
+fn literal(address: SocketAddr) -> String {
+    match address {
+        SocketAddr::V6(v6) if v6.scope_id() != 0 => format!("{}%{}", v6.ip(), v6.scope_id()),
+        _ => address.ip().to_string(),
+    }
+}
+
+/// The connection `attempt` makes to the first of `addresses` it can, trying
+/// them in order: each once the one before has failed or, with a `delay`, has
+/// taken that long. Attempts still in progress then go on, and are dropped once
+/// one is made.
+async fn connect_to_first<T, F>(
+    addresses: &[SocketAddr],
+    delay: Option<Duration>,
+    attempt: impl Fn(SocketAddr) -> F,
+) -> Result<T, Error>
+where
+    F: Future<Output = Result<T, Error>>,
+{
+    let mut untried = addresses.iter();
+    let mut attempts = Vec::new();
+    let mut started = 0;
+    let mut failure = None;
+    loop {
+        if let Some(&address) = untried.next() {
+            started += 1;
+            attempts.push((started, Box::pin(attempt(address))));
+        } else if attempts.is_empty() {
+            return Err(failure.unwrap_or_else(|| {
+                Error::with_source(ErrorKind::Connect, "the host is pinned to no address")
+            }));
+        }
+        let next_at = delay
+            .filter(|_| untried.len() > 0)
+            .map(|delay| Instant::now() + delay);
+        loop {
+            let finished = poll_fn(|cx| {
+                for index in 0..attempts.len() {
+                    if let Poll::Ready(result) = attempts[index].1.as_mut().poll(cx) {
+                        return Poll::Ready((attempts.remove(index).0, result));
+                    }
+                }
+                Poll::Pending
+            });
+            tokio::select! {
+                biased;
+                (number, result) = finished => match result {
+                    Ok(connection) => return Ok(connection),
+                    Err(error) => {
+                        failure = Some(error);
+                        // An earlier one leaves the latest its delay.
+                        if number == started || attempts.is_empty() {
+                            break;
+                        }
+                    }
+                },
+                () = tokio::time::sleep_until(next_at.unwrap_or_else(Instant::now)),
+                    if next_at.is_some() => break,
+            }
+        }
     }
 }
 
@@ -1313,16 +1449,12 @@ impl Service<Dst> for Connector {
         } = self.clone();
         let meter = dst.stay.clone().map(|stay| Meter::new(estimator, stay));
         Box::pin(async move {
-            let (host, port) = match &dst.proxy {
-                Some(proxy) => (proxy.host.as_str(), proxy.port),
-                None => (dst.host.as_str(), dst.port),
-            };
             let race = racing.as_deref().map(|racing| Race {
                 racing,
                 records: dst.reads_https_records(),
             });
             let (tcp, path) = until(deadline(timeouts.connect), TimeoutKind::Connect, async {
-                let tcp = platform::connect(host, port, race).await?;
+                let tcp = dst.connect(race).await?;
                 let path = path(&tcp);
                 let tcp = Observed::new(tcp, meter.clone(), platform::round_trip_time);
                 let raw = match &dst.proxy {
@@ -2198,9 +2330,9 @@ fn host_header(authority: &Authority, scheme: Option<&Scheme>) -> String {
 mod tests {
     use super::{
         BoxError, Dst, Form, GRACE, Hop, Http1Io, Http1Sender, Http2Sender, Io, Lease, Observed,
-        Origin, Origins, POOL_IDLE, Pool, Progress, Refused, Resumes, Sent, Setting, Stay, StayFn,
-        TokioExecutor, TokioIo, Unused, Wait, absolute_form, fails_over, http1, http2, origin_form,
-        platform, shared, unsent,
+        Origin, Origins, PINNED_DELAY, POOL_IDLE, Pins, Pool, Progress, Refused, Resumes, Sent,
+        Setting, Stay, StayFn, TokioExecutor, TokioIo, Unused, Wait, absolute_form,
+        connect_to_first, fails_over, http1, http2, literal, origin_form, platform, shared, unsent,
     };
     use crate::NetworkFacts;
     use crate::monitor::Reading;
@@ -2354,6 +2486,7 @@ mod tests {
                 host: "example.com".into(),
                 port: 443,
                 proxy: None,
+                pinned: None,
                 stay: None,
             }
         );
@@ -2365,6 +2498,7 @@ mod tests {
                 host: "::1".into(),
                 port: 8080,
                 proxy: None,
+                pinned: None,
                 stay: None,
             }
         );
@@ -2372,7 +2506,11 @@ mod tests {
 
     /// The one route `setting` gives `dst`.
     async fn route(dst: &Dst, setting: Setting) -> Dst {
-        let mut routes = dst.clone().routes(&setting, None).await.expect("routed");
+        let mut routes = dst
+            .clone()
+            .routes(&setting, &Pins::default(), None)
+            .await
+            .expect("routed");
         assert_eq!(routes.len(), 1);
         routes.remove(0)
     }
@@ -2416,6 +2554,159 @@ mod tests {
         let proxy = crate::Proxy::new("http://proxy.example:3128").expect("proxy");
         let tunnelled = route(&origin("https://example.com/"), Setting::Fixed(proxy)).await;
         assert!(!tunnelled.reads_https_records());
+    }
+
+    fn pins(host: &str, addresses: &[&str]) -> Pins {
+        let mut pins = Pins::default();
+        let addresses = addresses
+            .iter()
+            .map(|address| address.parse().expect("an address"));
+        pins.insert(host, addresses);
+        pins
+    }
+
+    #[test]
+    fn a_name_is_pinned_whatever_its_case_and_final_dot_and_an_ip_address_is_not() {
+        for host in ["Pinned.test", "pinned.TEST."] {
+            let pins = pins(host, &["192.0.2.1:0"]);
+            assert!(pins.get("pinned.test").is_some(), "{host}");
+            assert!(pins.get("pinned.test.").is_some(), "{host}");
+            assert!(pins.get("www.pinned.test").is_none(), "{host}");
+        }
+        for host in ["192.0.2.9", "2001:db8::9"] {
+            assert!(pins(host, &["192.0.2.1:0"]).get(host).is_none(), "{host}");
+        }
+    }
+
+    /// The route of the origin `uri` names with `pins`, on a network.
+    async fn pinned_route(uri: &'static str, setting: Setting, pins: &Pins) -> Dst {
+        let (_number, network) = network();
+        let origin = Dst::from_uri(&Uri::from_static(uri)).expect("origin");
+        let routes = origin.routes(&setting, pins, network()).await;
+        routes.expect("routed").remove(0)
+    }
+
+    #[tokio::test]
+    async fn a_pinned_host_reads_no_https_records() {
+        for addresses in [&["192.0.2.1:0"][..], &[]] {
+            let pins = pins("example.com", addresses);
+            let pinned = pinned_route("https://example.com/", Setting::Direct, &pins).await;
+            assert!(!pinned.reads_https_records());
+            let other = pinned_route("https://www.example.com/", Setting::Direct, &pins).await;
+            assert!(other.reads_https_records());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_addresses_of_a_pinned_host_say_whether_its_connection_leaves_this_host() {
+        for (host, addresses, leaves) in [
+            ("example.com", &["192.0.2.1:0"][..], true),
+            ("example.com", &["127.0.0.1:0", "192.0.2.1:0"], true),
+            ("example.com", &["127.0.0.1:0", "[::1]:0"], false),
+            ("example.com", &["[::ffff:127.0.0.1]:0"], false),
+            ("localhost", &["192.0.2.1:0"], true),
+        ] {
+            let pins = pins(host, addresses);
+            let uri = if host == "localhost" {
+                "http://localhost/"
+            } else {
+                "http://example.com/"
+            };
+            let direct = pinned_route(uri, Setting::Direct, &pins).await;
+            assert_eq!(direct.stay.is_some(), leaves, "{host} at {addresses:?}");
+            let proxy = crate::Proxy::new("http://proxy.example").expect("proxy");
+            let proxied = pinned_route(uri, Setting::Fixed(proxy), &pins).await;
+            assert!(proxied.stay.is_some(), "{host} at {addresses:?}");
+        }
+    }
+
+    #[test]
+    fn a_pinned_address_keeps_its_ipv6_zone() {
+        let v6 = |zone| {
+            let ip = "fe80::1".parse().expect("an address");
+            literal(std::net::SocketAddrV6::new(ip, 0, 0, zone).into())
+        };
+        assert_eq!(v6(0), "fe80::1");
+        assert_eq!(v6(3), "fe80::1%3");
+        assert_eq!(literal(([192, 0, 2, 1], 80).into()), "192.0.2.1");
+    }
+
+    /// Tries one address for each of `outcomes`, told apart by port, which
+    /// takes so many milliseconds to connect or to fail. The index of the one
+    /// connected to, if any, and when each attempt started.
+    async fn try_each(
+        outcomes: &[(u64, bool)],
+        delay: Option<Duration>,
+    ) -> (Result<usize, ErrorKind>, Vec<u128>) {
+        let addresses: Vec<std::net::SocketAddr> = (0..outcomes.len())
+            .map(|index| ([192, 0, 2, 1], u16::try_from(index).expect("few")).into())
+            .collect();
+        let start = tokio::time::Instant::now();
+        let started = std::cell::RefCell::new(Vec::new());
+        let connected = connect_to_first(&addresses, delay, |address| {
+            started.borrow_mut().push(start.elapsed().as_millis());
+            let index = usize::from(address.port());
+            let (takes, connects) = outcomes[index];
+            async move {
+                tokio::time::sleep(Duration::from_millis(takes)).await;
+                if connects {
+                    Ok(index)
+                } else {
+                    Err(Error::with_source(ErrorKind::Connect, "refused"))
+                }
+            }
+        })
+        .await;
+        (
+            connected.map_err(|error| error.kind()),
+            started.into_inner(),
+        )
+    }
+
+    /// Whether each of `started` is as `expected`, up to 5 ms late: tokio's
+    /// timer rounds up to its next millisecond.
+    #[track_caller]
+    fn assert_started(started: &[u128], expected: &[u128]) {
+        let same = started.len() == expected.len()
+            && started
+                .iter()
+                .zip(expected)
+                .all(|(at, due)| (*due..*due + 5).contains(at));
+        assert!(same, "started {started:?}, expected {expected:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinned_addresses_are_tried_in_turn_without_a_race() {
+        let outcomes = [(1000, false), (1000, true), (0, true)];
+        let (connected, started) = try_each(&outcomes, None).await;
+        assert_eq!(connected, Ok(1));
+        assert_started(&started, &[0, 1000]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn raced_pinned_addresses_are_tried_a_delay_apart() {
+        // The first is slow and still wins; the third is never needed.
+        let outcomes = [(400, true), (1000, true), (0, true)];
+        let (connected, started) = try_each(&outcomes, Some(PINNED_DELAY)).await;
+        assert_eq!(connected, Ok(0));
+        assert_started(&started, &[0, 250]);
+
+        // The second fails at once, so the third does not wait; the first,
+        // failing later, does not hurry the fourth.
+        let outcomes = [(300, false), (0, false), (9000, true), (0, true)];
+        let (connected, started) = try_each(&outcomes, Some(PINNED_DELAY)).await;
+        assert_eq!(connected, Ok(3));
+        assert_started(&started, &[0, 250, 250, 500]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinned_addresses_that_all_fail_fail_the_connection() {
+        for delay in [None, Some(PINNED_DELAY)] {
+            let (connected, started) = try_each(&[(10, false), (10, false)], delay).await;
+            assert_eq!(connected, Err(ErrorKind::Connect));
+            assert_eq!(started.len(), 2);
+            assert_eq!(try_each(&[], delay).await.0, Err(ErrorKind::Connect));
+        }
     }
 
     /// Answers every connection with one `200 OK` whose body is `body`,
@@ -2476,6 +2767,7 @@ mod tests {
                     port,
                     auth: None,
                 }),
+                pinned: None,
                 stay: None,
             })
             .collect()
@@ -2807,11 +3099,15 @@ mod tests {
             ("http://[::1]/", false),
         ] {
             let dst = || Dst::from_uri(&uri.parse().expect("uri")).expect("origin");
-            let direct = dst().routes(&Setting::Direct, network()).await;
+            let direct = dst()
+                .routes(&Setting::Direct, &Pins::default(), network())
+                .await;
             assert_eq!(direct.expect("routed")[0].stay.is_some(), leaves, "{uri}");
             // A proxy on this host sends it on over the network.
             let proxy = crate::Proxy::new("http://127.0.0.1:3128").expect("proxy");
-            let proxied = dst().routes(&Setting::Fixed(proxy), network()).await;
+            let proxied = dst()
+                .routes(&Setting::Fixed(proxy), &Pins::default(), network())
+                .await;
             assert!(proxied.expect("routed")[0].stay.is_some(), "{uri}");
         }
     }
@@ -3692,6 +3988,7 @@ mod tests {
                     port,
                     auth: None,
                 }),
+                pinned: None,
                 stay: None,
             })
             .collect();
