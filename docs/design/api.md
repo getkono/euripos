@@ -273,6 +273,8 @@ Both calls return at once and need no runtime. A closed connection's socket goes
 
 The network monitor is not suspended. It is one per process, serves other clients and `watch_network_facts` too, sets a timer only while a change settles, and has to have seen a change of network by the time the client resumes.
 
+On Android the pool also drops its connections without a call from the app, when Doze or App Standby stops blocking its traffic ([android.md](android.md), "Resume after Doze"). That neither suspends nor resumes the client.
+
 #### Calling them from an app
 
 | Platform | `suspend` | `resume` |

@@ -126,7 +126,7 @@ A connection made on a network the device has left is usually dead, and nothing 
 - A client used on several runtimes, or on one that is not driven, never hands such a connection out (`docs/baseline.md`, "Idle connections").
 - The old network may still work: a cable plugged in beside Wi-Fi, or a VPN that starts, changes the default route and breaks nothing.
 - No timer while no connection is idle and no request is in flight.
-- Whether to send a failed request again is the retry policy's decision (#7). Apple's events on one connection are the next section's. `Client::suspend` and `Client::resume` do not: they drop the pool's entries and end no stay, so a request in flight does not fail for them ([api.md](api.md), "Lifecycle").
+- Whether to send a failed request again is the retry policy's decision (#7). Apple's events on one connection are the next section's. `Client::suspend` and `Client::resume` do not: they drop the pool's entries and end no stay, so a request in flight does not fail for them ([api.md](api.md), "Lifecycle"). Neither does the end of a block on the app's traffic, which drops the entries too ([android.md](android.md), "Resume after Doze").
 
 ### Alternatives
 

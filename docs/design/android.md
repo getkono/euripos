@@ -214,7 +214,9 @@ In Doze and App Standby the platform blocks the app's network traffic. Connectio
 ### Constraints
 
 - The monitor's events are internal. The pool follows the network (#6), and a caller of `Client::watch_network_facts` sees only facts that differ, so a resume on the same network does not reach it.
-- What the pool does on resume is correctness, tested deterministically (#214; `docs/scope.md`, Principle 3).
+- What the pool does on a resume is correctness, on by default and tested deterministically (`docs/scope.md`, Principle 3).
+- A request in flight may be on a connection that survived: a short block outlasts few timeouts of a server or a NAT.
+- A runtime that is not driven closes nothing, and its connections must not be handed out all the same.
 
 ### Alternatives
 
@@ -226,19 +228,47 @@ For how the monitor tells a resume:
 1. A count of ended blocks, kept by the platform module as each report arrives and read with every reading; a reading whose count differs from the one published last is a resume.
 2. A `blocked` state in each reading, compared between two readings.
 
+For the pool's connections on a resume:
+1. The pool drops every entry, as `Client::suspend` does.
+2. The stay on the network ends, as when the network is left.
+3. The pool probes each idle connection before it is used.
+
+For a request that has no connection yet:
+1. It starts over.
+2. It goes on waiting for the connection it asked for.
+
 ### Choice
 
 Option 1 in each. A block ends where a report on the same network clears the blocked status the report before it set, and every report is counted as it arrives. A reading with a new count on the same network is published at once, without the confirmation a new network needs, as any fact on the same network is; readings folded into one change carry the count, so a resume between them is still `Resumed`. The end of a block on another network, or with none, is that network's `Changed`, or `Lost`. The count is internal to the monitor and stays out of `NetworkFacts`, whose `Debug`, `PartialEq` and `Hash` cover only what its getters return.
 
+The pool reads the count from the monitor's last reading (`monitor::Resumes`) each time it looks at its entries: before a connection is handed out, when a request ends, and when the task that closes idle connections wakes, which a resume makes it do. Where the count has moved, it drops every entry first:
+
+| At the resume | What happens |
+|---|---|
+| Idle connections | They close, and no later request is given one |
+| A request in flight, its response body included | It goes on under its timeouts, on the connection it has. No later request uses that connection, an HTTP/2 one included, and it closes when the last request on it ends |
+| A request that has no connection yet | Its attempts and handshakes in progress stop, a race among them ([happy-eyeballs.md](happy-eyeballs.md)), and it starts over by the same route, with a new connect timeout. None of it was sent. The total timeout runs on |
+| Later requests | They use connections made since |
+
+This holds for every connection of the pool, one to this host included, and for a client that is suspended.
+
 ### Rationale
 
-The blocked status is the platform's own statement that this app's traffic is blocked, and it covers Doze, App Standby and background restrictions alike, where the idle broadcast (option 2) covers Doze alone and says nothing about this app. Publishing the end as its own event lets the pool tell a resume from a metering change without comparing facts. The pool does not respond to it yet (#214). An app that calls `Client::suspend` and `Client::resume` ("App lifecycle") has no connection idle through Doze to begin with: it is in the background by then.
+The blocked status is the platform's own statement that this app's traffic is blocked, and it covers Doze, App Standby and background restrictions alike, where the idle broadcast (option 2) covers Doze alone and says nothing about this app. Publishing the end as its own event lets the pool tell a resume from a metering change without comparing facts. An app that calls `Client::suspend` and `Client::resume` ("App lifecycle") has no connection idle through Doze to begin with: it is in the background by then.
 
 A blocked state (option 2) is lost whenever a block and its end fall between two readings: within one 50 ms settle window, as when a frozen app thaws, the reading after the block equals the one before it, and two published readings folded into one change compare unblocked to unblocked. A count only grows, so neither hides it.
+
+Closing the idle connections costs a handshake for each origin used again, where one that was dead costs the read-stall timeout. Ending the stay (option 2) would also fail each request in flight after 3 s without progress, a slow answer on a connection that works among them, and here the network is not gone. A probe (option 3) costs a round trip on a live connection and a timeout on a dead one, and HTTP/1.1 has none. The cost of leaving a request in flight alone is that one whose connection died silently waits for its timeout.
+
+A request without a connection is not left alone, as it is at a `suspend` unless it is racing: there nothing says that traffic was stopped, and here the platform does. The packets of its attempt were dropped, and TCP sends the next one after a wait that doubles each time, so a new attempt is sooner. A connection another request was making may date from before the block. Nothing was sent, so starting over repeats nothing.
+
+Coverage gaps: neither the failure nor the fix has been seen on a device or an emulator; the tests stand in for the monitor (#183, #55). A resume is published at least 50 ms after the block ends, once the signals settle, and a request sent in that time can still be given a connection from before the block.
 
 ### Validated by
 
 `monitor::tests::the_end_of_a_block_on_the_same_network_is_a_resume`, `the_end_of_a_block_is_published_without_confirmation`, `a_block_ended_within_one_settle_window_is_a_resume` and `a_block_and_its_end_folded_into_one_change_are_a_resume`; `platform::android::tests::the_end_of_a_block_on_the_same_network_counts_as_a_resume`. Real Doze: #55.
+
+The pool, on every platform: `monitor::tests::only_the_end_of_a_block_is_a_resume_to_the_pool`, and with a stand-in for the monitor `pool::tests::a_connection_idle_through_a_block_is_not_used_after_it`, `an_idle_connection_closes_when_a_block_ends`, `an_http1_connection_in_use_when_a_block_ends_is_not_reused`, `an_h2_connection_in_use_when_a_block_ends_keeps_its_request_and_takes_no_more`, `a_request_still_connecting_when_a_block_ends_starts_over` and `a_connection_handed_out_as_a_block_ends_is_not_reused`, which ends 200 blocks while a request takes the idle connection.
 
 ## App lifecycle
 
