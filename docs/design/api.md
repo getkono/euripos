@@ -376,7 +376,7 @@ API quality and platform-agnosticism are checked statically (Principle 1), or th
 
 ### Constraints
 
-- Every gate is a mise task that CI runs (CONTRIBUTING.md, "Tasks").
+- Every gate is a mise task that CI runs; `vibe-check.toml` adds what no task covers (CONTRIBUTING.md, "Tasks").
 - A gate that never fails proves nothing: each is shown to reject a violation.
 - `cargo public-api` reads rustdoc JSON, which needs a pinned nightly (`EURIPOS_API_NIGHTLY`). `cargo-semver-checks` reads it too, from a pinned stable release (`EURIPOS_SEMVER_TOOLCHAIN`).
 
@@ -392,7 +392,7 @@ For the `cfg` lint:
 | Gate | Task | CI job | Seeded violation (`mise run gates:selftest`) |
 |---|---|---|---|
 | clippy pedantic, warnings denied | `lint:clippy` | `check` | a public `fn -> u8` without `#[must_use]` (`must_use_candidate`, pedantic only) |
-| rustdoc, warnings denied | `docs:check` | `check` | (rustc's own `-D warnings`) |
+| rustdoc, warnings denied | `docs:check`; with all features, `rust.docs` in `vibe-check.toml` | `check`; `vibe-check` | (rustc's own `-D warnings`) |
 | Public API snapshot | `api:check`; `api:bless` rewrites it | `check` | a new public function |
 | No `cfg` on a public item | `api:cfg` (`scripts/lint-public-cfg`) for this host's OSes; `api:cfg:render` per host, then `api:cfg:diff` for every OS | `check`; `api-cfg-render` and `api-cfg` | a public function behind `cfg(target_os = "linux")`, and one behind `cfg(feature)`; across hosts, an iOS render with one more public function, and a missing Windows render |
 | cargo-semver-checks | `api:semver [base]` | `semver` | a baseline with one more public function (`function_missing`) |

@@ -3,8 +3,7 @@ import "package://github.com/jdx/hk/releases/download/v2.7.0/hk@2.7.0#/Builtins.
 // Using a coding agent? See https://hk.jdx.dev/agents
 
 // Git hooks: `hk install` once per clone. CI runs the same gates through
-// `mise run check` and `mise run commits:check`, so a hook is a shortcut, not
-// the gate.
+// `mise run check` and vibe-check, so a hook is a shortcut, not the gate.
 
 local linters = new Mapping {
     ["cargo_clippy"] = Builtins.cargo_clippy

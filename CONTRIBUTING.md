@@ -10,7 +10,9 @@
 
 ## Tasks
 
-mise is the task interface. CI runs these same tasks, so a green `mise run check` locally is the same gate CI applies on the host.
+mise is the task interface. CI runs these same tasks, so a green `mise run check` locally is the same gate CI's `check` job applies on the host.
+
+The `vibe-check` job adds what no task covers. [vibe-check.toml](vibe-check.toml) lists its checks: rustdoc, the doctests and the MSRV build of the libraries and binaries with all features, and the branch's commit messages, which `mise run commits:check` checks locally. A check that another job makes stays off there, with that job named beside it.
 
 | Task | What it runs |
 |---|---|
@@ -62,7 +64,7 @@ mise is the task interface. CI runs these same tasks, so a green `mise run check
 
 ## MSRV
 
-Edition 2024. The minimum supported Rust version is `rust-version` in the root `Cargo.toml`: the stable release two minor versions behind the current stable when it was last set (1.97 while 1.99 is stable). The `msrv` CI job checks it.
+Edition 2024. The minimum supported Rust version is `rust-version` in the root `Cargo.toml`: the stable release two minor versions behind the current stable when it was last set (1.97 while 1.99 is stable). The `msrv` CI job checks it with default features, and the `vibe-check` job checks the libraries and binaries with all features.
 
 Raising it is a minor change, not a breaking one: use `build(msrv): ...`, never `feat!`, and the changelog records it. The development toolchain in `rust-toolchain.toml` is separate: it floats on the latest stable release, and what a new release breaks is fixed in a pull request of its own.
 
