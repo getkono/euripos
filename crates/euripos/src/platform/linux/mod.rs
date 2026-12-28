@@ -124,10 +124,13 @@ impl Source for LinuxSource {
         loop {
             let retry = self.failures > 0;
             tokio::select! {
-                heard = next(self.signals.as_mut()) => if let Ok(()) = heard { return } else {
+                heard = next(self.signals.as_mut()) => {
+                    if heard.is_ok() {
+                        return;
+                    }
                     self.signals = None;
                     self.failures = self.failures.max(1);
-                },
+                }
                 Ok(()) = self.metering.changed() => return,
                 () = tokio::time::sleep(retry_after(self.failures)), if retry => return,
             }

@@ -455,7 +455,7 @@ pub(crate) fn check(input: &[u8]) {
         let state = jar.state.lock().expect("no panic held it");
         assert!(state.cookies.len() <= headers.len().min(TOTAL));
         for cookie in &state.cookies {
-            assert!(!cookie.name.is_empty());
+            assert_ne!(cookie.name, b"");
             assert!(cookie.name.len() + cookie.value.len() <= MAX_SIZE);
             assert!(cookie.path.starts_with('/'), "{cookie:?}");
             assert!(cookie.expires.is_none_or(|at| at > now), "{cookie:?}");
@@ -715,8 +715,8 @@ mod tests {
                 [&HeaderValue::from_bytes(&set).expect("a header value")],
                 at(0),
             );
-            let sent = jar.header_at(&uri("https://a.test/a"), at(0));
-            assert_eq!(sent.as_ref().map(HeaderValue::as_bytes), Some(&*pair));
+            let header = jar.header_at(&uri("https://a.test/a"), at(0));
+            assert_eq!(header.as_ref().map(HeaderValue::as_bytes), Some(&*pair));
             // The attributes after one that is not text still hold.
             assert_eq!(jar.header_at(&uri("https://a.test/"), at(0)), None);
             assert_eq!(jar.header_at(&uri("http://a.test/a"), at(0)), None);
