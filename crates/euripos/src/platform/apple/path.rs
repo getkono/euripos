@@ -158,7 +158,7 @@ impl Reading {
         let enumerate_gateways = StackBlock::new(|gateway: ffi::nw_endpoint_t| {
             // SAFETY: the endpoint is live for the call; an address
             // endpoint's address is valid while the endpoint is.
-            if let Some(address) = unsafe { gateway_address(gateway) } {
+            if let Some(address) = unsafe { endpoint_address(gateway) } {
                 gateways.borrow_mut().push(address);
             }
             1
@@ -345,7 +345,7 @@ fn kind(kind: u32) -> InterfaceKind {
 /// # Safety
 ///
 /// `endpoint` is a live `nw_endpoint_t`.
-unsafe fn gateway_address(endpoint: ffi::nw_endpoint_t) -> Option<IpAddr> {
+pub(super) unsafe fn endpoint_address(endpoint: ffi::nw_endpoint_t) -> Option<IpAddr> {
     // SAFETY: `endpoint` is live, per the contract.
     unsafe {
         if ffi::nw_endpoint_get_type(endpoint) != ffi::NW_ENDPOINT_TYPE_ADDRESS {
