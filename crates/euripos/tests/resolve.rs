@@ -36,6 +36,9 @@ async fn get(client: &Client, uri: &str) -> Result<String, Error> {
 
 /// Reads one request and answers it with its request line and `Host`, or, for
 /// the path `/to/HOST`, with a redirect to `http://HOST/`.
+///
+/// The answer says the connection closes. The client may see the end of the
+/// stream late, and a request it wrote to that connection before then fails.
 async fn answer(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
@@ -50,13 +53,14 @@ async fn answer(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<(
     let response = if let Some(to) = line.strip_prefix("GET /to/") {
         let to = to.split(' ').next().expect("a host");
         format!(
-            "HTTP/1.1 302 Found\r\n{}: http://{to}/\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 302 Found\r\n{}: http://{to}/\r\ncontent-length: 0\r\n\
+             connection: close\r\n\r\n",
             header::LOCATION
         )
     } else {
         let body = format!("{line} for {host}");
         format!(
-            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         )
     };
