@@ -206,6 +206,7 @@ The read stall measures lack of progress, in both directions (`timeout::Stall`):
 - Each piece of the request body the connection takes restarts it, before the head and after it. Over HTTP/1.1 that is a write to the connection, which carries one request at a time; over HTTP/2 it is the request's own bytes leaving h2, which the stream's flow control paces.
 - An upload whose source yields nothing makes no progress and fails as a stall, like one whose server stops reading.
 - Bytes the system's send buffer takes count as sent, so the clock for the response starts while the last of them may still be on their way.
+- A change of network, or of the connection's own path, does not restart it. A second clock of 3 s runs beside it while the connection's network is gone or the connection is not viable ([network-context.md](design/network-context.md), "Connections across a network change" and "Connections whose own path changes"), and the first of the two to end fails the request.
 
 The total deadline also bounds connecting: when it falls before the connect or TLS timeout would, the request fails as `Total`. A duration too large to add to the clock is treated as about thirty years.
 
@@ -217,7 +218,7 @@ The first version counted sending the body as waiting for the head, and started 
 
 ### Validated by
 
-`timeout::tests::defaults_are_the_documented_values`, and `crates/euripos/tests/timeouts.rs`: one loopback test per timeout at the point it bounds (connect against a listener whose accept queue is full, TLS against a server that never answers the ClientHello, read stall before the head, mid-body and on an upload the server stops reading, total before the head and on a body that trickles without end), each with a 300 ms timeout and a 10 s bound on its own runtime. That progress is not a stall: `an_upload_that_progresses_outlives_the_read_stall_timeout`, `an_upload_that_progresses_keeps_the_wait_for_the_body_alive` and `a_caller_that_pauses_past_the_read_stall_timeout_gets_the_next_bytes` there, `client::tests::tls::an_h2_upload_stalls_only_when_its_own_stream_stops`, and `timeout::tests::*` for the clock itself.
+`timeout::tests::defaults_are_the_documented_values`, and `crates/euripos/tests/timeouts.rs`: one loopback test per timeout at the point it bounds (connect against a listener whose accept queue is full, TLS against a server that never answers the ClientHello, read stall before the head, mid-body and on an upload the server stops reading, total before the head and on a body that trickles without end), each with a 300 ms timeout and a 10 s bound on its own runtime. That progress is not a stall: `an_upload_that_progresses_outlives_the_read_stall_timeout`, `an_upload_that_progresses_keeps_the_wait_for_the_body_alive` and `a_caller_that_pauses_past_the_read_stall_timeout_gets_the_next_bytes` there, `client::tests::tls::an_h2_upload_stalls_only_when_its_own_stream_stops`, and `timeout::tests::*` for the clock itself. That a path which comes and goes does not restart it: `pool::tests::an_exchange_fails_a_grace_period_after_its_connection_stops_being_viable`.
 
 ## Baseline program
 

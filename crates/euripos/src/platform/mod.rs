@@ -242,9 +242,12 @@ impl ConnectionPath {
 
     /// The path of a connection put to use now. What was reported while it
     /// was being made does not count: a better path it did not take then, the
-    /// next connection would not take either.
+    /// next connection would not take either. But one that is not viable now
+    /// is left, and stays so once it is viable again.
     pub(crate) fn in_use(mut self) -> Self {
-        self.known = self.now.borrow().departures;
+        let now = *self.now.borrow();
+        // One that is not viable departed at least once, to become so.
+        self.known = now.departures - u64::from(!now.viable);
         self
     }
 

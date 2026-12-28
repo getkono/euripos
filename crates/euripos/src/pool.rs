@@ -978,17 +978,17 @@ impl Lease {
 
 /// Bounds how long an exchange waits for the server without progress: for the
 /// read-stall timeout, and for [`GRACE`] once the connection's network is gone
-/// or while the connection is not viable.
+/// or while the connection is not viable. The first runs on beside the
+/// second, so a path that comes and goes does not restart it.
 pub(crate) struct Wait {
     stall: Stall,
-    read_stall: Duration,
+    /// The clock of [`GRACE`], while the connection is [`lost`].
+    grace: Option<Stall>,
     progress: Arc<Progress>,
     stalled: Option<Arc<AtomicBool>>,
     stay: Option<Stay>,
     path: Option<ConnectionPath>,
-    /// Whether `stall` runs for a connection that is [`lost`].
-    lost: bool,
-    /// Resolves when that may no longer be so.
+    /// Resolves when the connection may have turned [`lost`], or no longer be.
     turn: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
 }
 
@@ -1028,10 +1028,9 @@ impl Wait {
     ) -> Self {
         Self {
             stall: Stall::new(read_stall, progress.clone()),
-            read_stall,
+            grace: None,
             progress,
             stalled,
-            lost: false,
             turn: Box::pin(turns(stay.clone(), path.clone(), false)),
             stay,
             path,
@@ -1041,6 +1040,9 @@ impl Wait {
     /// What was waited for arrived: the clock stops until the next wait.
     pub(crate) fn stop(&mut self) {
         self.stall.stop();
+        if let Some(grace) = &mut self.grace {
+            grace.stop();
+        }
     }
 
     /// Ready, with the error the exchange fails with, once the wait, which
@@ -1049,22 +1051,20 @@ impl Wait {
     pub(crate) fn poll_failed(&mut self, cx: &mut Context<'_>) -> Poll<Error> {
         while self.turn.as_mut().poll(cx).is_ready() {
             let lost = lost(self.stay.as_ref(), self.path.as_ref());
-            if lost != self.lost {
-                self.lost = lost;
-                let after = if lost {
-                    self.read_stall.min(GRACE)
-                } else {
-                    self.read_stall
-                };
-                self.stall = Stall::new(after, self.progress.clone());
+            if lost != self.grace.is_some() {
+                self.grace = lost.then(|| Stall::new(GRACE, self.progress.clone()));
             }
             self.turn = Box::pin(turns(self.stay.clone(), self.path.clone(), lost));
         }
-        ready!(self.stall.poll_stalled(cx));
+        let grace = self.grace.as_mut();
+        let out_of_grace = grace.is_some_and(|grace| grace.poll_stalled(cx).is_ready());
+        if !out_of_grace {
+            ready!(self.stall.poll_stalled(cx));
+        }
         if let Some(stalled) = &self.stalled {
             stalled.store(true, Ordering::Release);
         }
-        Poll::Ready(Error::new(if self.lost {
+        Poll::Ready(Error::new(if self.grace.is_some() {
             ErrorKind::NetworkChanged
         } else {
             ErrorKind::Timeout(TimeoutKind::ReadStall)
@@ -2888,6 +2888,39 @@ mod tests {
         assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
 
+    /// One that lost its path while it was being made, and was put to use
+    /// without one, is left once its first request ends, viable again or not.
+    #[tokio::test]
+    async fn a_connection_put_to_use_while_not_viable_is_not_reused() {
+        let paths = Paths::default();
+        let made_paths = paths.clone();
+        let path = move |_: &platform::Stream| {
+            let (state, now) = watch::channel(PathState::default());
+            let path = ConnectionPath::new(now);
+            state.send_modify(|path| path.set_viable(false));
+            super::lock(&made_paths).push(state);
+            Some(path)
+        };
+        let pool = Pool::watching(
+            Timeouts::default(),
+            Trust::platform(),
+            Arc::new(|| None),
+            Arc::new(path),
+        );
+        let origin = keeping_alive().await;
+        for connection in 0..2 {
+            let request = Request::get(format!("http://{origin}/"))
+                .body(Body::empty())
+                .expect("request");
+            let (response, lease) = answered(pool.send(routes(origin, &[None]), request).await);
+            assert_eq!(made(&paths), connection + 1, "each has its own");
+            set_viable(&paths, connection, true);
+            assert_eq!(collect(response).await, b"again");
+            lease.release();
+            assert_eq!(origins(&pool), 0, "its connection is not kept");
+        }
+    }
+
     /// One left between the pool's look at the idle connections and the
     /// checkout is refused there, so another is tried.
     #[tokio::test]
@@ -2934,8 +2967,8 @@ mod tests {
         state.send_modify(PathState::better_path);
         assert_eq!(failure(&mut stays).await, (READ_STALL, read_stall));
 
-        // Viable again before the grace period ends, it has the whole
-        // read-stall timeout again.
+        // Viable again before the grace period ends, it has what is left of
+        // the read-stall timeout.
         let mut recovers = wait();
         let recovering = async {
             tokio::time::sleep(second * 10).await;
@@ -2944,7 +2977,25 @@ mod tests {
             state.send_modify(|path| path.set_viable(true));
         };
         let (failed, ()) = tokio::join!(failure(&mut recovers), recovering);
-        assert_eq!(failed, (second * 12 + READ_STALL, read_stall));
+        assert_eq!(failed, (READ_STALL, read_stall));
+
+        // So a path that comes and goes faster than the grace period does not
+        // keep it alive.
+        let mut flaps = wait();
+        let flapping = async {
+            loop {
+                for viable in [false, true] {
+                    state.send_modify(|path| path.set_viable(viable));
+                    tokio::time::sleep(second * 2).await;
+                }
+            }
+        };
+        let (failed, _) = tokio::select! {
+            failed = failure(&mut flaps) => failed,
+            () = flapping => unreachable!("it flaps without end"),
+        };
+        assert_eq!(failed, READ_STALL);
+        state.send_modify(|path| path.set_viable(true));
 
         // The network is found gone while the connection is not viable: one
         // grace period, whatever the connection says then.
@@ -3006,11 +3057,12 @@ mod tests {
     #[test]
     fn a_connection_that_breaks_once_its_network_is_left_failed_for_that() {
         let (number, network) = network();
-        let wait = tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("runtime")
-            .block_on(async { Wait::new(POOL_IDLE, Arc::default(), None, network(), None) });
+            .expect("runtime");
+        let wait =
+            runtime.block_on(async { Wait::new(POOL_IDLE, Arc::default(), None, network(), None) });
         let broken = || {
             let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
             Error::with_source(ErrorKind::Protocol, reset)
@@ -3034,6 +3086,22 @@ mod tests {
         }
         let body = Error::with_source(ErrorKind::Body, std::io::Error::other("the caller's"));
         assert_eq!(wait.explain(body).kind(), ErrorKind::Body);
+
+        // Nor does it take a network that is left: a connection that is not
+        // viable is enough, and only while it is not.
+        let (state, now) = watch::channel(PathState::default());
+        let path = Some(ConnectionPath::new(now));
+        let wait =
+            runtime.block_on(async { Wait::new(POOL_IDLE, Arc::default(), None, None, path) });
+        state.send_modify(PathState::better_path);
+        assert_eq!(wait.explain(broken()).kind(), ErrorKind::Protocol);
+        for (viable, explained) in [
+            (false, ErrorKind::NetworkChanged),
+            (true, ErrorKind::Protocol),
+        ] {
+            state.send_modify(|path| path.set_viable(viable));
+            assert_eq!(wait.explain(broken()).kind(), explained, "{viable}");
+        }
     }
 
     // A PAC script's list, in order: a proxy that refuses the connection

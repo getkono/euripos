@@ -151,7 +151,7 @@ When the monitor publishes that a known network was replaced or lost, the stay e
 
 - No later request finds the connections made during it, one sent as soon as a caller reads the new facts included: the stay ends before they can be read. Idle ones are closed by the task that closes them at their idle timeout.
 - A request that has no connection yet stops connecting and starts again on the current network, with the proxy asked for again. None of it was sent.
-- A request in flight keeps its connection while it progresses, as the read stall defines progress. After 3 s without any (`GRACE` in `crates/euripos/src/pool.rs`), or a shorter read-stall timeout, it fails as `ErrorKind::NetworkChanged`. So does one whose connection breaks after the change; a malformed response is still `ErrorKind::Protocol`. The connection closes when the request ends.
+- A request in flight keeps its connection while it progresses, as the read stall defines progress. After 3 s without any (`GRACE` in `crates/euripos/src/pool.rs`), or once its read-stall timeout ends if that is sooner, it fails as `ErrorKind::NetworkChanged`. So does one whose connection breaks after the change; a malformed response is still `ErrorKind::Protocol`. The connection closes when the request ends.
 
 A network that becomes known where none was, at startup or after a loss, ends nothing. A direct connection to this host (`localhost`, a name under it, or a loopback address) belongs to no network, and neither does any connection on a platform that reports none. A connection to a proxy on this host does belong to one, because the proxy sends the request on over it.
 
@@ -211,11 +211,11 @@ Option 1 in each. `platform::connection_path` gives the pool a `ConnectionPath` 
 |---|---|---|
 | Idle | Closes at once | Closes at once |
 | In use, better path | The exchange goes on; the connection closes when it ends | Every request on it goes on; the next one opens another connection, which later ones share; the old one closes with its last request |
-| In use, not viable | As above, and the request fails as `ErrorKind::NetworkChanged` after 3 s (`GRACE`) without progress, or a shorter read-stall timeout | The same, for each request on it |
+| In use, not viable | As above, and the request fails as `ErrorKind::NetworkChanged` after 3 s (`GRACE`) without progress, or once its read-stall timeout ends if that is sooner | The same, for each request on it |
 
-A connection that is viable again within the 3 s gives its request the whole read-stall timeout again. One that breaks while it is not viable fails its request as `NetworkChanged` too. If the network is then found to be left, the 3 s do not start again. When the monitor finds that the better path is a new default network, the stay ends as well, and "Connections across a network change" holds for what is in flight.
+The read-stall clock runs on through all of this. A request whose connection is viable again within the 3 s has what is left of its read-stall timeout, and one whose path comes and goes fails when that ends, however short each loss was. A connection that breaks while it is not viable fails its request as `NetworkChanged` too. If the network is then found to be left, the 3 s do not start again. When the monitor finds that the better path is a new default network, the stay ends as well, and "Connections across a network change" holds for what is in flight.
 
-What was reported before the connection is put to use, after its TLS handshake, does not count, except that it is not viable now. A better path that was there when the connection was made is one the system did not take.
+What was reported before the connection is put to use, after its TLS handshake, does not count, unless it is not viable at that moment: it is then left, and stays so once it is viable again. A better path that was there when the connection was made is one the system did not take.
 
 ### Rationale
 
@@ -223,13 +223,15 @@ Both reports are about a network the connection should no longer be on, so they 
 
 A connection that is not viable has no route, and nothing sent on it arrives, but a walk through a lift or a change of access point looks the same. Failing at once would break requests that would have finished; the 3 s are those of a network that was left. Starting them on a better path would fail a slow response on a connection that works, for no gain.
 
+Starting the read-stall timeout again each time the connection is viable would favour a request whose response was about to arrive. But on a weak signal the path can come and go every few seconds, and a request that receives nothing would then wait for the total timeout, which a caller with a long transfer raises. A path that works again delivers within seconds, and any byte of progress restarts the clock.
+
 Taking requests again after a report would save a handshake where the network blinks. An idle connection was closed at the report, so only one in use could benefit, and it may have lost packets or its NAT mapping meanwhile. A single rule, as for a stall, is simpler.
 
 Coverage gaps: no hosted runner can take a connection's path away, so the reports are tested by calling what the handlers call, and the pool on paths the tests set. Only a device shows when Network.framework makes each report in a handover, whether before or after the monitor's, and that a connection made on a better path is not itself told of a better one just after it is put to use, which would keep it from being reused (#240).
 
 ### Validated by
 
-`pool::tests::an_idle_connection_closes_when_its_own_path_is_left`, `an_http1_exchange_outlives_a_better_path_and_its_connection_does_not`, `an_h2_connection_with_a_better_path_keeps_its_requests_and_takes_no_more`, `a_request_on_a_connection_that_is_not_viable_fails_as_a_network_change` (both protocols), `an_exchange_fails_a_grace_period_after_its_connection_stops_being_viable`, `a_connection_made_beside_a_better_path_is_reused` and `an_http1_connection_whose_path_is_left_is_ready_only_for_its_first_request`, on every platform. On the macOS and iOS simulator jobs, `platform::apple::connection::tests::a_connection_over_loopback_stays_on_its_path`, `a_lost_or_a_better_path_is_reported_once_the_connection_is_ready` and `a_connection_that_is_not_ready_has_not_lost_its_path`. By hand, on a Mac: `a_change_of_network_is_reported_on_a_connection`, which is ignored elsewhere.
+`pool::tests::an_idle_connection_closes_when_its_own_path_is_left`, `an_http1_exchange_outlives_a_better_path_and_its_connection_does_not`, `an_h2_connection_with_a_better_path_keeps_its_requests_and_takes_no_more`, `a_request_on_a_connection_that_is_not_viable_fails_as_a_network_change` (both protocols), `an_exchange_fails_a_grace_period_after_its_connection_stops_being_viable`, `a_connection_that_breaks_once_its_network_is_left_failed_for_that`, `a_connection_made_beside_a_better_path_is_reused`, `a_connection_put_to_use_while_not_viable_is_not_reused` and `an_http1_connection_whose_path_is_left_is_ready_only_for_its_first_request`, on every platform. On the macOS and iOS simulator jobs, `platform::apple::connection::tests::a_connection_over_loopback_stays_on_its_path`, `a_lost_or_a_better_path_is_reported_once_the_connection_is_ready` and `a_connection_that_is_not_ready_has_not_lost_its_path`. By hand, on a Mac: `a_change_of_network_is_reported_on_a_connection`, which is ignored elsewhere.
 
 ## Linux monitor
 
