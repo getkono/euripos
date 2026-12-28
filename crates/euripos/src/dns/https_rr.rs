@@ -281,10 +281,135 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Checks what must hold for any `rdata`: it is parsed without a panic, and
+/// what is read of a record, written out again, is the same record in no more
+/// bytes.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check(rdata: &[u8]) {
+    if let Ok(record) = parse(rdata) {
+        let encoded = encode(&record);
+        assert!(encoded.len() <= rdata.len(), "read more than the RDATA");
+        assert_eq!(parse(&encoded), Ok(record));
+    }
+}
+
+/// The RDATA of `record`, without the keys that say nothing of it:
+/// `mandatory` and those not understood.
+#[cfg(any(test, fuzzing))]
+fn encode(record: &ServiceRecord) -> Vec<u8> {
+    let mut out = record.priority.to_be_bytes().to_vec();
+    for label in record.target.iter().flat_map(|target| target.split('.')) {
+        let mut bytes = Vec::new();
+        let mut rest = label;
+        while let Some(first) = rest.chars().next() {
+            let (byte, length) = if first == '\\' {
+                (rest[1..4].parse().expect("three digits"), 4)
+            } else {
+                (u8::try_from(first).expect("ASCII"), 1)
+            };
+            bytes.push(byte);
+            rest = &rest[length..];
+        }
+        out.push(u8::try_from(bytes.len()).expect("a label"));
+        out.extend(bytes);
+    }
+    out.push(0);
+    let alpn = record.alpn.iter().flat_map(|id| {
+        let length = u8::try_from(id.len()).expect("an ALPN identifier");
+        std::iter::once(length).chain(id.iter().copied())
+    });
+    let params: [(u16, bool, Vec<u8>); 6] = [
+        (key::ALPN, !record.alpn.is_empty(), alpn.collect()),
+        (key::NO_DEFAULT_ALPN, record.no_default_alpn, Vec::new()),
+        (
+            key::PORT,
+            record.port.is_some(),
+            record.port.unwrap_or_default().to_be_bytes().to_vec(),
+        ),
+        (
+            key::IPV4HINT,
+            !record.ipv4_hints.is_empty(),
+            record
+                .ipv4_hints
+                .iter()
+                .flat_map(Ipv4Addr::octets)
+                .collect(),
+        ),
+        (
+            key::ECH,
+            record.ech.is_some(),
+            record.ech.as_deref().unwrap_or_default().to_vec(),
+        ),
+        (
+            key::IPV6HINT,
+            !record.ipv6_hints.is_empty(),
+            record
+                .ipv6_hints
+                .iter()
+                .flat_map(Ipv6Addr::octets)
+                .collect(),
+        ),
+    ];
+    for (key, present, value) in params {
+        if present {
+            out.extend(key.to_be_bytes());
+            out.extend(u16::try_from(value.len()).expect("a value").to_be_bytes());
+            out.extend(value);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Rejected, ServiceRecord, parse};
+    use super::{Rejected, ServiceRecord, check, encode, parse};
+    use crate::property::{bytes, config};
+    use proptest::collection::vec;
+    use proptest::prelude::{any, prop_assert_eq, proptest};
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::Arc;
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn any_rdata_is_read_within_its_bounds(
+            rdata in bytes(&rdata(1, "cdn.example", &[
+                (0, b"\x00\x01"),
+                (1, b"\x02h2\x02h3"),
+                (3, b"\x01\xbb"),
+                (4, b"\xc0\x00\x02\x01"),
+                (5, b"\x00\x04abcd"),
+                (6, &[1; 16]),
+            ])),
+        ) {
+            check(&rdata);
+        }
+
+        #[test]
+        fn a_record_reads_back_as_it_was_written(
+            priority in 1_u16..,
+            labels in vec("[a-z0-9_-]{1,20}", 0..6),
+            alpn in vec(vec(any::<u8>(), 1..20), 1..4),
+            no_default_alpn in any::<bool>(),
+            port in any::<Option<u16>>(),
+            ipv4_hints in vec(any::<Ipv4Addr>(), 0..4),
+            ipv6_hints in vec(any::<Ipv6Addr>(), 0..4),
+            ech in proptest::option::of(vec(any::<u8>(), 1..40)),
+        ) {
+            let record = ServiceRecord {
+                priority,
+                target: (!labels.is_empty()).then(|| labels.join(".")),
+                alpn,
+                no_default_alpn,
+                port,
+                ipv4_hints,
+                ipv6_hints,
+                ech: ech.map(Arc::from),
+            };
+            prop_assert_eq!(parse(&encode(&record)), Ok(record));
+        }
+    }
 
     /// Wire-format RDATA: a priority, a target name in dotted form (empty
     /// for the root), and `(key, value)` parameters in the order given.

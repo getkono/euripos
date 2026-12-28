@@ -8,6 +8,7 @@ pkl = "0.32.1"
 cargo-deny = "0.20.2"
 "cargo:cargo-public-api" = "0.52.0"
 "cargo:cargo-ndk" = "4.1.2"
+"cargo:cargo-fuzz" = "0.13.2"
 "github:obi1kenobi/cargo-semver-checks" = "0.51.0"
 cargo-binstall = "1.23.0"
 # javac for `android:dex`; the exact build, since the dex is committed.
@@ -22,7 +23,8 @@ cargo.binstall = true
 # the stable development toolchain: rustdoc's JSON format changes between
 # nightlies, and a cargo-public-api release reads only the format versions it
 # knows, so a floating nightly would break the API gates until the tool caught
-# up. Move it together with the cargo-public-api pin in `[tools]`.
+# up. Move it together with the cargo-public-api pin in `[tools]`. `fuzz` builds
+# with it too: the sanitizers need a nightly, and any will do.
 EURIPOS_API_NIGHTLY = "nightly-2026-10-22"
 # The stable release `api:semver` builds rustdoc JSON with, for the same reason:
 # a cargo-semver-checks release rejects the format versions it does not know, so
@@ -82,6 +84,40 @@ run = [
   "cargo test --workspace --all-targets --locked --no-default-features",
   "cargo test --workspace --doc --locked",
 ]
+
+# Not a gate: `test` runs the same checks on the seeds and on generated inputs.
+# The fuzz crate has no lockfile of its own: it takes the workspace's, so what is
+# fuzzed is the versions the workspace builds, and cargo adds libFuzzer to it.
+# The target is named because a prebuilt cargo-fuzz is a musl binary and builds
+# for musl otherwise, which has no sanitizer.
+[tasks.fuzz]
+description = "Fuzz the parsers of untrusted input for a short while (Linux and macOS)"
+usage = '''
+arg "[target]" help="One target of crates/euripos/fuzz; every target when omitted"
+flag "--seconds <seconds>" help="How long each target runs" default="30"
+'''
+depends = ["api:toolchain"]
+shell = "bash -c"
+run = '''
+set -euo pipefail
+dir=crates/euripos/fuzz
+host="$(rustc -vV | sed -n 's/^host: //p')"
+fuzz() { cargo "+$EURIPOS_API_NIGHTLY" fuzz "$@"; }
+cp Cargo.lock "$dir/Cargo.lock"
+targets="${usage_target:-$(fuzz list --fuzz-dir "$dir")}"
+failed=""
+for target in $targets; do
+  mkdir -p "$dir/corpus/$target"
+  # New inputs go to the first directory; the seeds are only read.
+  fuzz run --fuzz-dir "$dir" --target "$host" "$target" "$dir/corpus/$target" "$dir/seeds/$target" -- \
+    -max_total_time="${usage_seconds?}" -timeout=10 -rss_limit_mb=2048 -print_final_stats=1 \
+    || failed="$failed $target"
+done
+if [ -n "$failed" ]; then
+  echo "error: failed:$failed; the inputs are in $dir/artifacts" >&2
+  exit 1
+fi
+'''
 
 # Not part of `test`: it changes the machine's proxy settings, and refuses to
 # run anywhere but on a GitHub-hosted runner.

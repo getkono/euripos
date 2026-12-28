@@ -16,7 +16,7 @@
 )]
 
 mod cache;
-mod https_rr;
+pub(crate) mod https_rr;
 pub(crate) mod message;
 
 use std::cell::Cell;

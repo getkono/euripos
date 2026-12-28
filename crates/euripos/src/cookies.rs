@@ -421,11 +421,128 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
+/// The request's URI, its host and the headers that an input of [`check`]
+/// holds, or `None` for one that `check` skips.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check_input(input: &[u8]) -> Option<(Uri, String, Vec<HeaderValue>)> {
+    let mut lines = input.split(|&byte| byte == b'\n');
+    let uri = Uri::try_from(lines.next()?).ok()?;
+    let host = host(&uri)?;
+    let headers = lines
+        .filter_map(|line| HeaderValue::from_bytes(line).ok())
+        .collect();
+    Some((uri, host, headers))
+}
+
+/// Checks what must hold for any `Set-Cookie` headers, `input` being the URI
+/// of the request and then the value of each header, one a line: they are
+/// parsed without a panic, the store stays within its limits, and no cookie
+/// is for a host that could not have set it.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check(input: &[u8]) {
+    let Some((uri, host, headers)) = check_input(input) else {
+        return;
+    };
+    let now = UNIX_EPOCH + Duration::from_hours(500_000);
+    let jar = Jar::default();
+    jar.store_at(&uri, &headers, now);
+    let path_applies = {
+        let state = jar.state.lock().expect("no panic held it");
+        assert!(state.cookies.len() <= headers.len().min(TOTAL));
+        for cookie in &state.cookies {
+            assert_ne!(cookie.name, "");
+            assert!(cookie.name.len() + cookie.value.len() <= MAX_SIZE);
+            assert!(cookie.path.starts_with('/'), "{cookie:?}");
+            assert!(cookie.expires.is_none_or(|at| at > now), "{cookie:?}");
+            assert!(domain_matches(&host, &cookie.domain), "{cookie:?}");
+            let same = |other: &&Cookie| other.domain == cookie.domain;
+            assert!(state.cookies.iter().filter(same).count() <= PER_DOMAIN);
+        }
+        let secure = uri.scheme_str() == Some("https");
+        let path = if uri.path().is_empty() {
+            "/"
+        } else {
+            uri.path()
+        };
+        state
+            .cookies
+            .iter()
+            .any(|cookie| path_matches(path, &cookie.path) && (secure || !cookie.secure))
+    };
+    // One cookie that no header can carry would keep every other back.
+    assert_eq!(jar.header_at(&uri, now).is_some(), path_applies);
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Jar, PER_DOMAIN, default_path, domain_matches, parse, parse_date, path_matches};
+    use super::{
+        Jar, PER_DOMAIN, check, days_in_month, default_path, domain_matches, parse, parse_date,
+        path_matches,
+    };
+    use crate::property::{bytes, config};
     use http::{HeaderValue, Uri};
+    use proptest::prelude::{any, prop_assert_eq, proptest};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn any_headers_leave_the_store_within_its_limits(
+            input in bytes(
+                b"https://www.example.com/a/b\n\
+                  a=b; Domain=.example.com; Path=/a; Secure; Max-Age=60\n\
+                  c=d; Expires=Sun, 06 Nov 2094 08:49:37 GMT; HttpOnly\n\
+                  a=; Domain=example.com; Path=/a; Max-Age=-1",
+            ),
+        ) {
+            check(&input);
+        }
+
+        #[test]
+        fn any_text_is_parsed_without_a_panic(
+            text in "([ -~]|Expires=|Max-Age=|Domain=|Path=/|;|[0-9]{1,24}|Feb|\\PC){0,24}",
+        ) {
+            let _ = parse(&text, at(0));
+            let _ = parse_date(&text);
+        }
+
+        #[test]
+        fn a_cookie_goes_back_as_it_was_set(
+            name in "[!#-+\\--:<>-~]{1,40}",
+            value in "([!-:<-~]([ -:<-~]{0,40}[!-:<-~])?)?",
+            secure in any::<bool>(),
+        ) {
+            let jar = Jar::default();
+            let attribute = if secure { "; Secure" } else { "" };
+            store(&jar, "https://a.example/", &format!("{name}={value}{attribute}"), at(0));
+            let sent = Some(format!("{name}={value}"));
+            prop_assert_eq!(header(&jar, "https://a.example/x", at(1)), sent.clone());
+            prop_assert_eq!(header(&jar, "http://a.example/x", at(1)), sent.filter(|_| !secure));
+            prop_assert_eq!(header(&jar, "https://b.example/x", at(1)), None);
+        }
+
+        #[test]
+        fn a_date_is_the_days_before_it_and_its_time(
+            year in 1970_u32..2400,
+            month in 1_u32..=12,
+            day in 1_u32..=31,
+            time in 0_u32..86_400,
+        ) {
+            let (hour, minute, second) = (time / 3600, time / 60 % 60, time % 60);
+            let name = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ][month as usize - 1];
+            let date = format!("{day:02} {name} {year} {hour:02}:{minute:02}:{second:02} GMT");
+            let expected = (day <= days_in_month(year, month)).then(|| {
+                let years = (1970..year).flat_map(|year| (1..=12).map(move |month| (year, month)));
+                let months = (1..month).map(|month| (year, month));
+                let days: u32 = years.chain(months).map(|(y, m)| days_in_month(y, m)).sum();
+                at(u64::from(days + day - 1) * 86_400 + u64::from(time))
+            });
+            prop_assert_eq!(parse_date(&date), expected);
+        }
+    }
 
     fn at(seconds: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(seconds)
