@@ -25,19 +25,24 @@ const INTERFACE: &str = "org.freedesktop.NetworkManager";
 pub(super) fn watch_metering() -> watch::Receiver<Metering> {
     let (tx, rx) = watch::channel(Metering::Unknown);
     tokio::spawn(async move {
-        keep_following(zbus::Connection::system, DESTINATION, &tx).await;
+        let follow = |bus| follow(bus, DESTINATION, &tx);
+        keep_following(zbus::Connection::system, follow, &tx).await;
         // Keep the sender, so the receiver reads `Unknown` rather than closed.
         std::future::pending::<()>().await;
     });
     rx
 }
 
-/// [`follow`] `destination` on the bus `connect` reaches, on a new connection
-/// each time one fails. Returns only where the first cannot be made: a host
-/// with no bus, which is not asked for one again.
-async fn keep_following<C>(connect: impl Fn() -> C, destination: &str, tx: &watch::Sender<Metering>)
-where
-    C: Future<Output = zbus::Result<zbus::Connection>>,
+/// Runs `follow` ([`follow`]) on the bus `connect` reaches, on a new
+/// connection each time one fails. Returns only where the first cannot be
+/// made: a host with no bus, which is not asked for one again.
+async fn keep_following<B, C, F>(
+    connect: impl Fn() -> C,
+    follow: impl Fn(B) -> F,
+    tx: &watch::Sender<Metering>,
+) where
+    C: Future<Output = zbus::Result<B>>,
+    F: Future<Output = zbus::Result<()>>,
 {
     let Ok(mut connection) = connect().await else {
         tx.send_replace(Metering::Unknown);
@@ -46,7 +51,7 @@ where
     let mut failures = 0;
     loop {
         let since = Instant::now();
-        let _ = follow(&connection, destination, tx).await;
+        let _ = follow(connection).await;
         tx.send_replace(Metering::Unknown);
         if since.elapsed() > RETRY_MAX {
             // It worked for a while, so this is a new failure.
@@ -66,11 +71,11 @@ where
 /// on `connection`, and `Unknown` while none does. Returns only on a bus
 /// error.
 async fn follow(
-    connection: &zbus::Connection,
+    connection: zbus::Connection,
     destination: &str,
     tx: &watch::Sender<Metering>,
 ) -> zbus::Result<()> {
-    let bus = zbus::fdo::DBusProxy::new(connection).await?;
+    let bus = zbus::fdo::DBusProxy::new(&connection).await?;
     // Subscribed before the owner is asked for, so no change falls between.
     let mut owners = pin!(
         bus.receive_name_owner_changed_with_args(&[(0, destination)])
@@ -81,7 +86,7 @@ async fn follow(
     }
     loop {
         let change = tokio::select! {
-            result = follow_owner(connection, destination, tx) => return result,
+            result = follow_owner(&connection, destination, tx) => return result,
             change = poll_fn(|cx| owners.as_mut().poll_next(cx)) => change,
         };
         let Some(change) = change else {
@@ -138,12 +143,12 @@ mod tests {
     use std::path::Path;
     use std::pin::Pin;
     use std::process::{Child, Command, Stdio};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use futures_core::Stream as _;
-    use tokio::sync::watch;
-    use tokio::time::timeout;
+    use tokio::sync::{mpsc, watch};
+    use tokio::time::{Instant, sleep, timeout};
 
     use super::{DESTINATION, follow, keep_following, metering};
     use crate::Metering;
@@ -173,7 +178,7 @@ mod tests {
         let mut rx = tx.subscribe();
         let follower = {
             let (tx, name) = (Arc::clone(&tx), name.clone());
-            tokio::spawn(async move { follow(&watcher, &name, &tx).await })
+            tokio::spawn(async move { follow(watcher, &name, &tx).await })
         };
         let within = Duration::from_secs(5);
 
@@ -266,7 +271,9 @@ mod tests {
             let address = address.clone();
             move || builder(&address).build()
         };
-        let follower = tokio::spawn(async move { keep_following(connect, NAME, &tx).await });
+        let follower = tokio::spawn(async move {
+            keep_following(connect, |bus| follow(bus, NAME, &tx), &tx).await;
+        });
         let mut reads = async |metering| {
             timeout(Duration::from_secs(30), rx.wait_for(|now| *now == metering))
                 .await
@@ -287,6 +294,53 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_bus_that_keeps_failing_is_tried_less_often_until_it_has_worked() {
+        /// What each attempt to connect gives: a connection that lasts this
+        /// long, or none.
+        const ATTEMPTS: [Option<Duration>; 13] = [
+            Some(Duration::ZERO),
+            None,
+            None,
+            // One that fails at once is no recovery.
+            Some(Duration::ZERO),
+            None,
+            None,
+            None,
+            None,
+            // Nor is one that worked for less than the longest wait.
+            Some(Duration::from_secs(50)),
+            Some(Duration::from_secs(70)),
+            None,
+            None,
+            None,
+        ];
+        let (attempted, mut attempts) = mpsc::unbounded_channel();
+        let script = Mutex::new(ATTEMPTS.into_iter());
+        let connect = move || {
+            attempted.send(Instant::now()).unwrap();
+            let life = script.lock().unwrap().next().flatten();
+            async move { life.ok_or(zbus::Error::InvalidReply) }
+        };
+        let follow = |life| async move {
+            sleep(life).await;
+            Err(zbus::Error::InvalidReply)
+        };
+        let (tx, _rx) = watch::channel(Metering::Unknown);
+        let follower = tokio::spawn(async move { keep_following(connect, follow, &tx).await });
+
+        let mut last = attempts.recv().await.unwrap();
+        let mut waits = Vec::new();
+        for life in &ATTEMPTS[..ATTEMPTS.len() - 1] {
+            let next = attempts.recv().await.unwrap();
+            let failed = last + life.unwrap_or_default();
+            waits.push(next.duration_since(failed).as_secs());
+            last = next;
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60, 1, 2, 4]);
+        follower.abort();
+    }
+
     #[tokio::test]
     async fn a_host_without_a_bus_is_not_asked_again() {
         let (tx, mut rx) = watch::channel(Metering::Unknown);
@@ -294,7 +348,7 @@ mod tests {
         // Returns, rather than waiting to try again.
         timeout(
             Duration::from_secs(30),
-            keep_following(absent, DESTINATION, &tx),
+            keep_following(absent, |bus| follow(bus, DESTINATION, &tx), &tx),
         )
         .await
         .unwrap();

@@ -61,6 +61,7 @@ pub(crate) async fn network_source() -> Option<LinuxSource> {
         metering,
         last: NetworkFacts::UNKNOWN,
         failures: 0,
+        unread: false,
     })
 }
 
@@ -90,6 +91,9 @@ pub(crate) struct LinuxSource {
     /// How many times in a row the kernel could not be asked or listened to;
     /// while it is not 0, [`changed`](Source::changed) resolves by a timer.
     failures: u32,
+    /// Whether the last reading failed. Apart from `failures`, which also
+    /// counts a subscription that failed: that says nothing against `last`.
+    unread: bool,
 }
 
 impl LinuxSource {
@@ -100,6 +104,19 @@ impl LinuxSource {
             read(&mut self.kernel, metering)
         })
     }
+
+    /// Takes `read`, what reading the facts gave, and returns the facts now.
+    fn record(&mut self, read: io::Result<NetworkFacts>, metering: Metering) -> NetworkFacts {
+        let unread = read.is_err();
+        self.failures = if unread || self.signals.is_none() {
+            self.failures.saturating_add(1)
+        } else {
+            0
+        };
+        self.last = after(read, self.unread, &self.last, metering);
+        self.unread = unread;
+        self.last.clone()
+    }
 }
 
 impl Source for LinuxSource {
@@ -109,15 +126,8 @@ impl Source for LinuxSource {
         if self.signals.is_none() {
             self.signals = Signals::open().ok();
         }
-        let failed_before = self.failures > 0;
         let read = self.read(metering);
-        self.failures = if read.is_ok() && self.signals.is_some() {
-            0
-        } else {
-            self.failures.saturating_add(1)
-        };
-        self.last = after(read, failed_before, &self.last, metering);
-        self.last.clone()
+        self.record(read, metering)
     }
 
     async fn changed(&mut self) {
@@ -139,7 +149,7 @@ impl Source for LinuxSource {
 }
 
 /// The facts once `read` is what reading them gave, `last` being the ones
-/// before it, and `failed_before` whether the attempt before this one failed.
+/// before it, and `failed_before` whether the reading before this one failed.
 fn after(
     read: io::Result<NetworkFacts>,
     failed_before: bool,
@@ -304,12 +314,14 @@ mod tests {
     use std::time::Instant;
 
     use std::path::Path;
-    use std::time::Duration;
+
+    use tokio::sync::watch;
 
     use super::netlink::{Link, Route, Signals};
     use super::{
-        ARPHRD_ETHER, Kernel, METERING_STARTUP, PROBE_V4, PROBE_V6, RETRY, RETRY_MAX, SYSFS, after,
-        classify, identify, interface_kind, key, network_source, proxy_config, read, retry_after,
+        ARPHRD_ETHER, Kernel, LinuxSource, METERING_STARTUP, PROBE_V4, PROBE_V6, RETRY, RETRY_MAX,
+        SYSFS, after, classify, identify, interface_kind, key, network_source, proxy_config, read,
+        retry_after,
     };
     use crate::monitor::Source;
     use crate::{
@@ -400,6 +412,55 @@ mod tests {
         assert_ne!(forgotten.proxy, ProxyConfig::Unknown);
     }
 
+    /// A source on the host's kernel, whose metering only the test changes:
+    /// the system bus's first answer would wake it at any time.
+    fn source() -> (LinuxSource, watch::Sender<Metering>) {
+        let (answer, metering) = watch::channel(Metering::Unknown);
+        let source = LinuxSource {
+            signals: Some(Signals::open().unwrap()),
+            kernel: Kernel::open().unwrap(),
+            metering,
+            last: NetworkFacts::UNKNOWN,
+            failures: 0,
+            unread: false,
+        };
+        (source, answer)
+    }
+
+    // Only a failed reading counts against the last facts: a subscription
+    // that fails, however often, leaves them their one failed reading.
+    #[tokio::test]
+    async fn a_broken_subscription_is_not_a_failed_reading() {
+        let facts = NetworkFacts {
+            network: Some(NetworkId::from_key(&1)),
+            ..NetworkFacts::UNKNOWN
+        };
+        let failed = || Err(std::io::Error::from_raw_os_error(libc::ENOBUFS));
+        let (mut source, _answer) = source();
+        source.signals = None;
+        for failures in 1..=2 {
+            let read = source.record(Ok(facts.clone()), Metering::Unknown);
+            assert_eq!((read.network, source.failures), (facts.network, failures));
+        }
+
+        let kept = source.record(failed(), Metering::Unknown);
+        assert_eq!((kept.network, source.failures), (facts.network, 3));
+        let forgotten = source.record(failed(), Metering::Unknown);
+        assert_eq!((forgotten.network, source.failures), (None, 4));
+
+        // A reading that succeeds starts the count of failed ones again.
+        source.record(Ok(facts.clone()), Metering::Unknown);
+        let kept = source.record(failed(), Metering::Unknown);
+        assert_eq!(kept.network, facts.network);
+
+        // The timer runs for a failed reading alone too.
+        source.signals = Some(Signals::open().unwrap());
+        source.record(Ok(facts.clone()), Metering::Unknown);
+        assert_eq!(source.failures, 0);
+        source.record(failed(), Metering::Unknown);
+        assert_eq!(source.failures, 1);
+    }
+
     // A request on a socket that is no longer one: the next is made on
     // another, and the facts are read at once.
     #[tokio::test]
@@ -415,20 +476,21 @@ mod tests {
     // reading listens on another.
     #[tokio::test(start_paused = true)]
     async fn a_broken_signal_socket_is_replaced() {
-        let mut source = network_source().await.unwrap();
+        let (mut source, answer) = source();
         source.observe();
         source.signals = Some(Signals::broken());
         let start = tokio::time::Instant::now();
-        tokio::time::timeout(Duration::from_hours(1), async {
-            // The host's own changes may be heard first.
-            while source.signals.is_some() {
-                source.changed().await;
-            }
-        })
-        .await
-        .expect("the broken socket is noticed");
+        source.changed().await;
+        assert!(source.signals.is_none());
         assert!(start.elapsed() >= RETRY);
-        source.observe();
+
+        // Metering that changes meanwhile does not wait for the timer.
+        let start = tokio::time::Instant::now();
+        answer.send_replace(Metering::Metered);
+        source.changed().await;
+        assert!(start.elapsed() < RETRY);
+
+        assert_eq!(source.observe().metering, Metering::Metered);
         assert!(source.signals.is_some());
         assert_eq!(source.failures, 0);
     }
