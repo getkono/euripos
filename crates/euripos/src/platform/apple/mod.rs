@@ -15,7 +15,7 @@ mod proxy;
 use std::io;
 use std::sync::OnceLock;
 
-pub(crate) use connection::{Stream, connect};
+pub(crate) use connection::{Stream, connect, connection_path};
 pub(crate) use dnssd::query_https;
 pub(crate) use path::network_source;
 

@@ -93,6 +93,14 @@ unsafe extern "C" {
         connection: nw_connection_t,
         handler: &Block<dyn Fn(u32, nw_error_t)>,
     );
+    pub(crate) fn nw_connection_set_viability_changed_handler(
+        connection: nw_connection_t,
+        handler: &Block<dyn Fn(CBool)>,
+    );
+    pub(crate) fn nw_connection_set_better_path_available_handler(
+        connection: nw_connection_t,
+        handler: &Block<dyn Fn(CBool)>,
+    );
     pub(crate) fn nw_connection_start(connection: nw_connection_t);
     pub(crate) fn nw_connection_cancel(connection: nw_connection_t);
     pub(crate) fn nw_connection_receive(

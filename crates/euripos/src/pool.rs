@@ -15,6 +15,12 @@
 //! request in flight on one fails unless it keeps progressing. See
 //! docs/design/network-context.md, "Connections across a network change".
 //!
+//! Where the platform also reports on one connection's own path
+//! ([`ConnectionPath`]), a connection that stopped being viable, or has a
+//! better path beside it, takes no later request, and a request in flight on
+//! one that is not viable fails unless it keeps progressing. See
+//! "Connections whose own path changes" there.
+//!
 //! Nor is one kept across a suspend or a resume of the client, and none is
 //! kept idle between the two ([`Origins::set_suspended`]). See
 //! docs/design/api.md, "Lifecycle".
@@ -46,7 +52,7 @@ use hyper_util::client::pool::{cache, negotiate};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::runtime::{self, Handle};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_rustls::client::TlsStream;
@@ -55,6 +61,7 @@ use tower_service::Service;
 
 use crate::estimator::{self, Estimator, Meter, Observed, Receiving};
 use crate::monitor::{NetworkMonitor, Stay};
+use crate::platform::ConnectionPath;
 use crate::proxy::{Hop, Setting};
 use crate::timeout::{POOL_IDLE, Progress, Stall, Timeouts, deadline, until};
 use crate::tls::{Trust, negotiated_h2};
@@ -71,8 +78,8 @@ const STALE_RETRIES: usize = 3;
 /// process it, or hyper that a reused connection closed before it was sent.
 const UNPROCESSED_RETRIES: usize = 3;
 
-/// How long a request whose connection's network is gone may go without
-/// progress. A lost packet of a connection that still works is sent again
+/// How long a request may go without progress once its connection's network is
+/// gone, or while its connection is not viable. A lost packet of a connection that still works is sent again
 /// after one second, and after two more (RFC 6298 §2).
 const GRACE: Duration = Duration::from_secs(3);
 
@@ -204,6 +211,9 @@ type SendFn = dyn Fn(Vec<Dst>, Request<Body>) -> BoxFuture<Result<Sent, Error>> 
 /// The stay on a network that is current when it is called.
 type StayFn = dyn Fn() -> Option<Stay> + Send + Sync;
 
+/// The path of a connection the platform opened, where it reports on it.
+type PathFn = dyn Fn(&platform::Stream) -> Option<ConnectionPath> + Send + Sync;
+
 /// What came of a request given to the pool.
 #[derive(Debug)]
 pub(crate) enum Sent {
@@ -227,7 +237,19 @@ impl Pool {
 
     /// A pool on the network `network` reports.
     pub(crate) fn on(timeouts: Timeouts, trust: Trust, network: Arc<StayFn>) -> Self {
-        let connector = Connector::new(timeouts, trust);
+        Self::watching(
+            timeouts,
+            trust,
+            network,
+            Arc::new(platform::connection_path),
+        )
+    }
+
+    /// A pool on the network `network` reports, whose connections take the
+    /// paths `path` reports.
+    fn watching(timeouts: Timeouts, trust: Trust, network: Arc<StayFn>, path: Arc<PathFn>) -> Self {
+        let connector = Connector::new(timeouts, trust, path);
+        let path_left = connector.path_left.clone();
         let estimator = connector.estimator.clone();
         let make = move || {
             let service = negotiate::builder()
@@ -237,9 +259,7 @@ impl Pool {
                     cache::builder().build(Http1 { connect })
                 }))
                 .upgrade(layer_fn(|connect| {
-                    shared(Http2 { connect }, |http2: &Http2Sender| {
-                        !http2.sender.is_closed() && !http2.stalled.load(Ordering::Acquire)
-                    })
+                    shared(Http2 { connect }, Http2Sender::is_open)
                 }))
                 .build();
             Origin::new(service, |service, now, keep_idle| {
@@ -255,7 +275,7 @@ impl Pool {
                 }
             })
         };
-        let origins = Origins::new(make, network.clone());
+        let origins = Origins::new(make, network.clone(), path_left);
         #[cfg(test)]
         let count = {
             let origins = origins.clone();
@@ -366,6 +386,9 @@ struct Origins<S> {
     entries: HashMap<Dst, Origin<S>>,
     make: Box<dyn Fn() -> Origin<S> + Send>,
     network: Arc<StayFn>,
+    /// Told when a connection's own path is left, which may leave an idle one
+    /// to close.
+    path_left: Arc<Notify>,
     /// Runs [`reap`] while a connection is idle, on each runtime that left one
     /// idle: a runtime may stop, or be kept without being driven, while
     /// another goes on. One may have been lost with its runtime.
@@ -381,11 +404,13 @@ impl<S: Clone + Send + 'static> Origins<S> {
     fn new(
         make: impl Fn() -> Origin<S> + Send + 'static,
         network: Arc<StayFn>,
+        path_left: Arc<Notify>,
     ) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             entries: HashMap::new(),
             make: Box::new(make),
             network,
+            path_left,
             reapers: HashMap::new(),
             suspended: false,
             turn: 0,
@@ -454,10 +479,11 @@ impl<S: Clone + Send + 'static> Origins<S> {
         // A reaper already on this runtime wakes no later than this
         // connection's time: every connection has the same timeout.
         let id = runtime.id();
+        let path_left = origins.path_left.clone();
         let reapers = &mut origins.reapers;
         if reapers.get(&id).is_none_or(JoinHandle::is_finished) {
             reapers.retain(|_, reaper| !reaper.is_finished());
-            let reaper = reap(Arc::downgrade(this), id);
+            let reaper = reap(Arc::downgrade(this), path_left, id);
             reapers.insert(id, runtime.spawn(reaper));
         }
     }
@@ -500,14 +526,20 @@ impl<S: Clone + Send + 'static> Origins<S> {
 }
 
 /// Closes the idle connections of `origins` as their time comes, or when
-/// their network is gone, and ends when none is idle. It runs on the runtime
-/// `id`.
+/// their network is gone or their own path is left, and ends when none is
+/// idle. It runs on the runtime `id`.
 ///
-/// It wakes for the longest idle connection and a network change only, so a
+/// It wakes for the longest idle connection and such a change only, so a
 /// client with no idle connection has no timer, and one that stops sending
 /// wakes only while connections it left open remain.
-async fn reap<S: Clone + Send + 'static>(origins: Weak<Mutex<Origins<S>>>, id: runtime::Id) {
+async fn reap<S: Clone + Send + 'static>(
+    origins: Weak<Mutex<Origins<S>>>,
+    path_left: Arc<Notify>,
+    id: runtime::Id,
+) {
     loop {
+        // Told of every path left from here on, before the first poll too.
+        let path_left = path_left.notified();
         let (stay, next) = {
             let Some(origins) = origins.upgrade() else {
                 return;
@@ -526,6 +558,7 @@ async fn reap<S: Clone + Send + 'static>(origins: Weak<Mutex<Origins<S>>>, id: r
         tokio::select! {
             () = tokio::time::sleep_until(next) => {}
             () = left(stay) => {}
+            () = path_left => {}
         }
     }
 }
@@ -740,7 +773,7 @@ async fn exchange(
     .await?;
     let error = match sent {
         Ok(response) => {
-            lease.receiving = lease.meter.as_ref().map(Meter::receive);
+            lease.receiving = lease.watched.meter.as_ref().map(Meter::receive);
             return Ok(Exchanged::Answered(response, lease));
         }
         Err(error) => error,
@@ -848,14 +881,29 @@ pub(crate) struct Lease {
     /// The mark of an HTTP/2 connection that stalled.
     stalled: Option<Arc<AtomicBool>>,
     stay: Option<Stay>,
-    /// What measures the connection.
-    meter: Option<Arc<Meter>>,
+    watched: Watched,
     clean: bool,
 }
 
 /// What a [`Lease`] keeps of the connection it is for: its mark, the record of
-/// its request's progress, and what measures it.
-type Marks<T> = ((Arc<AtomicBool>, Arc<T>), Option<Arc<Meter>>);
+/// its request's progress, and what is known of it.
+type Marks<T> = ((Arc<AtomicBool>, Arc<T>), Watched);
+
+/// What is known of a connection beside the requests on it.
+#[derive(Clone, Default)]
+struct Watched {
+    /// What measures it, when there is a network to measure.
+    meter: Option<Arc<Meter>>,
+    /// Its path, where the platform reports on it.
+    path: Option<ConnectionPath>,
+}
+
+impl Watched {
+    /// Whether later requests should use another connection.
+    fn is_left(&self) -> bool {
+        self.path.as_ref().is_some_and(ConnectionPath::is_left)
+    }
+}
 
 impl Lease {
     /// `stay` is the one `connection` belongs to, `http1` the marks of an
@@ -872,8 +920,8 @@ impl Lease {
         CheckedOut<C, S>: Exchange + 'static,
         S: Clone + Send + 'static,
     {
-        let (http1, http1_meter) = http1.unzip();
-        let (http2, http2_meter) = http2.unzip();
+        let (http1, http1_watched) = http1.unzip();
+        let (http2, http2_watched) = http2.unzip();
         let (abandoned, upload) = http1.unzip();
         let (stalled, http2) = http2.unzip();
         let progress = upload
@@ -892,7 +940,7 @@ impl Lease {
             progress,
             stalled,
             stay,
-            meter: http1_meter.or(http2_meter).flatten(),
+            watched: http1_watched.or(http2_watched).unwrap_or_default(),
             receiving: None,
             clean: false,
         }
@@ -906,6 +954,7 @@ impl Lease {
             self.progress.clone(),
             self.stalled.clone(),
             self.stay.clone(),
+            self.watched.path.clone(),
         )
     }
 
@@ -928,16 +977,45 @@ impl Lease {
 }
 
 /// Bounds how long an exchange waits for the server without progress: for the
-/// read-stall timeout, and once the connection's network is gone for
-/// [`GRACE`].
+/// read-stall timeout, and for [`GRACE`] once the connection's network is gone
+/// or while the connection is not viable.
 pub(crate) struct Wait {
     stall: Stall,
     read_stall: Duration,
     progress: Arc<Progress>,
     stalled: Option<Arc<AtomicBool>>,
-    /// Resolves when the connection's network is gone; `None` once it has.
-    left: Option<Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
     stay: Option<Stay>,
+    path: Option<ConnectionPath>,
+    /// Whether `stall` runs for a connection that is [`lost`].
+    lost: bool,
+    /// Resolves when that may no longer be so.
+    turn: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
+}
+
+/// Whether a connection's network is gone, or the connection is not viable.
+fn lost(stay: Option<&Stay>, path: Option<&ConnectionPath>) -> bool {
+    stay.is_some_and(Stay::is_over) || path.is_some_and(|path| !path.is_viable())
+}
+
+/// Resolves when a connection that is [`lost`], or is not, may have turned. A
+/// connection whose network is gone stays lost.
+async fn turns(stay: Option<Stay>, path: Option<ConnectionPath>, lost: bool) {
+    let path = async {
+        match path {
+            Some(path) => path.viable(lost).await,
+            None => std::future::pending().await,
+        }
+    };
+    if !lost {
+        tokio::select! {
+            () = left(stay) => {}
+            () = path => {}
+        }
+    } else if stay.as_ref().is_some_and(Stay::is_over) {
+        std::future::pending::<()>().await;
+    } else {
+        path.await;
+    }
 }
 
 impl Wait {
@@ -946,14 +1024,17 @@ impl Wait {
         progress: Arc<Progress>,
         stalled: Option<Arc<AtomicBool>>,
         stay: Option<Stay>,
+        path: Option<ConnectionPath>,
     ) -> Self {
         Self {
             stall: Stall::new(read_stall, progress.clone()),
             read_stall,
             progress,
             stalled,
-            left: Some(Box::pin(left(stay.clone()))),
+            lost: false,
+            turn: Box::pin(turns(stay.clone(), path.clone(), false)),
             stay,
+            path,
         }
     }
 
@@ -966,17 +1047,24 @@ impl Wait {
     /// this call starts if none is running, has gone too long without
     /// progress. No later request uses the connection.
     pub(crate) fn poll_failed(&mut self, cx: &mut Context<'_>) -> Poll<Error> {
-        if let Some(left) = &mut self.left
-            && left.as_mut().poll(cx).is_ready()
-        {
-            self.left = None;
-            self.stall = Stall::new(self.read_stall.min(GRACE), self.progress.clone());
+        while self.turn.as_mut().poll(cx).is_ready() {
+            let lost = lost(self.stay.as_ref(), self.path.as_ref());
+            if lost != self.lost {
+                self.lost = lost;
+                let after = if lost {
+                    self.read_stall.min(GRACE)
+                } else {
+                    self.read_stall
+                };
+                self.stall = Stall::new(after, self.progress.clone());
+            }
+            self.turn = Box::pin(turns(self.stay.clone(), self.path.clone(), lost));
         }
         ready!(self.stall.poll_stalled(cx));
         if let Some(stalled) = &self.stalled {
             stalled.store(true, Ordering::Release);
         }
-        Poll::Ready(Error::new(if self.left.is_none() {
+        Poll::Ready(Error::new(if self.lost {
             ErrorKind::NetworkChanged
         } else {
             ErrorKind::Timeout(TimeoutKind::ReadStall)
@@ -984,10 +1072,10 @@ impl Wait {
     }
 
     /// `error`, which ended the exchange: a connection that broke once its
-    /// network was gone failed because of that.
+    /// network was gone, or while it was not viable, failed because of that.
     pub(crate) fn explain(&self, error: Error) -> Error {
-        let left = self.stay.as_ref().is_some_and(Stay::is_over);
-        if left && error.kind() == ErrorKind::Protocol && broke(&error) {
+        let lost = lost(self.stay.as_ref(), self.path.as_ref());
+        if lost && error.kind() == ErrorKind::Protocol && broke(&error) {
             Error::with_source(ErrorKind::NetworkChanged, error)
         } else {
             error
@@ -1072,14 +1160,19 @@ struct Connector {
     timeouts: Timeouts,
     trust: Trust,
     estimator: Arc<Estimator>,
+    path: Arc<PathFn>,
+    /// Told by each connection it opened that its own path is left.
+    path_left: Arc<Notify>,
 }
 
 impl Connector {
-    fn new(timeouts: Timeouts, trust: Trust) -> Self {
+    fn new(timeouts: Timeouts, trust: Trust, path: Arc<PathFn>) -> Self {
         Self {
             timeouts,
             trust,
             estimator: Arc::default(),
+            path,
+            path_left: Arc::default(),
         }
     }
 }
@@ -1098,6 +1191,8 @@ impl Service<Dst> for Connector {
             timeouts,
             trust,
             estimator,
+            path,
+            path_left,
         } = self.clone();
         let meter = dst.stay.clone().map(|stay| Meter::new(estimator, stay));
         Box::pin(async move {
@@ -1105,15 +1200,21 @@ impl Service<Dst> for Connector {
                 Some(proxy) => (proxy.host.as_str(), proxy.port),
                 None => (dst.host.as_str(), dst.port),
             };
-            let tcp = until(deadline(timeouts.connect), TimeoutKind::Connect, async {
+            let (tcp, path) = until(deadline(timeouts.connect), TimeoutKind::Connect, async {
                 let tcp = platform::connect(host, port).await?;
+                let path = path(&tcp);
                 let tcp = Observed::new(tcp, meter.clone(), platform::round_trip_time);
-                match &dst.proxy {
-                    Some(proxy) if dst.tls => tunnel(tcp, &dst, proxy).await.map(Raw::Tunnel),
-                    _ => Ok(Raw::Tcp(tcp)),
-                }
+                let raw = match &dst.proxy {
+                    Some(proxy) if dst.tls => Raw::Tunnel(tunnel(tcp, &dst, proxy).await?),
+                    _ => Raw::Tcp(tcp),
+                };
+                Ok((raw, path))
             })
             .await?;
+            let watched = || Watched {
+                meter,
+                path: path.map(ConnectionPath::in_use),
+            };
             let (io, h2) = match tcp {
                 Raw::Tcp(tcp) if !dst.tls => {
                     let form = match &dst.proxy {
@@ -1122,7 +1223,8 @@ impl Service<Dst> for Connector {
                     };
                     estimator::protocol_chosen(false, false);
                     return Ok(Connection {
-                        meter,
+                        watched: watched(),
+                        path_left,
                         io: Io::Tcp(tcp),
                         form,
                         h2: false,
@@ -1151,7 +1253,8 @@ impl Service<Dst> for Connector {
             };
             estimator::protocol_chosen(true, h2);
             Ok(Connection {
-                meter,
+                watched: watched(),
+                path_left,
                 io,
                 form: Form::Origin,
                 h2,
@@ -1217,8 +1320,9 @@ enum Raw {
 /// An open connection, the form HTTP/1.1 requests take on it, and whether
 /// ALPN chose HTTP/2 on it.
 struct Connection {
-    /// What measures it, when there is a network to measure.
-    meter: Option<Arc<Meter>>,
+    watched: Watched,
+    /// The connector's, told when this connection's path is left.
+    path_left: Arc<Notify>,
     io: Io,
     form: Form,
     h2: bool,
@@ -1544,6 +1648,26 @@ impl AsyncWrite for Http1Io {
     }
 }
 
+/// Runs a connection's `driver` to its end, on a task of its own, and tells
+/// `path_left` once later requests should leave `path`, the connection's.
+fn drive<D>(driver: D, path: Option<ConnectionPath>, path_left: Arc<Notify>)
+where
+    D: Future<Output: Send> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut driver = std::pin::pin!(driver);
+        // The connection's error reaches the requests it failed.
+        if let Some(path) = path {
+            tokio::select! {
+                biased;
+                _ = &mut driver => return,
+                () = path.left() => path_left.notify_waiters(),
+            }
+        }
+        let _ = driver.await;
+    });
+}
+
 /// Makes an HTTP/1.1 connection over each connection `connect` opens.
 #[derive(Clone)]
 struct Http1<C> {
@@ -1574,14 +1698,15 @@ where
                 upload: upload.clone(),
             };
             let (sender, driver) = http1::handshake(TokioIo::new(io)).await?;
-            tokio::spawn(async move {
-                // The connection's error reaches the request it failed.
-                let _ = driver.await;
-            });
+            drive(
+                driver,
+                connection.watched.path.clone(),
+                connection.path_left,
+            );
             Ok(Http1Sender {
                 sender,
                 form: connection.form,
-                meter: connection.meter,
+                watched: connection.watched,
                 abandoned: Arc::default(),
                 upload,
                 used: false,
@@ -1617,13 +1742,14 @@ where
             let connection = connecting.await?;
             let (sender, driver) =
                 http2::handshake(TokioExecutor::new(), TokioIo::new(connection.io)).await?;
-            tokio::spawn(async move {
-                // The connection's error reaches the requests it failed.
-                let _ = driver.await;
-            });
+            drive(
+                driver,
+                connection.watched.path.clone(),
+                connection.path_left,
+            );
             Ok(Http2Sender {
                 sender,
-                meter: connection.meter,
+                watched: connection.watched,
                 reused: false,
                 progress: Arc::default(),
                 stalled: Arc::default(),
@@ -1720,7 +1846,7 @@ where
 /// Sends requests over one HTTP/1.1 connection, one at a time.
 struct Http1Sender {
     sender: http1::SendRequest<Uploading>,
-    meter: Option<Arc<Meter>>,
+    watched: Watched,
     form: Form,
     /// Set when a request was abandoned mid-exchange, after which the
     /// connection is never reused.
@@ -1737,7 +1863,7 @@ impl Http1Sender {
     /// What a [`Lease`] of this connection marks it by.
     fn marks(&self) -> Marks<Upload> {
         let marks = (self.abandoned.clone(), self.upload.clone());
-        (marks, self.meter.clone())
+        (marks, self.watched.clone())
     }
 
     /// Whether the connection was not made for the request that has it: an
@@ -1752,6 +1878,7 @@ impl Http1Sender {
         let since = *self.idle_since.get_or_insert(now);
         let reusable = !self.sender.is_closed()
             && !self.abandoned.load(Ordering::Acquire)
+            && !self.watched.is_left()
             && !expired(since, now);
         reusable.then_some(since)
     }
@@ -1765,6 +1892,10 @@ impl Service<Request<Body>> for Http1Sender {
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
         if self.abandoned.load(Ordering::Acquire) {
             return Poll::Ready(Err("the connection was abandoned mid-exchange".into()));
+        }
+        // One made for the request is the best there is.
+        if self.is_reused() && self.watched.is_left() {
+            return Poll::Ready(Err("the connection's path was left".into()));
         }
         self.sender.poll_ready(cx).map_err(Into::into)
     }
@@ -1807,7 +1938,7 @@ impl Service<Request<Body>> for Http1Sender {
 /// Each clone is checked out for one request, whose progress it records.
 struct Http2Sender {
     sender: http2::SendRequest<Metered>,
-    meter: Option<Arc<Meter>>,
+    watched: Watched,
     /// Whether this is a clone: [`Shared`] gives the original to the request
     /// it made the connection for, and clones to the others.
     reused: bool,
@@ -1819,11 +1950,16 @@ struct Http2Sender {
 }
 
 impl Http2Sender {
+    /// Whether another request may start on the connection.
+    fn is_open(&self) -> bool {
+        !self.sender.is_closed() && !self.stalled.load(Ordering::Acquire) && !self.watched.is_left()
+    }
+
     /// What a [`Lease`] of this connection marks it by, and where it records
     /// the progress of its request.
     fn marks(&self) -> Marks<Progress> {
         let marks = (self.stalled.clone(), self.progress.clone());
-        (marks, self.meter.clone())
+        (marks, self.watched.clone())
     }
 }
 
@@ -1831,7 +1967,7 @@ impl Clone for Http2Sender {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
-            meter: self.meter.clone(),
+            watched: self.watched.clone(),
             reused: true,
             progress: Arc::default(),
             stalled: self.stalled.clone(),
@@ -1945,6 +2081,7 @@ mod tests {
         TokioExecutor, TokioIo, Unused, Wait, absolute_form, fails_over, http1, http2, origin_form,
         platform, shared, unsent,
     };
+    use crate::platform::{ConnectionPath, PathState};
     use crate::timeout::Timeouts;
     use crate::tls::Trust;
     use crate::{Body, Error, ErrorKind, TimeoutKind};
@@ -1956,6 +2093,7 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::watch;
     use tower_service::Service;
 
     /// No write is over the limit, none takes nothing, and every byte still
@@ -2211,11 +2349,18 @@ mod tests {
     }
 
     async fn body(pool: &Pool, routes: Vec<Dst>, origin: std::net::SocketAddr) -> String {
-        use http_body::Body as _;
         let request = Request::get(format!("http://{origin}/"))
             .body(Body::empty())
             .expect("request");
         let (response, lease) = answered(pool.send(routes, request).await);
+        let bytes = collect(response).await;
+        lease.release();
+        String::from_utf8(bytes).expect("utf-8")
+    }
+
+    /// The body of `response`, to its end.
+    async fn collect(response: http::Response<hyper::body::Incoming>) -> Vec<u8> {
+        use http_body::Body as _;
         let mut incoming = response.into_body();
         let mut bytes = Vec::new();
         while let Some(frame) =
@@ -2225,8 +2370,29 @@ mod tests {
                 bytes.extend_from_slice(&data);
             }
         }
-        lease.release();
-        String::from_utf8(bytes).expect("utf-8")
+        bytes
+    }
+
+    /// Answers every request on every connection with a `200 OK`, on
+    /// loopback, for the rest of the test.
+    async fn keeping_alive() -> std::net::SocketAddr {
+        use hyper::service::service_fn;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let service = service_fn(|_| async {
+                    Ok::<_, Error>(http::Response::new(Body::from("again")))
+                });
+                tokio::spawn(
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), service),
+                );
+            }
+        });
+        address
     }
 
     fn origins(pool: &Pool) -> usize {
@@ -2285,6 +2451,7 @@ mod tests {
                 })
             },
             Arc::new(|| None),
+            Arc::default(),
         );
         let dst = Dst::from_uri(&Uri::from_static("https://example.com/")).expect("origin");
         let advance = tokio::time::advance;
@@ -2313,13 +2480,12 @@ mod tests {
         assert_ne!(fresh, first, "it expired");
     }
 
-    /// An HTTP/2 connection is idle only while no request uses it, and then
-    /// closes after the same time.
-    #[tokio::test]
-    async fn an_h2_connection_closes_an_idle_timeout_after_its_last_request() {
+    /// An `https` origin that answers over HTTP/2, what trusts it, and what
+    /// receives the end of each connection to it. It never answers `/hang`,
+    /// and tells the receiver when it is asked for that instead.
+    async fn h2_origin() -> (Uri, Trust, tokio::sync::mpsc::UnboundedReceiver<()>) {
         use hyper::service::service_fn;
         use rustls::crypto::ring::default_provider;
-        use tokio::time::{Instant, pause, resume, sleep};
 
         let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
             .expect("a self-signed certificate");
@@ -2337,14 +2503,21 @@ mod tests {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (ended, mut endings) = tokio::sync::mpsc::unbounded_channel();
+        let (ended, endings) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let tls = acceptor.accept(tcp).await.expect("a handshake");
                 let ended = ended.clone();
                 tokio::spawn(async move {
-                    let service = service_fn(|_| async {
-                        Ok::<_, Error>(http::Response::new(Body::from("hello")))
+                    let service = service_fn(|request: Request<hyper::body::Incoming>| {
+                        let asked = ended.clone();
+                        async move {
+                            if request.uri().path() == "/hang" {
+                                let _ = asked.send(());
+                                std::future::pending::<()>().await;
+                            }
+                            Ok::<_, Error>(http::Response::new(Body::from("hello")))
+                        }
                     });
                     let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                         .serve_connection(TokioIo::new(tls), service)
@@ -2362,10 +2535,18 @@ mod tests {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let trust = Trust::Fixed(Arc::new(crate::tls::with_alpn(config)));
+        let origin = format!("https://localhost:{}/", address.port());
+        (origin.parse().expect("uri"), trust, endings)
+    }
+
+    /// An HTTP/2 connection is idle only while no request uses it, and then
+    /// closes after the same time.
+    #[tokio::test]
+    async fn an_h2_connection_closes_an_idle_timeout_after_its_last_request() {
+        use tokio::time::{Instant, pause, resume, sleep};
+
+        let (origin, trust, mut endings) = h2_origin().await;
         let pool = Pool::new(Timeouts::default(), trust);
-        let origin: Uri = format!("https://localhost:{}/", address.port())
-            .parse()
-            .expect("uri");
         let send = || {
             let request = Request::get(origin.clone())
                 .body(Body::empty())
@@ -2508,7 +2689,7 @@ mod tests {
         let second = Duration::from_secs(1);
         let (number, network) = network();
         let progress = Arc::<Progress>::default();
-        let wait = |read_stall| Wait::new(read_stall, progress.clone(), None, network());
+        let wait = |read_stall| Wait::new(read_stall, progress.clone(), None, network(), None);
 
         let mut stays = wait(READ_STALL);
         assert_eq!(
@@ -2538,6 +2719,244 @@ mod tests {
             failure(&mut short).await,
             (second, ErrorKind::NetworkChanged)
         );
+    }
+
+    /// What a test makes the platform say of each connection's path, in the
+    /// order the connections were made.
+    type Paths = Arc<std::sync::Mutex<Vec<watch::Sender<PathState>>>>;
+
+    /// A pool on no known network, and the paths of its connections.
+    fn on_paths(trust: Trust) -> (Pool, Paths) {
+        let paths = Paths::default();
+        let made = paths.clone();
+        let path = move |_: &platform::Stream| {
+            let (state, now) = watch::channel(PathState::default());
+            super::lock(&made).push(state);
+            Some(ConnectionPath::new(now))
+        };
+        let timeouts = Timeouts::default();
+        let pool = Pool::watching(timeouts, trust, Arc::new(|| None), Arc::new(path));
+        (pool, paths)
+    }
+
+    fn made(paths: &Paths) -> usize {
+        super::lock(paths).len()
+    }
+
+    fn set_viable(paths: &Paths, connection: usize, viable: bool) {
+        super::lock(paths)[connection].send_modify(|path| path.set_viable(viable));
+    }
+
+    fn better_path(paths: &Paths, connection: usize) {
+        super::lock(paths)[connection].send_modify(PathState::better_path);
+    }
+
+    #[tokio::test]
+    async fn an_idle_connection_closes_when_its_own_path_is_left() {
+        let (pool, paths) = on_paths(Trust::platform());
+        let origin = answering("origin").await;
+        let leave: [fn(&Paths, usize); 2] =
+            [|paths, last| set_viable(paths, last, false), better_path];
+        for (last, leave) in leave.into_iter().enumerate() {
+            body(&pool, routes(origin, &[None]), origin).await;
+            assert_eq!((origins(&pool), made(&paths)), (1, last + 1));
+            leave(&paths, last);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while origins(&pool) > 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("it does not wait for the idle timeout");
+        }
+    }
+
+    /// A better path breaks nothing: the exchange on an HTTP/1.1 connection
+    /// ends as it would have, and the connection after it.
+    #[tokio::test]
+    async fn an_http1_exchange_outlives_a_better_path_and_its_connection_does_not() {
+        let (pool, paths) = on_paths(Trust::platform());
+        let origin = answering("origin").await;
+        let request = Request::get(format!("http://{origin}/"))
+            .body(Body::empty())
+            .expect("request");
+        let (response, lease) = answered(pool.send(routes(origin, &[None]), request).await);
+        better_path(&paths, 0);
+        assert_eq!(collect(response).await, b"origin");
+        lease.release();
+        assert_eq!(origins(&pool), 0, "its connection is not kept");
+    }
+
+    #[tokio::test]
+    async fn an_h2_connection_with_a_better_path_keeps_its_requests_and_takes_no_more() {
+        const BOUND: Duration = Duration::from_secs(10);
+        let (origin, trust, mut endings) = h2_origin().await;
+        let (pool, paths) = on_paths(trust);
+        let send = || {
+            let request = Request::get(origin.clone())
+                .body(Body::empty())
+                .expect("request");
+            pool.send(vec![Dst::from_uri(&origin).expect("origin")], request)
+        };
+
+        let first = answered(send().await);
+        better_path(&paths, 0);
+        let second = answered(send().await);
+        assert_eq!(made(&paths), 2, "the next request has its own connection");
+        drop(answered(send().await));
+        assert_eq!(made(&paths), 2, "which later ones share");
+
+        assert!(endings.try_recv().is_err(), "the first one is in use");
+        let (response, lease) = first;
+        let hello = collect(response).await;
+        assert_eq!(hello, b"hello");
+        lease.release();
+        tokio::time::timeout(BOUND, endings.recv())
+            .await
+            .expect("it closes with its last request")
+            .expect("the server runs");
+        drop(second);
+    }
+
+    /// Over either protocol, a request on a connection that is no longer
+    /// viable fails after the grace period.
+    #[tokio::test]
+    async fn a_request_on_a_connection_that_is_not_viable_fails_as_a_network_change() {
+        use tokio::time::{Instant, pause, resume};
+
+        let (h2, trust, mut asked) = h2_origin().await;
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http1: Uri = format!("http://{}/", silent.local_addr().unwrap())
+            .parse()
+            .expect("uri");
+        let (pool, paths) = on_paths(trust);
+        for (connection, origin) in [h2, http1].into_iter().enumerate() {
+            let request = Request::get(format!("{origin}hang"))
+                .body(Body::empty())
+                .expect("request");
+            let dst = Dst::from_uri(&origin).expect("origin");
+            let mut sent = pool.send(vec![dst], request);
+            // The request is in flight once the server has some of it.
+            let mut open = None;
+            let arrives = async {
+                if connection == 0 {
+                    asked.recv().await.expect("the server runs");
+                } else {
+                    let (mut tcp, _) = silent.accept().await.expect("a connection");
+                    tcp.read_u8().await.expect("a request");
+                    open = Some(tcp);
+                }
+            };
+            tokio::select! {
+                _ = &mut sent => panic!("nothing answers"),
+                () = arrives => {}
+            }
+            pause();
+            let start = Instant::now();
+            set_viable(&paths, connection, false);
+            let error = sent.await.expect_err("nothing answers");
+            assert_eq!(error.kind(), ErrorKind::NetworkChanged, "{origin}");
+            assert!(start.elapsed() < GRACE * 2, "{:?}", start.elapsed());
+            resume();
+            drop(open);
+        }
+    }
+
+    /// A better path that was there when the connection was made does not
+    /// count: the next connection would not take it either.
+    #[tokio::test]
+    async fn a_connection_made_beside_a_better_path_is_reused() {
+        let connections = Arc::<AtomicUsize>::default();
+        let made = connections.clone();
+        let path = move |_: &platform::Stream| {
+            made.fetch_add(1, Ordering::SeqCst);
+            let (state, now) = watch::channel(PathState::default());
+            let path = ConnectionPath::new(now);
+            state.send_modify(PathState::better_path);
+            Some(path)
+        };
+        let pool = Pool::watching(
+            Timeouts::default(),
+            Trust::platform(),
+            Arc::new(|| None),
+            Arc::new(path),
+        );
+        let origin = keeping_alive().await;
+        for _ in 0..3 {
+            body(&pool, routes(origin, &[None]), origin).await;
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    /// One left between the pool's look at the idle connections and the
+    /// checkout is refused there, so another is tried.
+    #[tokio::test]
+    async fn an_http1_connection_whose_path_is_left_is_ready_only_for_its_first_request() {
+        let (io, _server) = tokio::io::duplex(1024);
+        let (sender, driver) = http1::handshake(TokioIo::new(io)).await.expect("handshake");
+        tokio::spawn(driver);
+        let (state, now) = watch::channel(PathState::default());
+        let mut sender = Http1Sender {
+            sender,
+            watched: super::Watched {
+                meter: None,
+                path: Some(ConnectionPath::new(now)),
+            },
+            form: Form::Origin,
+            abandoned: Arc::default(),
+            upload: Arc::default(),
+            used: false,
+            idle_since: None,
+        };
+        state.send_modify(PathState::better_path);
+        let ready = async |sender: &mut Http1Sender| {
+            std::future::poll_fn(|cx| Service::poll_ready(sender, cx)).await
+        };
+        ready(&mut sender).await.expect("it was made for this one");
+        sender.used = true;
+        ready(&mut sender).await.expect_err("another is better");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exchange_fails_a_grace_period_after_its_connection_stops_being_viable() {
+        const READ_STALL: Duration = Duration::from_secs(30);
+        let second = Duration::from_secs(1);
+        let (state, now) = watch::channel(PathState::default());
+        let (number, network) = network();
+        let wait = || {
+            let path = ConnectionPath::new(now.clone());
+            Wait::new(READ_STALL, Arc::default(), None, network(), Some(path))
+        };
+        let read_stall = ErrorKind::Timeout(TimeoutKind::ReadStall);
+
+        // A better path takes nothing from a request in flight.
+        let mut stays = wait();
+        state.send_modify(PathState::better_path);
+        assert_eq!(failure(&mut stays).await, (READ_STALL, read_stall));
+
+        // Viable again before the grace period ends, it has the whole
+        // read-stall timeout again.
+        let mut recovers = wait();
+        let recovering = async {
+            tokio::time::sleep(second * 10).await;
+            state.send_modify(|path| path.set_viable(false));
+            tokio::time::sleep(second * 2).await;
+            state.send_modify(|path| path.set_viable(true));
+        };
+        let (failed, ()) = tokio::join!(failure(&mut recovers), recovering);
+        assert_eq!(failed, (second * 12 + READ_STALL, read_stall));
+
+        // The network is found gone while the connection is not viable: one
+        // grace period, whatever the connection says then.
+        let mut leaves = wait();
+        let leaving = async {
+            state.send_modify(|path| path.set_viable(false));
+            tokio::time::sleep(second).await;
+            number.send_modify(|number| *number += 1);
+            state.send_modify(|path| path.set_viable(true));
+        };
+        let (failed, ()) = tokio::join!(failure(&mut leaves), leaving);
+        assert_eq!(failed, (GRACE, ErrorKind::NetworkChanged));
     }
 
     /// The error of an HTTP/2 connection whose I/O fails as `kind`.
@@ -2591,7 +3010,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime")
-            .block_on(async { Wait::new(POOL_IDLE, Arc::default(), None, network()) });
+            .block_on(async { Wait::new(POOL_IDLE, Arc::default(), None, network(), None) });
         let broken = || {
             let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
             Error::with_source(ErrorKind::Protocol, reset)
@@ -2746,7 +3165,7 @@ mod tests {
                 drop(driver);
                 let mut sender = Http1Sender {
                     sender,
-                    meter: None,
+                    watched: super::Watched::default(),
                     form,
                     abandoned: Arc::default(),
                     upload: Arc::default(),
@@ -2916,7 +3335,7 @@ mod tests {
         tokio::spawn(driver);
         let sender = Http2Sender {
             sender,
-            meter: None,
+            watched: super::Watched::default(),
             reused: false,
             progress: Arc::default(),
             stalled: Arc::default(),

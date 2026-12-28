@@ -14,8 +14,10 @@ use std::task::{Context, Poll, Waker};
 
 use block2::RcBlock;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::watch;
 
 use super::{NwError, Owned, ffi, queue};
+use crate::platform::{ConnectionPath, PathState};
 use crate::{Error, ErrorKind};
 
 /// The most one receive asks for.
@@ -39,6 +41,16 @@ pub(crate) async fn connect(host: &str, port: u16) -> Result<Stream, Error> {
         .await
         .map_err(|error| Error::with_source(ErrorKind::Connect, error))?;
     Ok(stream)
+}
+
+/// What Network.framework says of the path `stream` was made on from here on:
+/// whether it is viable, and whether a better one appeared.
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the signature is every platform's; the others report nothing"
+)]
+pub(crate) fn connection_path(stream: &Stream) -> Option<ConnectionPath> {
+    Some(ConnectionPath::new(stream.shared.path.subscribe()))
 }
 
 /// A TCP connection made by Network.framework, read and written through
@@ -68,6 +80,7 @@ unsafe impl Sync for ReceiveBlock {}
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
+    path: watch::Sender<PathState>,
 }
 
 #[derive(Default)]
@@ -160,11 +173,21 @@ impl Stream {
                 on_state(&shared, state, error);
             })
         };
-        // SAFETY: the connection is live; the handler is copied by the call,
+        let on_viability = {
+            let shared = shared.clone();
+            RcBlock::new(move |viable: ffi::CBool| on_viability(&shared, viable != 0))
+        };
+        let on_better_path = {
+            let shared = shared.clone();
+            RcBlock::new(move |available: ffi::CBool| on_better_path(&shared, available != 0))
+        };
+        // SAFETY: the connection is live; each handler is copied by its call,
         // and the queue lives as long as the process.
         unsafe {
             ffi::nw_connection_set_queue(connection.0, queue());
             ffi::nw_connection_set_state_changed_handler(connection.0, &handler);
+            ffi::nw_connection_set_viability_changed_handler(connection.0, &on_viability);
+            ffi::nw_connection_set_better_path_available_handler(connection.0, &on_better_path);
             ffi::nw_connection_start(connection.0);
         }
         let on_received = ReceiveBlock::new(shared.clone());
@@ -252,6 +275,22 @@ fn on_state(shared: &Shared, state: u32, error: Option<NwError>) {
         _ => return,
     }
     guard.wake_all();
+}
+
+/// Record whether the connection can send and receive. It cannot before it is
+/// ready, which says nothing about its path.
+fn on_viability(shared: &Shared, viable: bool) {
+    if viable || matches!(shared.lock().ready, Some(Ok(()))) {
+        shared.path.send_modify(|path| path.set_viable(viable));
+    }
+}
+
+/// Record that a better path than the connection's appeared. One that goes
+/// away again changes nothing.
+fn on_better_path(shared: &Shared, available: bool) {
+    if available {
+        shared.path.send_modify(PathState::better_path);
+    }
 }
 
 impl ReceiveBlock {
@@ -540,7 +579,10 @@ mod tests {
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::{SEND_WINDOW, Shared, Stream, connect};
+    use super::{
+        SEND_WINDOW, Shared, Stream, connect, connection_path, ffi, on_better_path, on_state,
+        on_viability,
+    };
     use crate::ErrorKind;
 
     /// Bounds each test: a connection that never becomes ready fails here.
@@ -692,6 +734,51 @@ mod tests {
                 .unwrap();
         assert_eq!(answer, b"early");
         assert!(got == sent, "{} of {} bytes", got.len(), sent.len());
+    }
+
+    #[tokio::test]
+    async fn a_connection_over_loopback_stays_on_its_path() {
+        let (mut stream, mut peer) = connected().await;
+        let path = connection_path(&stream).unwrap();
+        let mut byte = [0; 1];
+        tokio::time::timeout(BOUND, async {
+            stream.write_all(b"!").await.unwrap();
+            peer.read_exact(&mut byte).await.unwrap();
+            path.clone().viable(true).await;
+        })
+        .await
+        .unwrap();
+        assert!(!path.is_left(), "{path:?}");
+    }
+
+    // No hosted Mac can lose a connection's path, so the handlers' part is
+    // called here as Network.framework would call it.
+    #[tokio::test]
+    async fn a_lost_or_a_better_path_is_reported_once_the_connection_is_ready() {
+        let (stream, _peer) = connected().await;
+        let path = || connection_path(&stream).unwrap();
+        let (lost, better) = (path(), path());
+        on_better_path(&stream.shared, false);
+        assert!(!better.is_left());
+        on_better_path(&stream.shared, true);
+        assert!(better.is_left() && better.is_viable());
+        let lost = lost.in_use();
+        assert!(!lost.is_left(), "it was put to use after that");
+        on_viability(&stream.shared, false);
+        assert!(lost.is_left() && !lost.is_viable());
+        on_viability(&stream.shared, true);
+        assert!(lost.is_left() && lost.is_viable());
+    }
+
+    #[test]
+    fn a_connection_that_is_not_ready_has_not_lost_its_path() {
+        let shared = Shared::default();
+        let viable = || shared.path.borrow().viable;
+        on_viability(&shared, false);
+        assert!(viable());
+        on_state(&shared, ffi::NW_CONNECTION_STATE_READY, None);
+        on_viability(&shared, false);
+        assert!(!viable());
     }
 
     #[tokio::test]
