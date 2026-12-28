@@ -484,13 +484,69 @@ mod zstd {
     }
 }
 
+/// Checks what must hold for any `encoded` body under `coding`, where this
+/// build decodes it: it is decoded without a panic, a bounded step at a time,
+/// and to the same result whatever pieces it arrives in.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check(coding: &str, encoded: &[u8]) {
+    /// Where to stop: a few bytes may expand to any amount.
+    const ENOUGH: usize = 1 << 20;
+    // The output, and whether it is all of it: `None` where it was enough.
+    let decode = |piece: usize| {
+        let mut decoder = Decoder::for_coding(coding)?;
+        let mut output = Vec::new();
+        let mut pieces = encoded.chunks(piece);
+        let whole = loop {
+            let next = pieces.next();
+            if let Some(input) = next {
+                decoder.feed(input);
+            }
+            let end = loop {
+                let step = if next.is_some() {
+                    decoder.next()
+                } else {
+                    decoder.finish()
+                };
+                match step {
+                    Ok(Some(step)) => {
+                        assert!(!step.is_empty() && step.len() <= 64 << 10, "unbounded");
+                        output.extend_from_slice(&step);
+                        if output.len() > ENOUGH {
+                            break Some(None);
+                        }
+                    }
+                    Ok(None) => break next.is_none().then_some(Some(true)),
+                    Err(_) => break Some(Some(false)),
+                }
+            };
+            if let Some(end) = end {
+                break end;
+            }
+        };
+        Some((output, whole))
+    };
+    let (Some((at_once, whole)), Some((in_pieces, piecewise))) =
+        (decode(encoded.len().max(1)), decode(7))
+    else {
+        return;
+    };
+    let common = at_once.len().min(in_pieces.len());
+    assert!(at_once[..common] == in_pieces[..common], "other output");
+    if let (Some(whole), Some(piecewise)) = (whole, piecewise) {
+        assert_eq!(whole, piecewise, "valid in one of the two only");
+        assert!(!whole || at_once.len() == in_pieces.len(), "other length");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(any(feature = "gzip", feature = "brotli", feature = "zstd"))]
     use super::Decoder;
-    use super::{accept_encoding, decode};
+    use super::{accept_encoding, check, decode};
     use crate::Body;
+    use crate::property::{bytes, config};
     use http::{Method, Response, header};
+    use proptest::prelude::proptest;
 
     /// `hello, world\n` repeated 64 times, the plain text every fixture
     /// encodes (made with the `gzip`, `brotli` and `zstd` tools).
@@ -531,6 +587,48 @@ mod tests {
                     .count(),
                 codings.len()
             );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn any_body_decodes_alike_in_any_pieces(
+            gzip in bytes(include_bytes!("../tests/parity/fixtures/hello.gz")),
+            brotli in bytes(include_bytes!("../tests/parity/fixtures/hello.br")),
+            zstd in bytes(include_bytes!("../tests/parity/fixtures/hello.zst")),
+        ) {
+            check("gzip", &gzip);
+            check("br", &brotli);
+            check("zstd", &zstd);
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn zstd_frames_decode_to_what_was_encoded(
+            // `None` is a skippable frame.
+            frames in proptest::collection::vec(
+                proptest::option::of(proptest::collection::vec(0_u8..4, 0..2000)),
+                0..5,
+            ),
+            step in 1_usize..5000,
+        ) {
+            use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+            let encoded: Vec<u8> = frames
+                .iter()
+                .flat_map(|frame| match frame {
+                    Some(plain) => compress_to_vec(&plain[..], CompressionLevel::Fastest),
+                    None => skippable(300),
+                })
+                .collect();
+            let decoded = decode_in_steps("zstd", &encoded, step).expect("decodes");
+            let plain: Vec<u8> = frames.into_iter().flatten().flatten().collect();
+            proptest::prop_assert_eq!(decoded, plain);
         }
     }
 

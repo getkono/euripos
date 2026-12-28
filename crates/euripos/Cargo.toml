@@ -107,6 +107,9 @@ workspace = true
 [dev-dependencies]
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.21", features = ["server", "server-auto", "tokio"] }
+# Property tests of the parsers of untrusted input, without the features that
+# run cases in a subprocess, which a device has no way to.
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 socket2 = "0.6"

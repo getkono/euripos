@@ -364,6 +364,31 @@ const fn align(length: usize) -> usize {
     (length + 3) & !3
 }
 
+/// Checks what must hold for any `datagram`: it is read without a panic, and
+/// no more is taken from it than it holds.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check(datagram: &[u8]) {
+    is_signal(datagram);
+    let mut taken = 0;
+    for message in messages(datagram) {
+        taken += NLMSG_HDRLEN + message.payload.len();
+        for header in [IFINFOMSG_LEN, RTMSG_LEN] {
+            let attributes = message.payload.get(header..).unwrap_or_default();
+            let values: usize = attributes_of(attributes)
+                .map(|(_, value)| 4 + value.len())
+                .sum();
+            assert!(values <= attributes.len(), "read past the message");
+        }
+        if let Some(route) = parse_route(message.payload) {
+            assert_ne!(route.interface, 0);
+        }
+        if let Some(link) = parse_link(message.payload) {
+            assert!(!link.name.contains('\0'));
+        }
+    }
+    assert!(taken <= datagram.len(), "read past the datagram");
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -371,9 +396,52 @@ mod tests {
     use super::{
         AF_INET, IFINFOMSG_LEN, IFLA_IFNAME, IFLA_WIRELESS, Kernel, Link, RTA_GATEWAY, RTA_OIF,
         RTA_PREFSRC, RTA_TABLE, RTM_DELROUTE, RTM_DELRULE, RTM_F_CLONED, RTM_NEWADDR, RTM_NEWLINK,
-        RTM_NEWROUTE, RTM_NEWRULE, RTN_UNICAST, RULE_HEADER_LEN, Route, encode, is_signal,
+        RTM_NEWROUTE, RTM_NEWRULE, RTN_UNICAST, RULE_HEADER_LEN, Route, check, encode, is_signal,
         messages, parse_link, parse_route, push_attribute, route_request,
     };
+    use crate::property::{bytes, config};
+    use proptest::prelude::{any, prop_assert_eq, proptest};
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn any_datagram_is_read_within_its_bounds(
+            datagram in bytes(&[
+                link_message(&[(IFLA_IFNAME, b"wlan0\0"), (IFLA_WIRELESS, &[0; 5])]),
+                route_message(254, RTN_UNICAST, 0),
+            ].concat()),
+        ) {
+            check(&datagram);
+        }
+
+        #[test]
+        fn a_route_reads_back_as_it_was_written(
+            interface in 1_u32..,
+            gateway in any::<Option<IpAddr>>(),
+            source in any::<Option<IpAddr>>(),
+        ) {
+            let mut body = rtmsg(AF_INET, 254, RTN_UNICAST, 0);
+            push_attribute(&mut body, RTA_OIF, &interface.to_ne_bytes());
+            for (kind, address) in [(RTA_GATEWAY, gateway), (RTA_PREFSRC, source)] {
+                match address {
+                    Some(IpAddr::V4(address)) => push_attribute(&mut body, kind, &address.octets()),
+                    Some(IpAddr::V6(address)) => push_attribute(&mut body, kind, &address.octets()),
+                    None => {}
+                }
+            }
+            let expected = Route { interface, gateway, source };
+            prop_assert_eq!(parse_route(&body), Some(expected));
+        }
+
+        #[test]
+        fn a_link_reads_back_as_it_was_written(hardware in any::<u16>(), name in "[!-~]{0,15}") {
+            let mut body = vec![0; IFINFOMSG_LEN];
+            body[2..4].copy_from_slice(&hardware.to_ne_bytes());
+            push_attribute(&mut body, IFLA_IFNAME, format!("{name}\0").as_bytes());
+            prop_assert_eq!(parse_link(&body), Some(Link { name, hardware }));
+        }
+    }
 
     fn rtmsg(family: u8, table: u8, kind: u8, flags: u32) -> Vec<u8> {
         let mut header = vec![family, 0, 0, 0, table, 0, 0, kind];

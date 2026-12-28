@@ -32,6 +32,15 @@ mod android;
 mod apple;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(test, fuzzing, target_os = "windows"))]
+#[cfg_attr(
+    not(target_os = "windows"),
+    allow(
+        dead_code,
+        reason = "only Windows has the lists; elsewhere they are tested"
+    )
+)]
+mod proxy_list;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod race;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -57,6 +66,17 @@ pub(crate) use tcp_info::round_trip_time;
 use windows::addresses;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{network_source, proxy_routes, query_https};
+
+/// What must hold for any datagram the monitor reads, where the platform has
+/// netlink.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check_netlink(datagram: &[u8]) {
+    #[cfg(target_os = "linux")]
+    linux::check_netlink(datagram);
+    let _ = datagram;
+}
+#[cfg(any(test, fuzzing))]
+pub(crate) use proxy_list::check as check_proxy_list;
 
 /// Query `name`'s HTTPS records through the platform's resolver
 /// ([`crate::dns`]) on `network`, where the platform can put a query to a

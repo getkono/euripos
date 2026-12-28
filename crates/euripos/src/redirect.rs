@@ -254,10 +254,72 @@ fn remove_dot_segments(path: &str) -> String {
     output
 }
 
+/// Checks what must hold for any `Location`, `input` being the URI of the
+/// request, a line feed and the header's value: it is resolved without a
+/// panic, to an `http` or `https` URI on the origin of the request or on one
+/// that the header names after `//`.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check(input: &[u8]) {
+    let mut lines = input.splitn(2, |&byte| byte == b'\n');
+    let base = lines.next().and_then(|line| Uri::try_from(line).ok());
+    let location = lines
+        .next()
+        .and_then(|line| HeaderValue::from_bytes(line).ok());
+    let (Some(base), Some(location)) = (base, location) else {
+        return;
+    };
+    let Some(redirect) = follow(StatusCode::FOUND, Some(&location), &Method::GET, &base) else {
+        return;
+    };
+    let target = redirect.uri;
+    let authority = target.authority().expect("an authority").as_str();
+    let location = location.to_str().expect("followed only as text");
+    assert!(
+        base.authority().is_some_and(|base| base == authority)
+            || location.contains(&format!("//{authority}")),
+        "{location:?} led to {authority:?}"
+    );
+    assert!(target.path().starts_with('/'));
+    // The base's own path and query are kept as they are; what is resolved
+    // once more is settled.
+    let settle = |uri: &Uri| resolve(uri, &uri.to_string()).expect("a URI resolves to itself");
+    let settled = settle(&target);
+    assert_eq!(settle(&settled), settled);
+    assert!(
+        !settled
+            .path()
+            .split('/')
+            .any(|segment| matches!(segment, "." | ".."))
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Redirect, follow, remove_dot_segments, resolve, strip};
+    use super::{Redirect, check, follow, remove_dot_segments, resolve, strip};
+    use crate::property::{bytes, config};
     use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+    use proptest::prelude::{prop_assert_eq, proptest};
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn any_location_leads_where_it_says(
+            input in bytes(b"http://a.example/b/c;d?e\nhttps://f.example:8443/../g h/./i?j#k"),
+            text in "(https?:|HTTP:|//|/|\\.\\.?/|[?#]|@|:[0-9]{0,6}|[a-z.]{1,8}|[ -~]){0,10}",
+        ) {
+            check(&input);
+            check(format!("https://a.example/b/c?d\n{text}").as_bytes());
+        }
+
+        #[test]
+        fn a_uri_resolves_to_itself(
+            uri in "https?://[a-z]{1,8}(:[1-9][0-9]{0,3})?(/[a-z0-9%~_-]{0,8}){1,4}(\\?[a-z=&/?]{0,8})?",
+        ) {
+            let base = Uri::from_static("http://a.example/b/c?d");
+            prop_assert_eq!(resolve(&base, &uri), Some(uri.parse().expect("a URI")));
+        }
+    }
 
     /// The examples of RFC 3986 §5.4.1 and §5.4.2 that an HTTP client can
     /// meet, against the RFC's base URI (with `http` for its scheme).
