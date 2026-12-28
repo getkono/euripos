@@ -81,9 +81,12 @@ async fn server() -> SocketAddr {
 }
 
 /// An address on this host nothing listens on.
-async fn closed() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    listener.local_addr().expect("an address")
+///
+/// A port just freed would not do: the system may give it to a test that runs
+/// beside this one, or to the client's own end of the connection, which then
+/// opens. It never hands out port 1.
+fn closed() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 1))
 }
 
 /// `address` with port 0.
@@ -97,7 +100,7 @@ async fn a_pinned_host_is_connected_to_at_its_address_on_the_port_of_the_uri() {
     let port = server.port();
     let client = client()
         .resolve("Pinned.Test", [portless(server)])
-        .resolve("other.test", [closed().await])
+        .resolve("other.test", [closed()])
         .build();
     for host in ["pinned.test", "PINNED.test", "pinned.test."] {
         let body = get(&client, &format!("http://{host}:{port}/")).await;
@@ -128,7 +131,7 @@ async fn the_next_address_is_tried_when_one_fails() {
     for happy_eyeballs in [false, true] {
         let client = client()
             .happy_eyeballs(happy_eyeballs)
-            .resolve("pinned.test", [closed().await, server().await])
+            .resolve("pinned.test", [closed(), server().await])
             .build();
         let body = get(&client, "http://pinned.test/").await;
         assert_eq!(
@@ -176,7 +179,7 @@ async fn behind_a_proxy_the_name_of_the_proxy_is_the_one_pinned() {
     let client = client()
         .proxy(proxy)
         .resolve("proxy.test", [server().await])
-        .resolve("pinned.test", [closed().await])
+        .resolve("pinned.test", [closed()])
         .build();
     let body = get(&client, "http://pinned.test/").await;
     assert_eq!(
