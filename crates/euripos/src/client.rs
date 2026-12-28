@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use crate::decompress;
 use crate::marker::NotUnwindSafe;
 use crate::monitor::{NetworkFactsWatcher, NetworkMonitor};
 use crate::platform::Racing;
-use crate::pool::{Dst, Lease, Pool, Sent};
+use crate::pool::{Dst, Lease, Pins, Pool, Sent};
 use crate::retry::{Attempts, Policy};
 use crate::timeout::{Timeouts, deadline, until};
 use crate::tls::{self, Trust};
@@ -36,6 +37,7 @@ pub struct Client {
     cookies: Option<Arc<Jar>>,
     default_headers: Arc<DefaultHeaders>,
     proxy: Arc<proxy::Setting>,
+    pins: Arc<Pins>,
     pool: Arc<Pool>,
     _unwind: NotUnwindSafe,
 }
@@ -52,6 +54,7 @@ impl fmt::Debug for Client {
             .field("cookie_store", &self.cookies.is_some())
             .field("default_headers", &self.default_headers)
             .field("proxy", &self.proxy)
+            .field("pins", &self.pins)
             .finish_non_exhaustive()
     }
 }
@@ -279,7 +282,7 @@ impl Client {
     ) -> Result<(Response<Incoming>, Lease), Error> {
         loop {
             let stay = self.pool.stay();
-            let routes = dst.clone().routes(&self.proxy, stay).await?;
+            let routes = dst.clone().routes(&self.proxy, &self.pins, stay).await?;
             match self.pool.send(routes, request).await? {
                 Sent::Answered(response, lease) => return Ok((response, lease)),
                 Sent::Moved(unsent) => request = unsent,
@@ -447,13 +450,14 @@ impl Default for Client {
 /// The settings are the four timeouts, how many redirects to follow, how
 /// many times to retry, whether to keep cookies, the headers and the
 /// `User-Agent` every request carries, the proxy, the root certificates to
-/// trust, the certificate to present, and whether to race connection
-/// attempts. Each timeout is finite: it can be
+/// trust, the certificate to present, the addresses of hosts not to look up,
+/// and whether to race connection attempts. Each timeout is finite: it can be
 /// changed but not turned off. The defaults are 10 seconds to connect, 10
 /// seconds for the TLS handshake, 30 seconds for the whole request, 30
 /// seconds for a read that receives nothing, 10 redirects, no retry, no
 /// cookie store, no headers and no `User-Agent`, the platform's proxy, the
-/// platform's root certificates, no client certificate, and no racing.
+/// platform's root certificates, no client certificate, every host looked
+/// up, and no racing.
 #[derive(Debug)]
 #[must_use]
 pub struct ClientBuilder {
@@ -463,6 +467,7 @@ pub struct ClientBuilder {
     cookie_store: bool,
     default_headers: DefaultHeaders,
     proxy: proxy::Setting,
+    pins: Pins,
     tls: tls::Settings,
     happy_eyeballs: bool,
 }
@@ -477,6 +482,7 @@ impl ClientBuilder {
             cookie_store: false,
             default_headers: DefaultHeaders::default(),
             proxy: proxy::Setting::default(),
+            pins: Pins::default(),
             tls: tls::Settings::default(),
             happy_eyeballs: false,
         }
@@ -555,6 +561,49 @@ impl ClientBuilder {
     /// configured with.
     pub fn no_proxy(mut self) -> Self {
         self.proxy = proxy::Setting::Direct;
+        self
+    }
+
+    /// Connect to `addresses` for `host`, in place of looking the name up.
+    ///
+    /// Use it to reach a server by a name that does not lead to it, in a test
+    /// or before a DNS change. Only where the client connects changes: the
+    /// `Host` header, the name the server's certificate is checked for, and
+    /// cookies are still those of `host`.
+    ///
+    /// ```
+    /// use euripos::Client;
+    ///
+    /// let client = Client::builder()
+    ///     .no_proxy()
+    ///     .resolve("api.example.com", [([192, 0, 2, 10], 0).into()])
+    ///     .build();
+    /// ```
+    ///
+    /// - **Host.** Its case, and a dot at its end, make no difference. It
+    ///   covers that name alone, not its subdomains. An internationalized name
+    ///   is given as in the URI, in its `xn--` form. An IP address is not
+    ///   looked up, so this does nothing for one.
+    /// - **Port.** With port 0, an address is connected to on the URI's port.
+    ///   Another port is used where the URI's is the default of its scheme;
+    ///   any other port in the URI wins over it.
+    /// - **Several addresses** are tried in the order given, each once the one
+    ///   before has failed or, with
+    ///   [`happy_eyeballs`](Self::happy_eyeballs), 250 milliseconds after it.
+    ///   The name is not looked up when all of them fail, nor are its HTTPS
+    ///   records asked for.
+    /// - **No address** fails each request to `host` as
+    ///   [`ErrorKind::Connect`](crate::ErrorKind::Connect).
+    ///
+    /// It holds for every connection to `host`, one a redirect leads to
+    /// included. A request that goes through a proxy connects to the proxy,
+    /// which looks `host` up itself, so there this applies to the proxy's own
+    /// name and not to `host`. The platform may have a proxy configured: with
+    /// [`no_proxy`](Self::no_proxy) none is used.
+    ///
+    /// Called again for the same `host`, this replaces its addresses.
+    pub fn resolve(mut self, host: &str, addresses: impl IntoIterator<Item = SocketAddr>) -> Self {
+        self.pins.insert(host, addresses);
         self
     }
 
@@ -701,8 +750,9 @@ impl ClientBuilder {
     /// the hosts and ports they name before the request's own. The certificate
     /// is still checked for the request's host.
     ///
-    /// On macOS and iOS this changes nothing: the system resolves names and
-    /// races addresses itself, whatever this is set to.
+    /// On macOS and iOS this changes only how the addresses of
+    /// [`resolve`](Self::resolve) are tried: the system looks names up and
+    /// races their addresses itself, whatever this is set to.
     pub fn happy_eyeballs(mut self, enabled: bool) -> Self {
         self.happy_eyeballs = enabled;
         self
@@ -763,6 +813,7 @@ impl ClientBuilder {
             cookies: self.cookie_store.then(Arc::default),
             default_headers: Arc::new(self.default_headers),
             proxy: Arc::new(self.proxy),
+            pins: Arc::new(self.pins),
             pool: Arc::new(Pool::new(
                 self.timeouts,
                 trust,

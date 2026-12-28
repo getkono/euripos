@@ -9,6 +9,8 @@ mod networkmanager;
 mod proxy;
 
 pub(crate) use dns::query_https;
+#[cfg(any(test, fuzzing))]
+pub(super) use netlink::check as check_netlink;
 
 use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

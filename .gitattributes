@@ -1,0 +1,2 @@
+# Inputs of a parser, byte for byte: no checkout converts their line ends.
+/crates/euripos/fuzz/seeds/** -text

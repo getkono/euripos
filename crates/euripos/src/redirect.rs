@@ -119,7 +119,9 @@ pub(crate) fn resolve(base: &Uri, reference: &str) -> Option<Uri> {
     let (scheme, authority, path, query) = if let Some(scheme) = parts.scheme {
         (
             scheme,
-            parts.authority.unwrap_or_default(),
+            // Without `//` it names no host (RFC 9110 §4.2.1); the path is
+            // not one.
+            parts.authority?,
             remove_dot_segments(parts.path),
             parts.query,
         )
@@ -252,10 +254,77 @@ fn remove_dot_segments(path: &str) -> String {
     output
 }
 
+/// The request's URI and the `Location` that an input of [`check`] holds, or
+/// `None` for one that `check` skips.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check_input(input: &[u8]) -> Option<(Uri, HeaderValue)> {
+    let mut lines = input.splitn(2, |&byte| byte == b'\n');
+    let base = Uri::try_from(lines.next()?).ok()?;
+    let location = HeaderValue::from_bytes(lines.next()?).ok()?;
+    Some((base, location))
+}
+
+/// Checks what must hold for any `Location`, `input` being the URI of the
+/// request, a line feed and the header's value: it is resolved without a
+/// panic, to an `http` or `https` URI on the origin of the request or on one
+/// that the header names after `//`.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check(input: &[u8]) {
+    let Some((base, location)) = check_input(input) else {
+        return;
+    };
+    let Some(redirect) = follow(StatusCode::FOUND, Some(&location), &Method::GET, &base) else {
+        return;
+    };
+    let target = redirect.uri;
+    let authority = target.authority().expect("an authority").as_str();
+    let location = location.to_str().expect("followed only as text");
+    assert!(
+        base.authority().is_some_and(|base| base == authority)
+            || location.contains(&format!("//{authority}")),
+        "{location:?} led to {authority:?}"
+    );
+    assert!(target.path().starts_with('/'));
+    // The base's own path and query are kept as they are; what is resolved
+    // once more is settled.
+    let settle = |uri: &Uri| resolve(uri, &uri.to_string()).expect("a URI resolves to itself");
+    let settled = settle(&target);
+    assert_eq!(settle(&settled), settled);
+    assert!(
+        !settled
+            .path()
+            .split('/')
+            .any(|segment| matches!(segment, "." | ".."))
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Redirect, follow, remove_dot_segments, resolve, strip};
+    use super::{Redirect, check, follow, remove_dot_segments, resolve, strip};
+    use crate::property::{bytes, config};
     use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+    use proptest::prelude::{prop_assert_eq, proptest};
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn any_location_leads_where_it_says(
+            input in bytes(b"http://a.example/b/c;d?e\nhttps://f.example:8443/../g h/./i?j#k"),
+            text in "(https?:|HTTP:|//|/|\\.\\.?/|[?#]|@|:[0-9]{0,6}|[a-z.]{1,8}|[ -~]){0,10}",
+        ) {
+            check(&input);
+            check(format!("https://a.example/b/c?d\n{text}").as_bytes());
+        }
+
+        #[test]
+        fn a_uri_resolves_to_itself(
+            uri in "https?://[a-z]{1,8}(:[1-9][0-9]{0,3})?(/[a-z0-9%~_-]{0,8}){1,4}(\\?[a-z=&/?]{0,8})?",
+        ) {
+            let base = Uri::from_static("http://a.example/b/c?d");
+            prop_assert_eq!(resolve(&base, &uri), Some(uri.parse().expect("a URI")));
+        }
+    }
 
     /// The examples of RFC 3986 §5.4.1 and §5.4.2 that an HTTP client can
     /// meet, against the RFC's base URI (with `http` for its scheme).
@@ -371,6 +440,22 @@ mod tests {
         assert_eq!(follow(found, None, &Method::GET, &uri), None);
         let ftp = location("ftp://a/file");
         assert_eq!(follow(found, Some(&ftp), &Method::GET, &uri), None);
+    }
+
+    /// Its path must not be taken for the host the redirect leads to.
+    #[test]
+    fn a_location_with_a_scheme_and_no_host_is_not_followed() {
+        let uri: Uri = "https://a/x".parse().expect("a URI");
+        for text in [
+            "https:b",
+            "http:b/c",
+            "https:b:8443/c",
+            "https:/b",
+            "https:///b",
+        ] {
+            let followed = follow(StatusCode::FOUND, Some(&location(text)), &Method::GET, &uri);
+            assert_eq!(followed, None, "{text}");
+        }
     }
 
     #[test]
