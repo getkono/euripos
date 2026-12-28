@@ -16,8 +16,8 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rustls::ServerConfig;
@@ -49,10 +49,19 @@ pub(crate) struct FaultServer {
     accepting: AbortHandle,
 }
 
+/// A request the server has read.
+#[derive(Clone)]
+pub(crate) struct Carried {
+    /// The connection it came on, counted from 1 in the order of acceptance.
+    pub(crate) connection: usize,
+    pub(crate) target: String,
+}
+
 /// What has happened to the server's connections.
 #[derive(Default)]
 struct Events {
     connections: AtomicUsize,
+    requests: Mutex<Vec<Carried>>,
     /// The PAC script was asked for.
     script_fetched: AtomicBool,
     /// A connection was closed or reset on purpose.
@@ -82,8 +91,8 @@ impl FaultServer {
     /// Starts a server on `port`, any free one for 0, whose proxy wants the
     /// `Proxy-Authorization` value `credentials`.
     pub(crate) async fn start_on(port: u16, credentials: Option<&'static str>) -> io::Result<Self> {
-        Self::accept(port, move |address, mut tcp, events| async move {
-            if let Ok(end) = serve(&mut tcp, address, credentials, &events).await {
+        Self::accept(port, move |address, number, mut tcp, events| async move {
+            if let Ok(end) = serve(&mut tcp, address, number, credentials, &events).await {
                 if matches!(end, End::Reset) {
                     let _ = tcp.set_zero_linger();
                 }
@@ -110,12 +119,12 @@ impl FaultServer {
             )
             .map_err(io::Error::other)?;
         let acceptor = TlsAcceptor::from(Arc::new(config));
-        Self::accept(0, move |address, tcp, events| {
+        Self::accept(0, move |address, number, tcp, events| {
             let acceptor = acceptor.clone();
             async move {
                 match acceptor.accept(tcp).await {
                     Ok(mut tls) => {
-                        let _ = serve(&mut tls, address, None, &events).await;
+                        let _ = serve(&mut tls, address, number, None, &events).await;
                     }
                     Err(error) if is_alert(&error) => events.refused.notify_one(),
                     Err(_) => {}
@@ -127,7 +136,7 @@ impl FaultServer {
 
     async fn accept<F, Fut>(port: u16, connection: F) -> io::Result<Self>
     where
-        F: Fn(SocketAddr, TcpStream, Arc<Events>) -> Fut + Send + 'static,
+        F: Fn(SocketAddr, usize, TcpStream, Arc<Events>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
@@ -136,8 +145,8 @@ impl FaultServer {
         let counted = events.clone();
         let accepting = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
-                counted.connections.fetch_add(1, Ordering::Relaxed);
-                tokio::spawn(connection(address, tcp, counted.clone()));
+                let number = counted.connections.fetch_add(1, Ordering::Relaxed) + 1;
+                tokio::spawn(connection(address, number, tcp, counted.clone()));
             }
         })
         .abort_handle();
@@ -153,9 +162,34 @@ impl FaultServer {
         format!("http://{}{path}", self.address)
     }
 
-    /// How many connections the server has accepted.
-    pub(crate) fn connections(&self) -> usize {
-        self.events.connections.load(Ordering::Relaxed)
+    /// The requests the server has read, in order.
+    pub(crate) fn requests(&self) -> Vec<Carried> {
+        self.events
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// How many connections the server has accepted, and what each carried.
+    pub(crate) fn describe_connections(&self) -> String {
+        let requests = self.requests();
+        let accepted = self.events.connections.load(Ordering::Relaxed);
+        let each: Vec<String> = (1..=accepted)
+            .map(|number| {
+                let targets: Vec<&str> = requests
+                    .iter()
+                    .filter(|request| request.connection == number)
+                    .map(|request| request.target.as_str())
+                    .collect();
+                if targets.is_empty() {
+                    format!("{number}: no request")
+                } else {
+                    format!("{number}: {}", targets.join(" "))
+                }
+            })
+            .collect();
+        format!("connections accepted: {accepted} ({})", each.join(", "))
     }
 
     /// Whether anything has asked the server for its PAC script.
@@ -221,6 +255,7 @@ async fn read_head(
 async fn serve(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     address: SocketAddr,
+    number: usize,
     credentials: Option<&str>,
     events: &Events,
 ) -> io::Result<End> {
@@ -229,6 +264,15 @@ async fn serve(
         let Some((target, presented)) = read_head(&mut stream).await? else {
             return Err(io::ErrorKind::UnexpectedEof.into());
         };
+        // Before the answer, so that whoever has the answer finds it here.
+        events
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Carried {
+                connection: number,
+                target: target.clone(),
+            });
         let (status, body) = match target.as_str() {
             "/ok" | "/then-close" | "/then-reset" => ("200 OK", "ok".into()),
             "/reset" => return Ok(End::Reset),
