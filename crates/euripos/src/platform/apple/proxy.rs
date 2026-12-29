@@ -419,7 +419,7 @@ impl Drop for Cf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::Mutex;
@@ -509,7 +509,7 @@ mod tests {
 
     // The same script, fetched from a URL as the system settings name it.
     #[test]
-    fn a_pac_script_at_a_url_is_fetched_and_run() {
+    pub(crate) fn a_pac_script_at_a_url_is_fetched_and_run() {
         let url = Cf::url(&serve(SCRIPT)).unwrap();
         assert_eq!(resolve(Pac::Url(url.0), "http://direct.example/"), [None]);
         assert_eq!(
@@ -583,7 +583,7 @@ mod tests {
     // A hosted runner's settings, whatever they are, give a route, or fail
     // as a proxy that cannot be used.
     #[test]
-    fn the_host_settings_give_a_route() {
+    pub(crate) fn the_host_settings_give_a_route() {
         match routes(true, "example.com", 443) {
             Ok(routes) => assert_ne!(routes, []),
             Err(error) => assert_eq!(error.kind(), crate::ErrorKind::Connect),

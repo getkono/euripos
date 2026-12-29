@@ -173,6 +173,8 @@ mod tests {
         use std::io::{self, Read as _, Write as _};
         use std::process::{Command, Stdio};
 
+        use crate::platform::apple::{connection, dnssd, network_source, proxy};
+
         /// How the Objective-C runtime begins its report of an object
         /// autoreleased with no pool in place.
         const REPORT: &str = "MISSING POOLS";
@@ -220,26 +222,81 @@ mod tests {
             }
         }
 
-        // Shows that the check below can fail: on a test's thread the
-        // runtime reports the first object and the last, which no pool
-        // holds, and not the one in the pool.
+        /// Run `call` on a new thread, which has no pool, and have every
+        /// object it leaves autoreleased there reported.
+        ///
+        /// On arm64 the runtime keeps the object a thread autoreleased last
+        /// aside, in case the caller claims it, and reports it only when the
+        /// thread's next autorelease or pool moves it on. A thread that ends
+        /// first releases it with no report, so a pool is pushed at the end.
+        fn on_a_thread_with_no_pool(call: fn()) {
+            let thread = std::thread::spawn(move || {
+                call();
+                // SAFETY: the pool is popped once, on this thread.
+                unsafe { objc_autoreleasePoolPop(objc_autoreleasePoolPush()) }
+            });
+            thread.join().unwrap();
+        }
+
+        // Shows that the check below can fail: the runtime reports the first
+        // object and the last, which no pool holds, and not the one in the
+        // pool.
         #[test]
         #[ignore = "leaks two objects; run by no_framework_call_needs_an_autorelease_pool"]
         fn objects_autoreleased_around_a_pool() {
-            autorelease(c"NSObject");
-            // SAFETY: the pool is popped once, on the thread that pushed it.
-            unsafe {
-                let pool = objc_autoreleasePoolPush();
+            on_a_thread_with_no_pool(|| {
                 autorelease(c"NSObject");
-                objc_autoreleasePoolPop(pool);
-            }
-            autorelease(c"NSObject");
+                // SAFETY: the pool is popped once, on the thread that pushed
+                // it.
+                unsafe {
+                    let pool = objc_autoreleasePoolPush();
+                    autorelease(c"NSObject");
+                    objc_autoreleasePoolPop(pool);
+                }
+                autorelease(c"NSObject");
+            });
         }
 
-        // The other tests of this module call Network.framework, `CFNetwork`
-        // and dnssd as euripos does, on threads with no pool, as tokio's
-        // are. The count is printed past the harness's capture, for a person
-        // to read.
+        // One call or more into each framework, each on a thread where the
+        // last object is reported too. A line past the harness's capture
+        // names the call before its reports.
+        #[test]
+        #[ignore = "run by no_framework_call_needs_an_autorelease_pool"]
+        fn each_framework_call_on_its_own_thread() {
+            let calls: [(&str, fn()); 5] = [
+                (
+                    "connection",
+                    connection::tests::bytes_go_both_ways_and_each_end_sees_the_other_close,
+                ),
+                ("DNS query", dnssd::tests::a_query_completes),
+                ("path monitor", || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    assert!(runtime.block_on(network_source()).is_some());
+                }),
+                (
+                    "PAC script",
+                    proxy::tests::a_pac_script_at_a_url_is_fetched_and_run,
+                ),
+                (
+                    "proxy settings",
+                    proxy::tests::the_host_settings_give_a_route,
+                ),
+            ];
+            for (name, call) in calls {
+                let line = format!("calling: {name}\n");
+                io::stderr().write_all(line.as_bytes()).unwrap();
+                on_a_thread_with_no_pool(call);
+            }
+        }
+
+        // The calls above, then the other tests of this module, which call
+        // Network.framework, `CFNetwork` and dnssd as euripos does, on
+        // threads with no pool, as tokio's are. Those tests can miss the last
+        // object of a thread. The count is printed past the harness's
+        // capture, for a person to read.
         #[test]
         fn no_framework_call_needs_an_autorelease_pool() {
             let control = run(&[
@@ -249,7 +306,13 @@ mod tests {
             ]);
             assert_eq!(control.matches(REPORT).count(), 2, "{control}");
 
-            let log = run(&["platform::apple::", "--skip", "apple::tests::pools::"]);
+            let mut log = run(&[
+                "--ignored",
+                "--exact",
+                "platform::apple::tests::pools::each_framework_call_on_its_own_thread",
+            ]);
+            assert!(log.contains("calling: proxy settings"), "{log}");
+            log += &run(&["platform::apple::", "--skip", "apple::tests::pools::"]);
             for test in [
                 "connection::tests::bytes_go_both_ways_and_each_end_sees_the_other_close",
                 "dnssd::tests::a_query_completes",
@@ -260,7 +323,15 @@ mod tests {
                 assert!(log.contains(test), "{test} did not run: {log}");
             }
             let reports = log.matches(REPORT).count();
-            let line = format!("missing autorelease pools: {reports} reported, 2 in the control\n");
+            let release = Command::new("sw_vers")
+                .arg("-productVersion")
+                .output()
+                .unwrap();
+            let release = String::from_utf8_lossy(&release.stdout);
+            let line = format!(
+                "missing autorelease pools: {reports} reported, 2 in the control, macOS {}\n",
+                release.trim()
+            );
             io::stderr().write_all(line.as_bytes()).unwrap();
             assert_eq!(reports, 0, "{log}");
         }

@@ -721,7 +721,7 @@ impl Drop for Stream {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::future::poll_fn;
     use std::io::IoSlice;
     use std::pin::Pin;
@@ -1062,7 +1062,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bytes_go_both_ways_and_each_end_sees_the_other_close() {
+    pub(crate) async fn bytes_go_both_ways_and_each_end_sees_the_other_close() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
