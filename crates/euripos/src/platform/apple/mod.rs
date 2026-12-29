@@ -36,6 +36,29 @@ pub(crate) async fn proxy_routes(
         .map_err(|error| crate::Error::with_source(crate::ErrorKind::Connect, error))?
 }
 
+/// Run `call` with an autorelease pool on this thread, which releases what
+/// the frameworks autorelease in it, also where it panics. tokio's threads
+/// have no pool of their own, so without one such an object stays until its
+/// thread ends (docs/design/network-context.md, "Apple monitor").
+///
+/// `call` returns nothing it borrowed from a framework: the pool may have been
+/// all that kept it. An object it owns outlives the pool.
+fn with_autorelease_pool<T>(call: impl FnOnce() -> T) -> T {
+    /// Pops the pool it was pushed as, once.
+    struct Pool(*mut std::ffi::c_void);
+    impl Drop for Pool {
+        fn drop(&mut self) {
+            // SAFETY: the pool was pushed below on this thread, which the
+            // guard never leaves, and those pushed since are popped: each is
+            // held by a call of this function that has returned or unwound.
+            unsafe { ffi::objc_autoreleasePoolPop(self.0) }
+        }
+    }
+    // SAFETY: may be called on any thread; the guard pops the pool.
+    let _pool = Pool(unsafe { ffi::objc_autoreleasePoolPush() });
+    call()
+}
+
 /// An owned reference to a Network.framework object, released on drop.
 struct Owned(ffi::nw_object_t);
 
@@ -165,5 +188,226 @@ mod tests {
         let mean = start.elapsed() / TIMES;
         let line = format!("proxy settings: {mean:?} a request, mean of {TIMES}\n");
         std::io::stderr().write_all(line.as_bytes()).unwrap();
+    }
+
+    /// What a call into the frameworks leaves behind on a thread with no
+    /// autorelease pool (docs/design/network-context.md, "Apple monitor").
+    #[cfg(target_os = "macos")]
+    mod pools {
+        use std::ffi::{CStr, c_char, c_void};
+        use std::io::{self, Read as _, Write as _};
+        use std::process::{Command, Stdio};
+
+        use crate::platform::apple::{
+            connection, dnssd, network_source, proxy, with_autorelease_pool,
+        };
+
+        /// How the Objective-C runtime begins its report of an object
+        /// autoreleased with no pool in place.
+        const REPORT: &str = "MISSING POOLS";
+
+        #[link(name = "objc")]
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn class_createInstance(class: *mut c_void, extra: usize) -> *mut c_void;
+            fn objc_autorelease(object: *mut c_void) -> *mut c_void;
+        }
+
+        /// What a new process of this test binary prints when it runs the
+        /// tests `args` select with the runtime reporting missing pools. The
+        /// runtime reads the variable as the process starts. One test runs
+        /// at a time, so a report follows the name of the test that caused
+        /// it.
+        fn run(args: &[&str]) -> String {
+            let (mut reader, writer) = io::pipe().unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(args)
+                .arg("--test-threads=1")
+                .env("OBJC_DEBUG_MISSING_POOLS", "YES")
+                .stdin(Stdio::null())
+                .stdout(writer.try_clone().unwrap())
+                .stderr(writer)
+                .spawn()
+                .unwrap();
+            let mut log = Vec::new();
+            reader.read_to_end(&mut log).unwrap();
+            let log = String::from_utf8_lossy(&log).into_owned();
+            assert!(child.wait().unwrap().success(), "{log}");
+            log
+        }
+
+        /// Autorelease a new object of the class `name`.
+        fn autorelease(name: &CStr) {
+            // SAFETY: `name` is a class libobjc defines, and the one
+            // reference to its new instance is given away.
+            unsafe {
+                let class = objc_getClass(name.as_ptr());
+                assert!(!class.is_null());
+                objc_autorelease(class_createInstance(class, 0));
+            }
+        }
+
+        /// Run `call` on a new thread, which has no pool, and have every
+        /// object it leaves autoreleased there reported.
+        ///
+        /// On arm64 the runtime keeps the object a thread autoreleased last
+        /// aside, in case the caller claims it, and reports it only when the
+        /// thread's next autorelease or pool moves it on. A thread that ends
+        /// first releases it with no report, so a pool is pushed at the end.
+        fn on_a_thread_with_no_pool(call: impl FnOnce() + Send + 'static) {
+            let thread = std::thread::spawn(move || {
+                call();
+                with_autorelease_pool(|| ());
+            });
+            thread.join().unwrap();
+        }
+
+        // Shows that the check below can fail, and that a pool ends with its
+        // call: the runtime reports the first object and the last, which no
+        // pool holds, and neither of those in a pool. A pool that a panic left
+        // in place would hold the last one too.
+        #[test]
+        #[ignore = "leaks two objects; run by no_framework_call_needs_an_autorelease_pool"]
+        fn objects_autoreleased_around_a_pool() {
+            on_a_thread_with_no_pool(|| {
+                autorelease(c"NSObject");
+                with_autorelease_pool(|| autorelease(c"NSObject"));
+                let unwound = std::panic::catch_unwind(|| {
+                    with_autorelease_pool(|| {
+                        autorelease(c"NSObject");
+                        // As a panic does, without its message.
+                        std::panic::resume_unwind(Box::new(()))
+                    })
+                });
+                assert!(unwound.is_err_and(|panic| panic.is::<()>()));
+                autorelease(c"NSObject");
+            });
+        }
+
+        /// Say on a line past the harness's capture that `what` is called next,
+        /// and on which thread, as the runtime's reports name theirs. A pool
+        /// first has the object set aside reported, under the line of the
+        /// call that left it.
+        fn calling(what: &str) {
+            with_autorelease_pool(|| ());
+            // SAFETY: has no requirements.
+            let thread = unsafe { libc::pthread_self() };
+            let line = format!("calling: {what}, thread {thread:#x}\n");
+            io::stderr().write_all(line.as_bytes()).unwrap();
+        }
+
+        fn block_on<T>(future: impl Future<Output = T>) -> T {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(future)
+        }
+
+        // Tells which call leaves the string that `connect` has a pool for.
+        // Nothing is asserted of it: a later macOS may leave none.
+        #[test]
+        #[ignore = "leaks; run by no_framework_call_needs_an_autorelease_pool"]
+        fn a_connection_opened_with_no_pool() {
+            on_a_thread_with_no_pool(|| connection::tests::open_with_no_pool(calling));
+        }
+
+        // One call or more into each framework, each on a thread where the
+        // last object is reported too, and each made twice, which tells what
+        // only the first leaves from what every one does. A report from
+        // another thread than its `calling` line names is of a framework's own.
+        #[test]
+        #[ignore = "run by no_framework_call_needs_an_autorelease_pool"]
+        fn each_framework_call_on_its_own_thread() {
+            let calls: [(&str, fn()); 6] = [
+                (
+                    "connection",
+                    connection::tests::bytes_go_both_ways_and_each_end_sees_the_other_close,
+                ),
+                ("round-trip time", || {
+                    block_on(connection::tests::read_a_round_trip_time(calling));
+                }),
+                ("DNS query", dnssd::tests::a_query_completes),
+                ("path monitor", || {
+                    assert!(block_on(network_source()).is_some());
+                }),
+                (
+                    "PAC script",
+                    proxy::tests::a_pac_script_at_a_url_is_fetched_and_run,
+                ),
+                (
+                    "proxy settings",
+                    proxy::tests::the_host_settings_give_a_route,
+                ),
+            ];
+            for (name, call) in calls {
+                on_a_thread_with_no_pool(move || {
+                    for time in ["first", "second"] {
+                        calling(&format!("{name}, {time} time"));
+                        call();
+                    }
+                });
+            }
+        }
+
+        // The calls above, then the other tests of this module, which call
+        // Network.framework, `CFNetwork` and dnssd as euripos does, on
+        // threads with no pool, as tokio's are. Those tests can miss the last
+        // object of a thread. The count is printed past the harness's
+        // capture, for a person to read.
+        #[test]
+        fn no_framework_call_needs_an_autorelease_pool() {
+            let control = run(&[
+                "--ignored",
+                "--exact",
+                "platform::apple::tests::pools::objects_autoreleased_around_a_pool",
+            ]);
+            assert_eq!(control.matches(REPORT).count(), 2, "{control}");
+
+            let bare = run(&[
+                "--ignored",
+                "--exact",
+                "platform::apple::tests::pools::a_connection_opened_with_no_pool",
+            ]);
+            assert!(
+                bare.contains("calling: drop the connection to a name"),
+                "{bare}"
+            );
+            for line in bare.lines() {
+                if line.contains("calling: ") || line.contains(REPORT) {
+                    let line = format!("opened with no pool: {line}\n");
+                    io::stderr().write_all(line.as_bytes()).unwrap();
+                }
+            }
+
+            let mut log = run(&[
+                "--ignored",
+                "--exact",
+                "platform::apple::tests::pools::each_framework_call_on_its_own_thread",
+            ]);
+            assert!(log.contains("calling: proxy settings"), "{log}");
+            log += &run(&["platform::apple::", "--skip", "apple::tests::pools::"]);
+            for test in [
+                "connection::tests::bytes_go_both_ways_and_each_end_sees_the_other_close",
+                "dnssd::tests::a_query_completes",
+                "path::tests::the_host_network_is_named_and_its_flags_known",
+                "proxy::tests::a_pac_script_at_a_url_is_fetched_and_run",
+                "tests::the_time_to_ask_for_the_proxy_is_printed",
+            ] {
+                assert!(log.contains(test), "{test} did not run: {log}");
+            }
+            let reports = log.matches(REPORT).count();
+            let release = Command::new("sw_vers")
+                .arg("-productVersion")
+                .output()
+                .unwrap();
+            let release = String::from_utf8_lossy(&release.stdout);
+            let line = format!(
+                "missing autorelease pools: {reports} reported, 2 in the control, macOS {}\n",
+                release.trim()
+            );
+            io::stderr().write_all(line.as_bytes()).unwrap();
+            assert_eq!(reports, 0, "{log}");
+        }
     }
 }

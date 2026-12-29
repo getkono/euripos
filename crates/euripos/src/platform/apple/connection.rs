@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
 
 use super::path::endpoint_address;
-use super::{NwError, Owned, ffi, queue};
+use super::{NwError, Owned, ffi, queue, with_autorelease_pool};
 use crate::platform::{ConnectionPath, Held, PathState, RoundTrip};
 use crate::{Error, ErrorKind};
 
@@ -39,8 +39,10 @@ const SEND_WINDOW: usize = 256 * 1024;
 /// what [`is_held`] names: that one goes on, and `held` is told the reason.
 /// Dropping the future cancels the connection.
 pub(crate) async fn connect(host: &str, port: u16, held: &Held) -> Result<Stream, Error> {
-    let mut stream =
-        Stream::open(host, port).map_err(|error| Error::with_source(ErrorKind::Connect, error))?;
+    // It leaves a string autoreleased (docs/design/network-context.md, "Apple
+    // monitor").
+    let mut stream = with_autorelease_pool(|| Stream::open(host, port))
+        .map_err(|error| Error::with_source(ErrorKind::Connect, error))?;
     let mut told = None;
     poll_fn(|cx| {
         let ready = stream.poll_ready(cx);
@@ -825,7 +827,7 @@ impl Drop for Stream {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::future::poll_fn;
     use std::io::IoSlice;
     use std::pin::Pin;
@@ -1073,6 +1075,47 @@ mod tests {
         assert!(!stream.transfers.collecting);
     }
 
+    /// Reads a connection's round-trip time, one step at a time: `step` is
+    /// told of each before it is made. For the check for missing autorelease
+    /// pools (`platform::apple::tests::pools`).
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn read_a_round_trip_time(step: fn(&str)) {
+        step("connect to an address");
+        let (mut stream, _peer) = connected().await;
+        step("read the peer's address");
+        assert!(stream.peer().is_some());
+        step("read the peer's address again");
+        assert!(stream.peer().is_some());
+        step("ask for the round-trip time");
+        assert_eq!(round_trip_time(&mut stream), Poll::Ready(None));
+        // What it goes on to do for a peer on another host.
+        step("collect a report");
+        collected(&mut stream).await;
+        step("drop the connection");
+        drop(stream);
+    }
+
+    /// Opens a connection to an address and one to a name, as [`connect`]
+    /// does but with no autorelease pool, one step at a time as above.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_with_no_pool(step: fn(&str)) {
+        for (host, kind) in [("127.0.0.1", "an address"), ("localhost", "a name")] {
+            step(&format!("make an endpoint of {kind}"));
+            let name = std::ffi::CString::new(host).unwrap();
+            // SAFETY: both strings are NUL-terminated and outlive the call;
+            // the endpoint returned is owned here.
+            let endpoint = super::Owned::new(unsafe {
+                ffi::nw_endpoint_create_host(name.as_ptr(), c"9".as_ptr())
+            });
+            assert!(endpoint.is_some());
+            drop(endpoint);
+            step(&format!("open a connection to {kind}"));
+            let stream = Stream::open(host, 9).unwrap();
+            step(&format!("drop the connection to {kind}"));
+            drop(stream);
+        }
+    }
+
     #[tokio::test]
     async fn dropping_a_stream_whose_report_is_being_collected_releases_it() {
         let (mut stream, _peer) = connected().await;
@@ -1189,7 +1232,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bytes_go_both_ways_and_each_end_sees_the_other_close() {
+    pub(crate) async fn bytes_go_both_ways_and_each_end_sees_the_other_close() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
