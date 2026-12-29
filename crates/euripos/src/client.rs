@@ -921,6 +921,90 @@ mod tests {
         assert_eq!(response.status(), http::StatusCode::OK);
     }
 
+    /// The close and the request reach the client's connection task together,
+    /// as when a server closes an idle connection just before a request. The
+    /// runtime has one thread and looks for socket events after every task, so
+    /// the order is fixed: the server closes, and the close arrives, while
+    /// that thread is blocked, the request is queued, the empty task runs, the
+    /// runtime sees the close, and only then does the connection task run and
+    /// find both.
+    #[test]
+    fn a_request_that_finds_its_reused_connection_closed_moves_to_a_new_one() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::mpsc::channel;
+
+        /// Bounds every wait, so a request that is never answered fails the
+        /// test.
+        const BOUND: Duration = Duration::from_secs(10);
+
+        /// Reads one request with a four-byte body from `stream` and answers
+        /// it.
+        fn serve(stream: &mut TcpStream) -> String {
+            let mut read = Vec::new();
+            let mut byte = [0];
+            while !read.ends_with(b"\r\n\r\nbody") {
+                stream.read_exact(&mut byte).expect("a request");
+                read.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                .expect("answer");
+            String::from_utf8(read).expect("a utf-8 request")
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (close, closing) = channel();
+        let (closed, wait_closed) = channel();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().expect("the first connection");
+            serve(&mut first);
+            closing.recv_timeout(BOUND).expect("told to close");
+            // The drop returns once the client's kernel has acknowledged the
+            // close, so the request is not written before it arrives.
+            socket2::SockRef::from(&first)
+                .set_linger(Some(BOUND))
+                .expect("linger");
+            drop(first);
+            closed.send(()).expect("the test is waiting");
+            let (mut second, _) = listener.accept().expect("the second connection");
+            serve(&mut second)
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .event_interval(1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let client = Client::builder().no_proxy().total_timeout(BOUND).build();
+            let post = async || {
+                let request = http::Request::post(format!("http://{address}/path?query"))
+                    .body("body")
+                    .expect("request");
+                let response = client.send(request).await.expect("an answer");
+                response.into_body().text().await.expect("a body")
+            };
+            assert_eq!(post().await, "ok");
+            // Lets the connection task see the end of the exchange.
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+            close.send(()).expect("the server is waiting");
+            wait_closed.recv_timeout(BOUND).expect("the server closed");
+            crate::platform::block_until_close_is_delivered();
+            tokio::spawn(async {});
+            assert_eq!(post().await, "ok");
+        });
+        let request = server.join().expect("the server").to_ascii_lowercase();
+        assert!(
+            request.starts_with("post /path?query http/1.1\r\n"),
+            "{request}"
+        );
+        assert_eq!(request.matches("\r\nhost: ").count(), 1, "{request}");
+    }
+
     #[test]
     fn the_cookie_store_is_off_by_default_and_shared_by_clones() {
         assert!(Client::new().cookies.is_none());
@@ -1839,7 +1923,9 @@ mod tests {
 
         /// An HTTP/2 connection the server closed with a `GOAWAY` while it
         /// was idle, where the close and the request reach the connection task
-        /// together: see `tests/stale.rs` for how the order is fixed.
+        /// together: see
+        /// `a_request_that_finds_its_reused_connection_closed_moves_to_a_new_one`
+        /// for how the order is fixed.
         #[test]
         fn a_request_that_finds_its_h2_connection_closed_moves_to_a_new_one() {
             let (acceptor, certificate) = acceptor(&[b"h2"]);

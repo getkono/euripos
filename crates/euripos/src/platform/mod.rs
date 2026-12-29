@@ -55,6 +55,8 @@ use addresses::addresses;
 pub(crate) use android::{
     bind_to_network, network_source, platform_verifier, proxy_routes, query_https, server_verifier,
 };
+#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
+pub(crate) use apple::block_until_close_is_delivered;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) use apple::{
     Stream, connection_path, network_source, proxy_routes, query_https, round_trip_time,
@@ -340,23 +342,9 @@ pub(crate) fn connection_path(_stream: &Stream) -> Option<ConnectionPath> {
 /// kernel has acknowledged has also reached the connection's task.
 ///
 /// The runtime reads a socket itself once its thread is free, so there is
-/// nothing to wait for. Network.framework reports the close on a thread of
-/// its own some time after the kernel has it, and wakes the task from there:
-/// the wake waits in the runtime's global queue while its thread is blocked.
-#[cfg(test)]
-pub(crate) fn block_until_close_is_delivered() {
-    use std::time::{Duration, Instant};
-
-    if !cfg!(any(target_os = "macos", target_os = "ios")) {
-        return;
-    }
-    let runtime = tokio::runtime::Handle::current().metrics();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while runtime.global_queue_depth() == 0 {
-        assert!(Instant::now() < deadline, "the close was not delivered");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
+/// nothing to wait for.
+#[cfg(all(test, not(any(target_os = "macos", target_os = "ios"))))]
+pub(crate) fn block_until_close_is_delivered() {}
 
 /// What a client keeps to race its connection attempts
 /// (docs/design/happy-eyeballs.md).
