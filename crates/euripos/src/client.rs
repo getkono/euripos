@@ -1577,7 +1577,9 @@ mod tests {
             let uri = format!("https://localhost:{}{path}", server.address.port());
             let request = Request::get(uri).body(()).expect("request");
             let read = async { client.send(request).await?.into_body().bytes().await };
-            read.await.expect_err("it has no end").kind()
+            let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+            let read = read.expect("a timeout of the client's ends it");
+            read.expect_err("it has no end").kind()
         }
 
         /// The total timeout bounds the wait for the head and a body that
