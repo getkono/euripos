@@ -90,9 +90,11 @@ Logins and OAuth 2.0 token requests (RFC 6749 §4.1.3) are `application/x-www-fo
 
 ### Choice
 
-1. `Body::from_form<T: Serialize + ?Sized>(&T) -> Result<Body, Error>`, beside `from_json`, with no new dependency. The value is a list of pairs, or a map or a struct whose entries are the pairs; names and values are strings, numbers, booleans, characters and enum variants without data. Pairs are sent in the order the value gives them, repeated names included. A pair whose value is `None` is left out, and a form with no pairs is an empty body that still names its media type. Anything else fails as `ErrorKind::Body`, with a source that says which part did not fit. A request sent with the body carries `Content-Type: application/x-www-form-urlencoded` unless it sets its own, by the same path as JSON's: a redirect that drops the body drops the header, and one that resends the body, or a retry, sends both again.
+1. `Body::from_form<T: Serialize + ?Sized>(&T) -> Result<Body, Error>`, beside `from_json`, with no new dependency. The value is a list of pairs, or a map or a struct whose entries are the pairs; names and values are strings, numbers, booleans, characters and enum variants without data. Pairs are sent in the order the value gives them, repeated names included. A pair whose value is `None` is left out, and an empty list, map or struct is an empty body that still names its media type. A floating-point number is written as Rust's `{:?}` writes it: `1.0` stays `1.0`, and a very large or very small one has an exponent (`1e20`). Anything else fails as `ErrorKind::Body`, with a source that says which part did not fit. A request sent with the body carries `Content-Type: application/x-www-form-urlencoded` unless it sets its own, by the same path as JSON's: a redirect that drops the body drops the header, and one that resends the body, or a retry, sends both again.
 
 A list or a map as a value is refused rather than flattened, because servers disagree on how to write one (`a=1&a=2`, `a[]=1`, `a=1,2`); a caller who wants the first repeats the name in a list of pairs.
+
+A unit is refused, as the whole form as well as a value: it is what `serde_json::Value::Null` serializes as, so a missing value would otherwise be sent as an empty form without a word. An infinite number or a NaN is refused too: a form has no `null` to send for it, as `from_json` does, and no text for it that servers agree on. `serde_urlencoded` accepts both, sending an empty body for a unit and `NaN` or `inf` for the number; a caller moving from it passes an empty list, or the text as a string. It writes finite numbers as this encoder does, except that a small one such as `0.00001` is `1e-5` here.
 
 ### Rationale
 
@@ -100,7 +102,7 @@ What a dependency would supply is one `match` over a byte: the format is fixed, 
 
 ### Validated by
 
-`urlencoded::tests`: every ASCII character; reserved characters, spaces and non-ASCII text; repeated names; maps, structs and lists; `None`; an empty form; and values that are not lists of pairs, each failing as `Body` with its reason. `tests/parity/form.rs`: a form arrives encoded with its media type, a caller's own `Content-Type` is kept, a `303` drops the body and the header, and a `307` and a retry send both again.
+`urlencoded::tests`: every ASCII character; reserved characters, spaces and non-ASCII text; repeated names; maps, structs and lists; `None`; an empty form; the text of floating-point numbers; and what is refused, each failing as `Body` with its reason: values that are not lists of pairs, a unit, numbers that are not finite, enum variants with data, and a `Serialize` implementation that fails. `tests/parity/form.rs`: a form arrives encoded with its media type, a caller's own `Content-Type` is kept, a `303` drops the body and the header, and a `307` and a retry send both again.
 
 ## Multipart forms
 

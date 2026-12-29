@@ -22,8 +22,13 @@ impl Body {
     /// a struct, whose entries are the pairs. A name or a value is a string,
     /// a number, a boolean, a character or an enum variant without data. A
     /// pair whose value is `None` is left out. To send a name more than
-    /// once, repeat it in a list of pairs. For `multipart/form-data`, which
-    /// carries files, use [`Form`](crate::Form).
+    /// once, repeat it in a list of pairs. An empty list, map or struct is
+    /// an empty body. For `multipart/form-data`, which carries files, use
+    /// [`Form`](crate::Form).
+    ///
+    /// A floating-point number is written as Rust's `{:?}` writes it: `1.0`
+    /// keeps its `.0`, and a very large or very small one has an exponent,
+    /// such as `1e20`. Pass a string for another form.
     ///
     /// A request sent with it carries
     /// `Content-Type: application/x-www-form-urlencoded` unless the request
@@ -42,8 +47,9 @@ impl Body {
     /// # Errors
     ///
     /// [`ErrorKind::Body`] when `value` cannot be a form: it is not made of
-    /// pairs, a name or a value is itself a list, a map or a struct, or its
-    /// `Serialize` implementation fails.
+    /// pairs, as `()`, `None` and `serde_json::Value::Null` are not; a name
+    /// or a value is itself a list, a map or a struct, or is a number that is
+    /// infinite or NaN; or its `Serialize` implementation fails.
     pub fn from_form<T: Serialize + ?Sized>(value: &T) -> Result<Self, Error> {
         let form = encode(value).map_err(|error| Error::with_source(ErrorKind::Body, error))?;
         Ok(Self::from(form).with_content_type(FORM_URLENCODED))
@@ -135,6 +141,17 @@ impl<'a> Encoder<'a> {
         Ok(true)
     }
 
+    /// Writes a floating-point number, whose `Debug` text is `text`. An
+    /// infinity or a NaN has no text that servers agree on.
+    fn float(self, is_finite: bool, text: &str) -> Result<bool, NotAForm> {
+        match self.place {
+            Place::Name | Place::Value if !is_finite => Err(NotAForm(
+                "a number in a form is infinite or not a number".to_owned(),
+            )),
+            _ => self.text(text),
+        }
+    }
+
     /// The items of a list: the pairs of the form, or the two of a pair.
     fn items(self) -> Result<Items<'a>, NotAForm> {
         let next = match self.place {
@@ -196,14 +213,14 @@ impl<'a> ser::Serializer for Encoder<'a> {
         serialize_char: char,
     }
 
-    // `Debug` keeps the `.0` of a whole number and writes a large one with
-    // an exponent, as JSON does.
+    // `Debug` keeps the `.0` of a whole number and writes a very large or
+    // very small one with an exponent, which `Display` does not.
     fn serialize_f32(self, value: f32) -> Result<bool, NotAForm> {
-        self.text(&format!("{value:?}"))
+        self.float(value.is_finite(), &format!("{value:?}"))
     }
 
     fn serialize_f64(self, value: f64) -> Result<bool, NotAForm> {
-        self.text(&format!("{value:?}"))
+        self.float(value.is_finite(), &format!("{value:?}"))
     }
 
     fn serialize_str(self, value: &str) -> Result<bool, NotAForm> {
@@ -229,11 +246,7 @@ impl<'a> ser::Serializer for Encoder<'a> {
     }
 
     fn serialize_unit(self) -> Result<bool, NotAForm> {
-        match self.place {
-            // A form with no pairs, as `()` is an empty body.
-            Place::Form => Ok(false),
-            place => Err(place.mismatch()),
-        }
+        Err(self.place.mismatch())
     }
 
     fn serialize_unit_struct(self, _name: &'static str) -> Result<bool, NotAForm> {
@@ -446,8 +459,12 @@ impl ser::SerializeStruct for Entries<'_> {
 mod tests {
     use std::collections::BTreeMap;
     use std::error::Error as _;
+    use std::marker::PhantomData;
 
-    use serde::ser::{Serialize, SerializeStruct, Serializer};
+    use serde::ser::{
+        Error as _, Serialize, SerializeStruct, SerializeStructVariant, SerializeTupleStruct,
+        SerializeTupleVariant, Serializer,
+    };
     use serde_json::json;
 
     use super::encode;
@@ -487,6 +504,49 @@ mod tests {
                 Self::Device(id) => serializer.serialize_newtype_variant("Grant", 1, "device", id),
             }
         }
+    }
+
+    /// What `derive(Serialize)` writes for the other kinds of structs and
+    /// enum variants, and an implementation that fails.
+    enum Shape {
+        NewtypeStruct,
+        TupleStruct,
+        TupleVariant,
+        StructVariant,
+        Failing,
+    }
+
+    impl Serialize for Shape {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            match self {
+                Self::NewtypeStruct => serializer.serialize_newtype_struct("Id", "x y"),
+                Self::TupleStruct => {
+                    let mut pair = serializer.serialize_tuple_struct("Pair", 2)?;
+                    pair.serialize_field("a")?;
+                    pair.serialize_field(&1)?;
+                    pair.end()
+                }
+                Self::TupleVariant => {
+                    let mut pair = serializer.serialize_tuple_variant("Shape", 2, "pair", 2)?;
+                    pair.serialize_field("a")?;
+                    pair.serialize_field(&1)?;
+                    pair.end()
+                }
+                Self::StructVariant => {
+                    let mut user = serializer.serialize_struct_variant("Shape", 3, "user", 1)?;
+                    user.serialize_field("a", &1)?;
+                    user.end()
+                }
+                Self::Failing => Err(S::Error::custom("the clock is not set")),
+            }
+        }
+    }
+
+    /// The reason `value` is refused, which must be a body error.
+    fn refusal<T: Serialize + ?Sized>(value: &T) -> String {
+        let error = Body::from_form(value).expect_err("not a form");
+        assert_eq!(error.kind(), ErrorKind::Body);
+        error.source().expect("a cause").to_string()
     }
 
     #[test]
@@ -572,9 +632,71 @@ mod tests {
     }
 
     #[test]
+    fn a_large_or_small_floating_point_number_has_an_exponent() {
+        assert_eq!(
+            encoded(&[("a", 1e15), ("b", 1e20), ("c", -1e-7)]),
+            "a=1000000000000000.0&b=1e20&c=-1e-7"
+        );
+        assert_eq!(encoded(&[("a", 1e20_f32)]), "a=1e20");
+    }
+
+    #[test]
+    fn a_number_that_is_not_finite_is_refused() {
+        let reason = "a number in a form is infinite or not a number";
+        for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(refusal(&[("a", number)]), reason, "{number}");
+            assert_eq!(refusal(&[(number, "a")]), reason, "{number}");
+        }
+        assert_eq!(refusal(&[("a", f32::NAN)]), reason);
+        assert_eq!(refusal(&[("a", f32::INFINITY)]), reason);
+    }
+
+    #[test]
+    fn byte_strings_newtype_structs_and_tuple_structs_are_what_they_hold() {
+        assert_eq!(encoded(&[(c"a b", c"\u{e9}")]), "a+b=%C3%A9");
+        assert_eq!(encoded(&[("a", Shape::NewtypeStruct)]), "a=x+y");
+        assert_eq!(encoded(&[Shape::TupleStruct]), "a=1");
+        assert_eq!(
+            refusal(&[("a", c"\xFF")]),
+            "a value in a form is not text, a number or a boolean"
+        );
+    }
+
+    #[test]
+    fn a_unit_is_neither_a_form_nor_a_value() {
+        let form = "a form is a list of pairs, a map or a struct";
+        assert_eq!(refusal(&()), form);
+        assert_eq!(refusal(&serde_json::Value::Null), form);
+        assert_eq!(refusal(&PhantomData::<u8>), form);
+        assert_eq!(
+            refusal(&[("a", ())]),
+            "a value in a form is not text, a number or a boolean"
+        );
+    }
+
+    #[test]
+    fn a_variant_with_data_is_neither_a_form_nor_a_value() {
+        for variant in [Shape::TupleVariant, Shape::StructVariant] {
+            assert_eq!(
+                refusal(&variant),
+                "a form is a list of pairs, a map or a struct"
+            );
+            assert_eq!(
+                refusal(&[("a", variant)]),
+                "a value in a form is not text, a number or a boolean"
+            );
+        }
+    }
+
+    #[test]
+    fn the_message_of_a_serialize_implementation_that_fails_is_the_source() {
+        assert_eq!(refusal(&Shape::Failing), "the clock is not set");
+        assert_eq!(refusal(&[("a", Shape::Failing)]), "the clock is not set");
+    }
+
+    #[test]
     fn a_form_with_no_pairs_is_an_empty_body_that_names_its_media_type() {
         for mut body in [
-            Body::from_form(&()).expect("a form"),
             Body::from_form::<[(&str, &str)]>(&[]).expect("a form"),
             Body::from_form(&json!({})).expect("a form"),
         ] {
