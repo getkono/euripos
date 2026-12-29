@@ -3,7 +3,7 @@
 use euripos::http::{Request, Response, header};
 use euripos::{Body, Client};
 
-use crate::server::{Received, client, respond, serve, url};
+use super::server::{Received, client, respond, serve, url};
 
 /// `/login` sets a session cookie and redirects to `/me`; every response
 /// says which `Cookie` header reached it.

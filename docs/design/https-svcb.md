@@ -151,7 +151,7 @@ Option 2 keeps the servers it read at startup after a network change. Option 3 i
 
 ### Validated by
 
-`platform::linux::dns::tests::records_come_back_as_their_wire_rdata`, `no_records_and_nxdomain_are_no_records` and `a_server_failure_is_no_answer`, against a loopback name server the test runs; `the_system_configuration_is_queried_without_panicking` on the Linux runner's own configuration.
+`platform::linux::dns::tests::records_come_back_as_their_wire_rdata`, `no_records_and_nxdomain_are_no_records` and `a_server_failure_is_no_answer`, against a loopback name server the test runs; `the_system_configuration_is_queried_without_panicking`, against one that only a `/etc/resolv.conf` of the test's own names, in a namespace.
 
 ## macOS and iOS
 
