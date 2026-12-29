@@ -28,6 +28,7 @@ mod http1 {
     mod body;
     mod cookies;
     mod decompress;
+    mod form;
     mod json;
     mod multipart;
     mod redirect;
@@ -41,6 +42,7 @@ mod http2 {
     mod body;
     mod cookies;
     mod decompress;
+    mod form;
     mod json;
     mod multipart;
     mod redirect;

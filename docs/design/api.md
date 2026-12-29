@@ -52,7 +52,7 @@ Requests and responses need a representation that interoperates with the rest of
 
 ### Choice
 
-1. `Client::send<B: Into<Body>>(&self, Request<B>) -> impl Future<Output = Result<Response<Body>, Error>> + Send + 'static`. `Body` implements `http_body::Body<Data = Bytes, Error = euripos::Error>`, is `Send + Sync + Unpin` but neither `UnwindSafe` nor `RefUnwindSafe`, and converts from `Bytes`, `Vec<u8>`, `&'static [u8]`, `String`, `&'static str` and `()`; `Body::empty()` and `Default` give an empty body. The reqwest-parity additions to `Body` (`wrap` for a streaming request body, `from_json`, `From<Form>` for a `multipart/form-data` body of `Part`s, and the `chunk`, `bytes`, `text` and `json` readers) are designed in [parity.md](parity.md).
+1. `Client::send<B: Into<Body>>(&self, Request<B>) -> impl Future<Output = Result<Response<Body>, Error>> + Send + 'static`. `Body` implements `http_body::Body<Data = Bytes, Error = euripos::Error>`, is `Send + Sync + Unpin` but neither `UnwindSafe` nor `RefUnwindSafe`, and converts from `Bytes`, `Vec<u8>`, `&'static [u8]`, `String`, `&'static str` and `()`; `Body::empty()` and `Default` give an empty body. The reqwest-parity additions to `Body` (`wrap` for a streaming request body, `from_json`, `from_form` for a URL-encoded form, `From<Form>` for a `multipart/form-data` body of `Part`s, and the `chunk`, `bytes`, `text` and `json` readers) are designed in [parity.md](parity.md).
 
 ### Rationale
 
@@ -437,7 +437,7 @@ Against the [checklist](https://rust-lang.github.io/api-guidelines/checklist.htm
 | C-CONV-TRAITS | Holds: `From` into `Body` |
 | C-SEND-SYNC | Holds: `Client`, `Body`, `Error` are `Send + Sync`; recorded in the snapshot |
 | C-GOOD-ERR | Holds: `Error` implements `std::error::Error`, lowercase messages, cause through `source()` |
-| C-NUM-FMT, C-SERDE | Not applicable yet: no public type is data a caller would serialize; `Body::from_json` and `Body::json` take the caller's serde types |
+| C-NUM-FMT, C-SERDE | Not applicable yet: no public type is data a caller would serialize; `Body::from_json`, `Body::from_form` and `Body::json` take the caller's serde types |
 | C-DEBUG, C-DEBUG-NONEMPTY | Holds |
 | C-CRATE-DOC, C-EXAMPLE | Holds: crate example sends a request and matches on a timeout kind |
 | C-QUESTION-MARK, C-FAILURE | Holds: `# Errors` and `# Panics` on `send` |
