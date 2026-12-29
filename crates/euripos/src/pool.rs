@@ -4029,7 +4029,8 @@ mod tests {
     /// The proxy closes its idle connection just before a request reaches it,
     /// and can no longer be connected to: the unsent request goes to the
     /// origin directly, in origin form and without the proxy's credentials.
-    /// The runtime's settings fix the order, as in `tests/stale.rs`.
+    /// The runtime's settings fix the order, as in `client::tests`'
+    /// `a_request_that_finds_its_reused_connection_closed_moves_to_a_new_one`.
     #[test]
     fn an_unsent_proxied_request_reaches_the_origin_without_the_proxy_credentials() {
         use std::io::{Read, Write};
