@@ -511,13 +511,14 @@ impl Default for Client {
 /// many times to retry, whether to keep cookies, the headers and the
 /// `User-Agent` every request carries, the proxy, the root certificates to
 /// trust, the certificate to present, the addresses of hosts not to look up,
-/// and whether to race connection attempts. Each timeout is finite: it can be
+/// whether to race connection attempts, and whether to set HTTP/2 connections
+/// up for the network. Each timeout is finite: it can be
 /// changed but not turned off. The defaults are 10 seconds to connect, 10
 /// seconds for the TLS handshake, 30 seconds for the whole request, 30
 /// seconds for a read that receives nothing, 10 redirects, no retry, no
 /// cookie store, no headers and no `User-Agent`, the platform's proxy, the
 /// platform's root certificates, no client certificate, every host looked
-/// up, and no racing.
+/// up, no racing, and every HTTP/2 connection set up alike.
 #[derive(Debug)]
 #[must_use]
 pub struct ClientBuilder {
@@ -530,6 +531,7 @@ pub struct ClientBuilder {
     pins: Pins,
     tls: tls::Settings,
     happy_eyeballs: bool,
+    adaptive_http2: bool,
 }
 
 impl ClientBuilder {
@@ -545,6 +547,7 @@ impl ClientBuilder {
             pins: Pins::default(),
             tls: tls::Settings::default(),
             happy_eyeballs: false,
+            adaptive_http2: false,
         }
     }
 
@@ -818,6 +821,38 @@ impl ClientBuilder {
         self
     }
 
+    /// Whether the client sets each new HTTP/2 connection up for the network
+    /// it is on, by what it knows of that network
+    /// ([`Client::network_quality`]). Defaults to `false`.
+    ///
+    /// By default every HTTP/2 connection lets a server send 2 MiB of a
+    /// response, and 5 MiB of all responses together, before the client has
+    /// read any of it. On a fast network with a long round trip that limits
+    /// the speed of a download. No connection is checked while it is quiet, so
+    /// one that died is noticed only when a request on it times out.
+    ///
+    /// With `true`, where the network's round-trip time is known:
+    ///
+    /// - If its throughput is known as well, and the two ask for more than the
+    ///   default, a new connection lets a server send more: up to 16 MiB of a
+    ///   response and 19 MiB in all. The client may then hold that much memory
+    ///   for responses the app has not read.
+    /// - If the network is known not to be metered or constrained
+    ///   ([`CostClass::Unmetered`](crate::CostClass::Unmetered)), a connection
+    ///   with a request in progress that has received nothing for 10 seconds is
+    ///   asked for a sign of life. It is closed when none comes within 5
+    ///   seconds and ten round trips, at most 15 seconds, and the requests on
+    ///   it fail. An idle connection is not asked.
+    ///
+    /// A connection keeps what it was opened with. The first one on a network
+    /// the client knows nothing of is therefore set up as by default, unless
+    /// [`Client::seed_network_quality`] told it. On Windows the round-trip
+    /// time is known only from there.
+    pub fn adaptive_http2(mut self, enabled: bool) -> Self {
+        self.adaptive_http2 = enabled;
+        self
+    }
+
     /// How long establishing the transport connection may take, from
     /// resolving the name to the connection being open. Defaults to 10
     /// seconds.
@@ -878,6 +913,7 @@ impl ClientBuilder {
                 self.timeouts,
                 trust,
                 self.happy_eyeballs.then(Racing::default),
+                self.adaptive_http2,
             )),
             _unwind: NotUnwindSafe::default(),
         }

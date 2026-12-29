@@ -1,8 +1,8 @@
 # Network quality
 
-What the client has measured on each network it was on (#21): the round-trip time and the rate at which responses arrive. HTTP/2 window sizing (#22), the connection attempt delay (#242) and protocol selection (#20) are to read it. None of them does yet.
+What the client has measured on each network it was on (#21): the round-trip time and the rate at which responses arrive. HTTP/2 window sizing (#22), the connection attempt delay (#242) and protocol selection (#20) are to read it. Only the first does yet, and only where `ClientBuilder::adaptive_http2` is on, which it is not by default ([ADR 0004](../adr/0004-http2-flow-control.md)).
 
-The estimator **only observes**. No request, connection or timer depends on an estimate, so nothing here departs from a plain hyper client in the sense of `docs/scope.md` Principle 3, and no netlab win gates it. A consumer that acts on an estimate is gated.
+The estimator **only observes**. By default no request, connection or timer depends on an estimate, so nothing here departs from a plain hyper client in the sense of `docs/scope.md` Principle 3, and no netlab win gates it. A consumer that acts on an estimate is gated.
 
 Its accuracy is **not measured**, and its constants are placeholders until #224 measures it against netlab's profiles.
 

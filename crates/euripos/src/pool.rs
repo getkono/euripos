@@ -53,7 +53,7 @@ use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper::upgrade::Upgraded;
 use hyper_util::client::pool::{cache, negotiate};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::runtime::{self, Handle};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -69,7 +69,7 @@ use crate::platform::{Attempts, ConnectionPath, Held, Race, Racing};
 use crate::proxy::{Hop, Setting};
 use crate::timeout::{POOL_IDLE, Progress, Stall, Timeouts, deadline, until};
 use crate::tls::{Trust, negotiated_h2};
-use crate::{Body, Error, ErrorKind, TimeoutKind, platform, proxy};
+use crate::{Body, CostClass, Error, ErrorKind, NetworkQuality, TimeoutKind, platform, proxy};
 
 type BoxError = Box<dyn StdError + Send + Sync>;
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -454,12 +454,19 @@ impl fmt::Debug for Pool {
 }
 
 impl Pool {
-    /// The client's pool, which races its connection attempts with `racing`.
-    pub(crate) fn new(timeouts: Timeouts, trust: Trust, racing: Option<Racing>) -> Self {
+    /// The client's pool, which races its connection attempts with `racing`,
+    /// and with `adaptive_http2` sets each HTTP/2 connection up for its path.
+    pub(crate) fn new(
+        timeouts: Timeouts,
+        trust: Trust,
+        racing: Option<Racing>,
+        adaptive_http2: bool,
+    ) -> Self {
         Self::watching(
             timeouts,
             trust,
             racing,
+            adaptive_http2,
             Arc::new(NetworkMonitor::stay),
             Arc::new(NetworkMonitor::resumes),
             Arc::new(platform::connection_path),
@@ -473,6 +480,7 @@ impl Pool {
             timeouts,
             trust,
             None,
+            false,
             network,
             Arc::new(|| None),
             Arc::new(platform::connection_path),
@@ -486,11 +494,12 @@ impl Pool {
         timeouts: Timeouts,
         trust: Trust,
         racing: Option<Racing>,
+        adaptive_http2: bool,
         network: Arc<StayFn>,
         resumes: Arc<ResumesFn>,
         path: Arc<PathFn>,
     ) -> Self {
-        let connector = Connector::new(timeouts, trust, racing, path);
+        let connector = Connector::new(timeouts, trust, racing, adaptive_http2, path);
         let racing = connector.racing.clone();
         let path_left = connector.path_left.clone();
         let estimator = connector.estimator.clone();
@@ -1418,9 +1427,10 @@ pub(crate) fn broke(error: &Error) -> bool {
     let mut cause = error.source();
     while let Some(current) = cause {
         if current.downcast_ref().is_some_and(lost)
-            || current
-                .downcast_ref::<hyper::Error>()
-                .is_some_and(|error| error.is_incomplete_message() || error.is_closed())
+            || current.downcast_ref::<hyper::Error>().is_some_and(|error| {
+                // The last is a PING that was not answered.
+                error.is_incomplete_message() || error.is_closed() || error.is_timeout()
+            })
             || current
                 .downcast_ref::<h2::Error>()
                 .and_then(h2::Error::get_io)
@@ -1483,6 +1493,8 @@ struct Connector {
     trust: Trust,
     /// Set where connection attempts are raced.
     racing: Option<Arc<Racing>>,
+    /// Whether an HTTP/2 connection is set up for its path.
+    adaptive_http2: bool,
     estimator: Arc<Estimator>,
     path: Arc<PathFn>,
     /// Told by each connection it opened that its own path is left.
@@ -1490,11 +1502,18 @@ struct Connector {
 }
 
 impl Connector {
-    fn new(timeouts: Timeouts, trust: Trust, racing: Option<Racing>, path: Arc<PathFn>) -> Self {
+    fn new(
+        timeouts: Timeouts,
+        trust: Trust,
+        racing: Option<Racing>,
+        adaptive_http2: bool,
+        path: Arc<PathFn>,
+    ) -> Self {
         Self {
             timeouts,
             trust,
             racing: racing.map(Arc::new),
+            adaptive_http2,
             estimator: Arc::default(),
             path,
             path_left: Arc::default(),
@@ -1516,11 +1535,13 @@ impl Service<Dst> for Connector {
             timeouts,
             trust,
             racing,
+            adaptive_http2,
             estimator,
             path,
             path_left,
         } = self.clone();
-        let meter = dst.stay.clone().map(|stay| Meter::new(estimator, stay));
+        let stay = dst.stay.clone();
+        let meter = stay.map(|stay| Meter::new(estimator.clone(), stay));
         Box::pin(async move {
             let race = racing.as_deref().map(|racing| Race {
                 racing,
@@ -1562,6 +1583,7 @@ impl Service<Dst> for Connector {
                         io: Io::Tcp(tcp),
                         form,
                         h2: false,
+                        sizing: Sizing::default(),
                     });
                 }
                 Raw::Tcp(tcp) => {
@@ -1586,12 +1608,17 @@ impl Service<Dst> for Connector {
                 }
             };
             estimator::protocol_chosen(true, h2);
+            let sizing = match &dst.stay {
+                Some(stay) if h2 && adaptive_http2 => Sizing::on(&estimator, stay),
+                _ => Sizing::default(),
+            };
             Ok(Connection {
                 watched: watched(),
                 path_left,
                 io,
                 form: Form::Origin,
                 h2,
+                sizing,
             })
         })
     }
@@ -1660,6 +1687,102 @@ struct Connection {
     io: Io,
     form: Form,
     h2: bool,
+    /// How to set up HTTP/2 on it.
+    sizing: Sizing,
+}
+
+/// The stream window hyper gives an HTTP/2 connection. [`Sizing`] only ever
+/// gives a larger one.
+const STREAM_WINDOW: u32 = 2 << 20;
+
+/// The largest stream window: the most a peer may send that nobody has read,
+/// and the limit of hyper's own adaptive window.
+const MAX_STREAM_WINDOW: u32 = 16 << 20;
+
+/// How much larger the connection's window is than one stream's, as in
+/// hyper's defaults, so that a response nobody reads leaves room for others.
+const CONNECTION_MARGIN: u32 = 3 << 20;
+
+/// How long an HTTP/2 connection with a request in flight receives nothing
+/// before it is asked whether it is alive. This and the two below are not
+/// measured (#277). Together they stay under the read-stall timeout's
+/// default, which would find a dead connection anyway.
+const PING_AFTER: Duration = Duration::from_secs(10);
+
+/// The least time the answer may take, and the most.
+const PONG_BASE: Duration = Duration::from_secs(5);
+const PONG_MAX: Duration = Duration::from_secs(15);
+
+/// How an HTTP/2 connection is set up for the path it is on. What is `None`
+/// is left as hyper has it. It holds for as long as the connection does:
+/// hyper cannot change it later (docs/adr/0004-http2-flow-control.md).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Sizing {
+    /// How much one stream may receive before it is read.
+    stream_window: Option<u32>,
+    /// Asks a quiet connection whether it is alive, and closes it when no
+    /// answer comes for this long.
+    pong_timeout: Option<Duration>,
+}
+
+impl Sizing {
+    /// The sizing for a connection made during `stay`, from what `estimator`
+    /// knows about the network the process is on.
+    fn on(estimator: &Estimator, stay: &Stay) -> Self {
+        // In this order, as in `Estimator::record`: the facts are of the
+        // stay's network only if it is not over after they were read.
+        let Some(facts) = estimator::current_facts().filter(|_| !stay.is_over()) else {
+            return Self::default();
+        };
+        facts.network().map_or_else(Self::default, |network| {
+            Self::of(&estimator.quality(network), facts.cost_class())
+        })
+    }
+
+    fn of(quality: &NetworkQuality, cost: CostClass) -> Self {
+        let stream_window = quality
+            .rtt()
+            .zip(quality.throughput())
+            .map(|(rtt, rate)| {
+                // Twice what is under way at the measured rate: a window that
+                // was the limit measures as the rate, and so can grow.
+                let window = u128::from(rate).saturating_mul(rtt.as_nanos() * 2) / 1_000_000_000;
+                u32::try_from(window)
+                    .map_or(MAX_STREAM_WINDOW, |window| window.min(MAX_STREAM_WINDOW))
+            })
+            .filter(|window| *window > STREAM_WINDOW);
+        // The scope allows no periodic wakeup where traffic may cost
+        // something, and an unknown cost is not none.
+        let pong_timeout = quality
+            .rtt()
+            .filter(|_| cost == CostClass::Unmetered)
+            .map(|rtt| {
+                PONG_BASE
+                    .saturating_add(rtt.saturating_mul(10))
+                    .min(PONG_MAX)
+            });
+        Self {
+            stream_window,
+            pong_timeout,
+        }
+    }
+
+    /// hyper's HTTP/2 set up like this.
+    fn builder(self) -> http2::Builder<TokioExecutor> {
+        let mut builder = http2::Builder::new(TokioExecutor::new());
+        if let Some(window) = self.stream_window {
+            builder
+                .initial_stream_window_size(window)
+                .initial_connection_window_size(window + CONNECTION_MARGIN);
+        }
+        if let Some(timeout) = self.pong_timeout {
+            builder
+                .timer(TokioTimer::new())
+                .keep_alive_interval(PING_AFTER)
+                .keep_alive_timeout(timeout);
+        }
+        builder
+    }
 }
 
 /// The form of an HTTP/1.1 request's target (RFC 9112 §3.2).
@@ -2074,8 +2197,11 @@ where
         let connecting = self.connect.call(());
         Box::pin(async move {
             let connection = connecting.await?;
-            let (sender, driver) =
-                http2::handshake(TokioExecutor::new(), TokioIo::new(connection.io)).await?;
+            let (sender, driver) = connection
+                .sizing
+                .builder()
+                .handshake(TokioIo::new(connection.io))
+                .await?;
             drive(
                 driver,
                 connection.watched.path.clone(),
@@ -2414,17 +2540,17 @@ fn host_header(authority: &Authority, scheme: Option<&Scheme>) -> String {
 mod tests {
     use super::{
         Attempts, BoxError, Dst, Form, GRACE, Held, Hop, Http1Io, Http1Sender, Http2Sender, Io,
-        Lease, Observed, Origin, Origins, PINNED_DELAY, POOL_IDLE, Pins, Pool, Progress, Refused,
-        Resumes, Sent, Setting, Stay, StayFn, TokioExecutor, TokioIo, Unused, Wait, absolute_form,
-        connect_to_first, fails_over, http1, http2, literal, open_by, origin_form, pinned_port,
-        platform, shared, unless_held, unsent,
+        Lease, Observed, Origin, Origins, PING_AFTER, PINNED_DELAY, POOL_IDLE, Pins, Pool,
+        Progress, Refused, Resumes, Sent, Setting, Sizing, Stay, StayFn, TokioExecutor, TokioIo,
+        Unused, Wait, absolute_form, connect_to_first, fails_over, http1, http2, literal, open_by,
+        origin_form, pinned_port, platform, shared, unless_held, unsent,
     };
-    use crate::NetworkFacts;
     use crate::monitor::Reading;
     use crate::platform::{ConnectionPath, PathState};
     use crate::timeout::Timeouts;
     use crate::tls::{Roots, Settings, Trust};
     use crate::{Body, Error, ErrorKind, TimeoutKind};
+    use crate::{CostClass, NetworkFacts, NetworkQuality};
     use http::{HeaderValue, Request, Uri, header};
     use std::future::{Ready, ready};
     use std::io::IoSlice;
@@ -3083,7 +3209,7 @@ mod tests {
     /// the last request leaves none, else when the idle one endings.
     #[tokio::test]
     async fn an_origin_with_no_connection_and_no_request_leaves_the_pool() {
-        let pool = Pool::new(Timeouts::default(), Trust::platform(), None);
+        let pool = Pool::new(Timeouts::default(), Trust::platform(), None, false);
         let first = answering("first").await;
         let second = answering("second").await;
         let closed = closed_port();
@@ -3227,7 +3353,7 @@ mod tests {
         use tokio::time::{Instant, pause, sleep};
 
         let (origin, trust, mut endings) = h2_origin().await;
-        let pool = Pool::new(Timeouts::default(), trust, None);
+        let pool = Pool::new(Timeouts::default(), trust, None, false);
         let send = || {
             let request = Request::get(origin.clone())
                 .body(Body::empty())
@@ -3381,6 +3507,7 @@ mod tests {
             Timeouts::default(),
             trust,
             None,
+            false,
             Arc::new(move || {
                 let _open = &stay;
                 Some(Stay::current(&now))
@@ -3645,6 +3772,7 @@ mod tests {
             timeouts,
             trust,
             None,
+            false,
             Arc::new(|| None),
             Arc::new(|| None),
             Arc::new(path),
@@ -3792,6 +3920,7 @@ mod tests {
             Timeouts::default(),
             Trust::platform(),
             None,
+            false,
             Arc::new(|| None),
             Arc::new(|| None),
             Arc::new(path),
@@ -3820,6 +3949,7 @@ mod tests {
             Timeouts::default(),
             Trust::platform(),
             None,
+            false,
             Arc::new(|| None),
             Arc::new(|| None),
             Arc::new(path),
@@ -4026,7 +4156,7 @@ mod tests {
     // gives way to the next proxy, and that to the origin directly.
     #[tokio::test]
     async fn a_route_that_cannot_connect_gives_way_to_the_next() {
-        let pool = Pool::new(Timeouts::default(), Trust::platform(), None);
+        let pool = Pool::new(Timeouts::default(), Trust::platform(), None, false);
         let origin = answering("origin").await;
         let proxy = answering("proxy").await;
         let closed = closed_port();
@@ -4102,7 +4232,7 @@ mod tests {
             .build()
             .expect("runtime");
         runtime.block_on(async {
-            let pool = Pool::new(Timeouts::default(), Trust::platform(), None);
+            let pool = Pool::new(Timeouts::default(), Trust::platform(), None, false);
             let mut routes = routes(address, &[Some(proxy_port), None]);
             if let Some(hop) = &mut routes[0].proxy {
                 hop.auth = Some(HeaderValue::from_static("Basic dTpw"));
@@ -4171,7 +4301,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_last_route_that_cannot_connect_fails_the_request() {
-        let pool = Pool::new(Timeouts::default(), Trust::platform(), None);
+        let pool = Pool::new(Timeouts::default(), Trust::platform(), None, false);
         let origin = answering("origin").await;
         let closed = closed_port();
         let request = Request::get(format!("http://{origin}/"))
@@ -4224,7 +4354,7 @@ mod tests {
                 }
             }
         });
-        let pool = Pool::new(Timeouts::default(), Trust::platform(), None);
+        let pool = Pool::new(Timeouts::default(), Trust::platform(), None, false);
         let routes = [Some(refusing_port), Some(next_port)]
             .into_iter()
             .map(|port| Dst {
@@ -4300,6 +4430,151 @@ mod tests {
             None,
         );
         assert!(!request.headers().contains_key(header::PROXY_AUTHORIZATION));
+    }
+
+    /// What is known about a network, in milliseconds and bytes per second.
+    fn quality(rtt: u64, throughput: u64) -> NetworkQuality {
+        NetworkQuality::new()
+            .with_rtt(Duration::from_millis(rtt))
+            .with_throughput(throughput)
+    }
+
+    #[test]
+    fn a_window_holds_twice_what_is_under_way_and_never_less_than_hypers() {
+        let window = |rtt, throughput| {
+            Sizing::of(&quality(rtt, throughput), CostClass::Metered).stream_window
+        };
+        // 300 ms at 7 MB/s has 2.1 MB under way.
+        assert_eq!(window(300, 7_000_000), Some(4_200_000));
+        // A window of 2 MiB was the limit here, so the next one is larger.
+        assert_eq!(window(1000, 2 << 20), Some(4 << 20));
+        assert_eq!(window(1000, 1 << 20), None);
+        assert_eq!(window(20, 1_000_000), None);
+        assert_eq!(window(1000, 1 << 30), Some(16 << 20));
+        assert_eq!(window(u64::MAX, u64::MAX), Some(16 << 20));
+        // Neither alone says what is under way.
+        assert_eq!(window(300, 0), None);
+        assert_eq!(window(0, 7_000_000), None);
+    }
+
+    #[test]
+    fn only_a_network_known_to_cost_nothing_has_its_connections_asked() {
+        let timeout = |rtt, cost| Sizing::of(&quality(rtt, 0), cost).pong_timeout;
+        let seconds = |seconds| Some(Duration::from_secs(seconds));
+        assert_eq!(timeout(200, CostClass::Unmetered), seconds(7));
+        assert_eq!(timeout(5000, CostClass::Unmetered), seconds(15));
+        assert_eq!(timeout(u64::MAX, CostClass::Unmetered), seconds(15));
+        assert_eq!(timeout(0, CostClass::Unmetered), None);
+        for cost in [
+            CostClass::Metered,
+            CostClass::Constrained,
+            CostClass::Unknown,
+        ] {
+            assert_eq!(timeout(200, cost), None, "{cost:?}");
+        }
+    }
+
+    /// What a server is told when a connection opens: the stream window and
+    /// the connection's.
+    async fn windows(sizing: Sizing) -> (u32, u32) {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let (_sender, driver) = sizing
+            .builder()
+            .handshake::<_, Body>(TokioIo::new(client))
+            .await
+            .expect("handshake");
+        tokio::spawn(driver);
+        let mut preface = [0; 24];
+        server.read_exact(&mut preface).await.expect("the preface");
+        let mut stream = None;
+        loop {
+            let mut head = [0; 9];
+            server.read_exact(&mut head).await.expect("a frame");
+            let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+            let mut payload = vec![0; usize::try_from(length).expect("it fits")];
+            server.read_exact(&mut payload).await.expect("its payload");
+            let last = payload.last_chunk().copied().map(u32::from_be_bytes);
+            match head[3] {
+                // SETTINGS, of which 4 is the initial window size.
+                4 => {
+                    stream = payload
+                        .chunks_exact(6)
+                        .find(|setting| setting[..2] == [0, 4])
+                        .and_then(|setting| setting.last_chunk().copied())
+                        .map(u32::from_be_bytes);
+                }
+                // WINDOW_UPDATE, over the 65,535 bytes a connection has.
+                8 => {
+                    let connection = last.expect("an increment") + 65_535;
+                    return (stream.expect("a stream window"), connection);
+                }
+                other => panic!("a frame of type {other}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_is_told_the_windows_of_its_connection() {
+        const MIB: u32 = 1 << 20;
+        // hyper's own, which `STREAM_WINDOW` and `CONNECTION_MARGIN` repeat.
+        assert_eq!(windows(Sizing::default()).await, (2 * MIB, 5 * MIB));
+        let sizing = Sizing {
+            stream_window: Some(8 * MIB),
+            pong_timeout: None,
+        };
+        assert_eq!(windows(sizing).await, (8 * MIB, 11 * MIB));
+    }
+
+    /// Sends a request to `server` that it does not answer, on a connection
+    /// asked for a sign of life within 5 seconds, and returns how it ended
+    /// and when, if it did within a minute.
+    async fn unanswered(client: tokio::io::DuplexStream) -> Option<(BoxError, Duration)> {
+        let sizing = Sizing {
+            stream_window: None,
+            pong_timeout: Some(Duration::from_secs(5)),
+        };
+        let (mut sender, driver) = sizing
+            .builder()
+            .handshake::<_, Body>(TokioIo::new(client))
+            .await
+            .expect("handshake");
+        tokio::spawn(driver);
+        let request = Request::get("https://example.com/")
+            .body(Body::empty())
+            .expect("request");
+        let start = tokio::time::Instant::now();
+        let sent = tokio::time::timeout(Duration::from_mins(1), sender.send_request(request));
+        let error = sent.await.ok()?.expect_err("no answer comes");
+        assert!(sender.is_closed());
+        Some((error.into(), start.elapsed()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_gives_no_sign_of_life_is_closed() {
+        let (client, _server) = tokio::io::duplex(64 * 1024);
+        let (error, after) = unanswered(client).await.expect("the request ends");
+        let expected = PING_AFTER + Duration::from_secs(5);
+        assert!(
+            (expected..expected + Duration::from_secs(1)).contains(&after),
+            "{after:?}"
+        );
+        // A retry policy may send the request again.
+        let error = Error::with_source(ErrorKind::Protocol, error);
+        assert!(super::broke(&error), "{error:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_answer_on_a_live_connection_is_waited_for() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(|_: Request<hyper::body::Incoming>| {
+                std::future::pending::<Result<http::Response<Body>, Error>>()
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server), service)
+                .await;
+        });
+        assert!(unanswered(client).await.is_none());
     }
 
     /// RFC 9113 §8.3.1: `:authority` never holds user information.

@@ -5,7 +5,7 @@
 //! optimization is measured against: HTTP/1.1 and HTTP/2 on hyper, TLS on
 //! rustls with the platform verifier, and four finite timeouts, with no
 //! adaptive behaviour. On top of it sit the features an application expects
-//! of a reqwest-level client, none of them adaptive: redirects
+//! of a reqwest-level client, adaptive only where it says so: redirects
 //! ([`ClientBuilder::max_redirects`]), the URL and address a response is from
 //! ([`ResponseInfo`]), a cookie store
 //! ([`ClientBuilder::cookie_store`]), streaming bodies ([`Body::wrap`],
@@ -14,7 +14,8 @@
 //! HTTP proxies with Basic credentials ([`Proxy`]), private root certificates and client certificates
 //! ([`Certificate`], [`Identity`]), retries of idempotent requests, off by
 //! default ([`ClientBuilder::max_retries`]), racing the addresses of a server,
-//! off by default ([`ClientBuilder::happy_eyeballs`]), and response
+//! off by default ([`ClientBuilder::happy_eyeballs`]), HTTP/2 connections set
+//! up for the network, off by default ([`ClientBuilder::adaptive_http2`]), and response
 //! decompression behind the `gzip`, `brotli` and `zstd` features. Requests and
 //! responses are the [`http`] crate's types, re-exported so the versions always match:
 //!
