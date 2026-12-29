@@ -15,6 +15,8 @@ mod proxy;
 use std::io;
 use std::sync::OnceLock;
 
+#[cfg(test)]
+pub(crate) use connection::block_until_close_is_delivered;
 pub(crate) use connection::{Stream, connect, connection_path, round_trip_time};
 pub(crate) use dnssd::query_https;
 pub(crate) use path::network_source;

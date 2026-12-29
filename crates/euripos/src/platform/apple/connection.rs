@@ -281,6 +281,8 @@ impl Stream {
         let connection = Owned::new(unsafe { ffi::nw_connection_create(endpoint.0, parameters.0) })
             .ok_or_else(|| io::Error::other("Network.framework made no connection"))?;
         let shared = Arc::new(Shared::default());
+        #[cfg(test)]
+        OPENED.with_borrow_mut(|opened| opened.push(Arc::downgrade(&shared)));
         let handler = {
             let shared = shared.clone();
             // SAFETY: the connection is live; the reference taken is the
@@ -540,6 +542,47 @@ impl ReceiveBlock {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The connections this thread opened.
+    static OPENED: std::cell::RefCell<Vec<std::sync::Weak<Shared>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Blocks a current-thread runtime's thread, from inside it, until a close the
+/// kernel has acknowledged has also reached the connection's task: every
+/// connection the thread opened and still has is idle, and its peer closed it.
+///
+/// Network.framework reports the close on a thread of its own some time after
+/// the kernel has it. The report is recorded and the task woken under one
+/// lock, so once the record is seen here the task is due to run. That some
+/// task is due proves nothing: a report on the connection's path wakes the
+/// same one.
+#[cfg(test)]
+pub(crate) fn block_until_close_is_delivered() {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !close_is_delivered() {
+        let now = std::time::Instant::now();
+        assert!(now < deadline, "the close was not delivered");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Whether the receive each connection of this thread keeps outstanding while
+/// it is idle has completed. It brings the end of the stream or, where the
+/// peer says something as it closes (an HTTP/2 `GOAWAY`), those bytes: the end
+/// then comes with a later receive, which only the blocked task can ask for.
+#[cfg(test)]
+fn close_is_delivered() -> bool {
+    let opened: Vec<_> =
+        OPENED.with_borrow(|opened| opened.iter().filter_map(std::sync::Weak::upgrade).collect());
+    assert!(!opened.is_empty(), "this thread has no connection");
+    opened.iter().all(|shared| {
+        let state = shared.lock();
+        state.eof || state.read_error.is_some() || state.received.is_some()
+    })
+}
+
 /// An owned reference to a dispatch data object, released on drop.
 struct Data(ffi::dispatch_data_t);
 
@@ -796,8 +839,9 @@ pub(super) mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        ConnectionPath, Held, NwError, SEND_WINDOW, Shared, Stream, Transfer, Transfers, connect,
-        connection_path, ffi, is_held, on_better_path, on_state, on_viability, round_trip_time,
+        ConnectionPath, Held, NwError, SEND_WINDOW, Shared, Stream, Transfer, Transfers,
+        block_until_close_is_delivered, close_is_delivered, connect, connection_path, ffi, is_held,
+        on_better_path, on_state, on_viability, round_trip_time,
     };
     use crate::ErrorKind;
 
@@ -965,6 +1009,28 @@ pub(super) mod tests {
         .await
         .unwrap();
         assert!(!path.is_left(), "{path:?}");
+    }
+
+    /// A report on the path wakes a task from Network.framework's thread, as
+    /// the peer's close does, and is not taken for it.
+    #[tokio::test]
+    async fn only_the_close_ends_the_wait_for_it() {
+        let (mut stream, peer) = connected().await;
+        let shared = stream.shared.clone();
+        let lost = tokio::spawn(connection_path(&stream).unwrap().viable(false));
+        let read = tokio::spawn(async move { stream.read(&mut [0; 1]).await });
+        while !shared.lock().receiving {
+            tokio::task::yield_now().await;
+        }
+        std::thread::scope(|scope| scope.spawn(|| on_viability(&shared, true)).join()).unwrap();
+        let runtime = tokio::runtime::Handle::current().metrics();
+        assert!(runtime.global_queue_depth() > 0, "the report woke no task");
+        assert!(!close_is_delivered(), "the peer has not closed");
+        drop(peer);
+        block_until_close_is_delivered();
+        assert!(shared.lock().eof);
+        assert_eq!(read.await.unwrap().unwrap(), 0);
+        lost.abort();
     }
 
     /// Collects the values of the running report as a reader with nothing to
