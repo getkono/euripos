@@ -41,9 +41,9 @@ mod flag {
     pub(super) const TEMPORARILY_NOT_METERED: u32 = 1 << 2;
     /// The network's `LinkProperties` have been reported.
     pub(super) const LINK: u32 = 1 << 3;
-    /// A default IPv4 route.
+    /// The routes reach all of the IPv4 internet.
     pub(super) const IPV4: u32 = 1 << 4;
-    /// A default IPv6 route.
+    /// The routes reach all of the IPv6 internet.
     pub(super) const IPV6: u32 = 1 << 5;
     /// The platform blocks this app's traffic on the network.
     pub(super) const BLOCKED: u32 = 1 << 6;
@@ -56,6 +56,12 @@ mod flag {
     pub(super) const BANDWIDTH_KNOWN: u32 = 1 << 9;
     /// `NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED`.
     pub(super) const NOT_BANDWIDTH_CONSTRAINED: u32 = 1 << 10;
+    /// An unreachable default IPv4 route, as a VPN has for a version it blocks.
+    pub(super) const IPV4_UNREACHABLE: u32 = 1 << 11;
+    /// An unreachable default IPv6 route.
+    pub(super) const IPV6_UNREACHABLE: u32 = 1 << 12;
+    /// The network has a NAT64 prefix, or the release cannot say (API 29).
+    pub(super) const NAT64: u32 = 1 << 13;
 }
 
 /// `NetworkCapabilities.TRANSPORT_*`, as bit positions in a report's
@@ -196,13 +202,21 @@ fn facts(report: &Report) -> NetworkFacts {
         (Metering::Metered, true) if has(flag::DATA_SAVER) => Constraint::Constrained,
         _ => Constraint::Unconstrained,
     };
-    let route = |bit| {
+    // Traffic a VPN neither routes nor blocks goes to the network it runs
+    // over, of which nothing is reported.
+    let vpn = !has(flag::CAPABILITIES) || report.transports & (1 << transport::VPN) != 0;
+    // 464XLAT carries IPv4 over an IPv6-only network with a NAT64 prefix. Its
+    // IPv4 route is on a link of its own, which the platform does not show.
+    let translated = has(flag::IPV6) && has(flag::NAT64);
+    let route = |reached, unreachable, elsewhere| {
         if !has(flag::LINK) {
             IpAvailability::Unknown
-        } else if has(bit) {
+        } else if has(reached) {
             IpAvailability::Available
-        } else {
+        } else if has(unreachable) || !elsewhere {
             IpAvailability::Unavailable
+        } else {
+            IpAvailability::Unknown
         }
     };
     NetworkFacts {
@@ -210,8 +224,8 @@ fn facts(report: &Report) -> NetworkFacts {
         interface,
         metering,
         constraint,
-        ipv4: route(flag::IPV4),
-        ipv6: route(flag::IPV6),
+        ipv4: route(flag::IPV4, flag::IPV4_UNREACHABLE, vpn || translated),
+        ipv6: route(flag::IPV6, flag::IPV6_UNREACHABLE, vpn),
         proxy: report.proxy.config(),
     }
 }
@@ -496,9 +510,62 @@ mod tests {
 
     #[test]
     fn default_routes_map_to_ip_availability() {
-        let facts = facts(&on(7, 1, KNOWN | flag::IPV6));
+        let facts = facts(&on(7, 1 << transport::WIFI, KNOWN | flag::IPV6));
         assert_eq!(facts.ipv4, IpAvailability::Unavailable);
         assert_eq!(facts.ipv6, IpAvailability::Available);
+    }
+
+    // What a VPN does not route goes to the network it runs over, unless the
+    // VPN blocks that version.
+    #[test]
+    fn a_version_a_vpn_routes_in_part_or_not_at_all_is_unknown() {
+        let versions = |flags| {
+            let transports = 1 << transport::VPN | 1 << transport::WIFI;
+            let facts = facts(&on(7, transports, KNOWN | flags));
+            (facts.ipv4, facts.ipv6)
+        };
+        assert_eq!(
+            versions(0),
+            (IpAvailability::Unknown, IpAvailability::Unknown)
+        );
+        assert_eq!(
+            versions(flag::IPV4 | flag::IPV6_UNREACHABLE),
+            (IpAvailability::Available, IpAvailability::Unavailable)
+        );
+        assert_eq!(
+            versions(flag::IPV6 | flag::IPV4_UNREACHABLE),
+            (IpAvailability::Unavailable, IpAvailability::Available)
+        );
+        // Whether the network is a VPN is not reported yet.
+        let early = facts(&on(7, 0, flag::LINK | flag::IPV4));
+        assert_eq!(early.ipv4, IpAvailability::Available);
+        assert_eq!(early.ipv6, IpAvailability::Unknown);
+    }
+
+    // 464XLAT's IPv4 route is on a link the platform does not show.
+    #[test]
+    fn ipv4_is_unknown_where_464xlat_may_carry_it() {
+        let versions = |flags| {
+            let facts = facts(&on(7, 1 << transport::CELLULAR, KNOWN | flags));
+            (facts.ipv4, facts.ipv6)
+        };
+        assert_eq!(
+            versions(flag::IPV6 | flag::NAT64),
+            (IpAvailability::Unknown, IpAvailability::Available)
+        );
+        assert_eq!(
+            versions(flag::IPV4 | flag::IPV6 | flag::NAT64),
+            (IpAvailability::Available, IpAvailability::Available)
+        );
+        // It runs over IPv6, and carries none.
+        assert_eq!(
+            versions(flag::IPV4 | flag::NAT64),
+            (IpAvailability::Available, IpAvailability::Unavailable)
+        );
+        assert_eq!(
+            versions(flag::NAT64),
+            (IpAvailability::Unavailable, IpAvailability::Unavailable)
+        );
     }
 
     #[test]

@@ -32,7 +32,7 @@ For the callback's Java:
 
 Option 1 in each. The JVM and `Context` are read from `ndk-context` on first use: by the first request, `Client::network_facts` or `Client::watch_network_facts`, which starts the monitor, and by the first `https` request, which initialises the verifier. `ndk-context` panics when asked before the app initialised it, and has no way to ask without; the panic is caught, so an app that never initialises it gets `Unknown` facts and an `ErrorKind::Tls` error. Built with `panic = "abort"`, the same app aborts with `android context was not initialized`. The answer is kept for the process's life, a missing JVM included: an app that initialises `ndk-context` only after that keeps `Unknown` facts, unbound sockets and `ErrorKind::Tls` until it restarts.
 
-`NetworkMonitor.java` beside the platform module is compiled by `mise run android:dex` into `monitor.dex` (about 5 KB), which the library includes. The monitor loads it with an `InMemoryDexClassLoader` whose parent is the app's class loader, binds the class's one native method with `RegisterNatives`, and calls its `start`. The build pins the JDK, the SDK platform and the build-tools, and is reproducible; CI's `android` job rebuilds the dex and fails when the committed one differs from it.
+`NetworkMonitor.java` beside the platform module is compiled by `mise run android:dex` into `monitor.dex` (about 7 KB), which the library includes. The monitor loads it with an `InMemoryDexClassLoader` whose parent is the app's class loader, binds the class's one native method with `RegisterNatives`, and calls its `start`. The build pins the JDK, the SDK platform and the build-tools, and is reproducible; CI's `android` job rebuilds the dex and fails when the committed one differs from it.
 
 What the embedding app provides:
 - `ndk_context::initialize_android_context(vm, context)` before the first request, `network_facts` or `watch_network_facts` call, with the process's `JavaVM` and a global reference to its `Context`. Apps built on `android-activity` already have it.
@@ -99,6 +99,12 @@ For ultra-constrained:
 2. A network with `TRANSPORT_SATELLITE`.
 3. A network without the capability, on every release.
 
+For the IP versions:
+1. The default network's routes: a version is available where they reach all of its internet, unavailable where the platform says it is, and `Unknown` where traffic may leave by a route the platform does not show.
+2. A `/0` route or nothing.
+3. Any route of the version beyond the network's own addresses.
+4. A UDP socket connected to a public address, which sends nothing and fails where the kernel has no route.
+
 ### Choice
 
 Option 1 in each. The callback keeps the default network's last `NetworkCapabilities`, `LinkProperties` and blocked status, forgets them when another network becomes the default or the network is lost, and reports after every callback; a receiver for `ACTION_RESTRICT_BACKGROUND_CHANGED` and `PROXY_CHANGE_ACTION` reports too, as Data Saver and a global proxy change without a callback. Each report replaces the last one and wakes the monitor. Opening the source waits up to 250 ms for the first report, as on Linux.
@@ -108,7 +114,9 @@ From a report:
 - `interface()`: a VPN is `Other`, as a tunnel is on Linux and Windows; otherwise `TRANSPORT_WIFI` is Wi-Fi, `TRANSPORT_CELLULAR` cellular, `TRANSPORT_ETHERNET` Ethernet, any other transport `Other`.
 - `metering()`: `NOT_METERED` is unmetered, `TEMPORARILY_NOT_METERED` (API 30) temporarily unmetered, and neither metered, as `isActiveNetworkMetered` reads it.
 - `constraint()`: `UltraConstrained` where the network is bandwidth-constrained, as above, whatever Data Saver and the metering say; otherwise `Constrained` where Data Saver is on for the app and the network is metered; `Unknown` while the metering or the Data Saver status is unknown; `Unconstrained` otherwise.
-- `ipv4()` and `ipv6()`: `Available` where `LinkProperties` has a default route of that version, `Unavailable` where it has none.
+- `ipv4()` and `ipv6()`: `Available` where the routes of `LinkProperties` together reach every IPv4 address, or all of `2000::/3`, as one default route does and as `0.0.0.0/1` with `128.0.0.0/1` do. Otherwise `Unavailable`, except where the platform does not say:
+  - On a VPN, `Unknown`, unless the VPN has an unreachable default route of that version, which the system adds for one the VPN neither uses nor allows.
+  - `ipv4()` on a network that reaches IPv6 and has a NAT64 prefix, `Unknown`: 464XLAT may carry IPv4 over it. API 29 does not tell the prefix, so there it is `Unknown` on every network that reaches only IPv6.
 - `proxy()`: as "Proxy" below.
 
 Until the capabilities or the link properties arrive, the facts they give are `Unknown`; with no default network, both IP versions are `Unavailable` and the rest `Unknown`.
@@ -123,11 +131,15 @@ Data Saver is the Android form of the user asking apps to limit their traffic, w
 
 A bandwidth-constrained network is one that, in the platform's words, cannot support high-bandwidth transfers and whose use the system may block, which is what `UltraConstrained` means. The platform says so by leaving a capability out, so its absence can be read only where the release knows it: API 36 added the constant, and AOSP gives the capability to every network by default from API 35. Reading its absence everywhere (option 3) would report every network on API 29 to 34 as ultra-constrained. The transport alone (option 2) is wrong for a satellite network that is not constrained, but it is the only sign before API 36, unless an update of the connectivity module brought the capability, which then wins. A request for a network asks for the capability by default, so an app that has not opted in is not given such a network.
 
+Traffic that matches none of a VPN's routes goes to the network the VPN runs over, for a socket bound to the VPN too, and the callback describes only the VPN. A `/0` route or nothing (option 2) therefore called both versions unavailable behind a split-tunnel VPN while both worked (#136). Counting any route (option 3) would call IPv4 available behind a VPN that routes only a company's prefix, over a network that may have no IPv4. `2000::/3` is all of IPv6 that is given out for the internet, and VPNs route it in place of `::/0`. A VPN that routes everything but the private ranges, as a list of prefixes, is `Unknown`: the rest is still not in its routes. A probe (option 4) would find the kernel's answer, but only at the moment it runs: nothing tells the app when the routes under the VPN change. The network 464XLAT adds is a link stacked on the one the callback describes, and no public method lists it.
+
+Coverage gap: 464XLAT has not been seen on a device; it takes a phone on a carrier that uses it (#273). The Java that reads the routes has no automated test behind a VPN: its results there were checked by hand, as below (#274).
+
 Coverage gap: no network without the capability, nor a satellite one, has been seen on a device (#257).
 
 ### Validated by
 
-On the emulator: `platform::android::tests::no_default_network_routes_nothing_and_names_nothing`, `a_network_is_named_by_its_handle`, `facts_not_yet_reported_are_unknown`, `transports_map_to_interface_kinds`, `capabilities_map_to_metering`, `data_saver_constrains_metered_networks_only`, `a_satellite_or_bandwidth_constrained_network_is_ultra_constrained`, `default_routes_map_to_ip_availability`, `the_end_of_a_block_on_the_same_network_counts_as_a_resume`, `the_proxy_fact_follows_the_reported_settings`. Reports from a real callback, on the emulator: the `verify-android` CI job's `facts`, `metering`, `network-change` and `proxy` scenarios. On a phone: #55.
+On the emulator: `platform::android::tests::no_default_network_routes_nothing_and_names_nothing`, `a_network_is_named_by_its_handle`, `facts_not_yet_reported_are_unknown`, `transports_map_to_interface_kinds`, `capabilities_map_to_metering`, `data_saver_constrains_metered_networks_only`, `a_satellite_or_bandwidth_constrained_network_is_ultra_constrained`, `default_routes_map_to_ip_availability`, `a_version_a_vpn_routes_in_part_or_not_at_all_is_unknown`, `ipv4_is_unknown_where_464xlat_may_carry_it`, `the_end_of_a_block_on_the_same_network_counts_as_a_resume`, `the_proxy_fact_follows_the_reported_settings`. Reports from a real callback, on the emulator: the `verify-android` CI job's `facts`, `metering`, `network-change` and `proxy` scenarios. On a phone: #55.
 
 ## Per-network sockets
 
