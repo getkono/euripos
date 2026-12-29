@@ -447,3 +447,13 @@ Coverage gaps: the hosted macOS runner and the iOS simulator have one wired or v
 ### Validated by
 
 On the macOS job and the iOS simulator job: `platform::apple::path::tests::the_host_network_is_named_and_its_flags_known` (a satisfied path names a network, the same on a second reading, with IPv4 available and the interface's addresses read on macOS, and IPv4 not reported unavailable on the simulator); on fixtures, `a_satisfied_path_reports_its_interface_flags_and_ip_versions`, `a_satisfied_path_with_no_ip_version_leaves_both_unknown`, `ultra_constrained_is_reported_where_the_system_has_it`, `an_unsatisfied_path_names_no_network_and_no_flags`, `the_network_is_the_interface_and_its_gateways`, `an_ipv6_gateway_beside_an_ipv4_one_does_not_change_the_network`, `ipv6_gateways_name_the_network_where_there_is_no_ipv4_one`, `a_new_ipv4_address_behind_the_same_gateway_is_a_new_network`, `ipv6_beside_an_ipv4_address_does_not_change_the_network`, `ipv6_names_the_network_by_prefix_where_there_is_no_ipv4_address`, `an_interface_reports_its_own_addresses` (loopback), `only_a_missing_interface_has_no_addresses`, `socket_addresses_parse_by_family`. `crates/euripos/tests/network_facts.rs` reads known IPv4 availability through the public API on macOS, and on the iOS simulator that IPv4 is not reported unavailable. On the macOS job, `platform::apple::tests::pools::no_framework_call_needs_an_autorelease_pool` checks for objects autoreleased with no pool.
+
+On a physical iPhone or Mac, nothing has been run yet. #232 holds the command for each check below, and its result goes here with the OS version, the device and the revision its report names. CI's `verify-apple` job runs the same app on a hosted Mac and a simulator; it is not a device result.
+
+| Check | What has run without a device | iPhone | Mac |
+|---|---|---|---|
+| A request sent after a move from Wi-Fi to cellular succeeds without waiting for a timeout | A change of network in a Linux network namespace ("Connections across a network change", above) | Not run | Not run |
+| Metering and Low Data Mode are reported | The mapping, on fixtures | Not run | Not run |
+| A request succeeds after a return from the background, or from sleep | The app stopped with `SIGSTOP` for 8 s, which closes no socket; on a simulator, also another app in front for 8 s, with the client suspended and resumed by the app's events | Not run | Not run |
+| A Wi-Fi network's proxy and PAC script are followed | A proxy and a PAC script set on the hosted Mac's own network, which is not Wi-Fi | Not run | Not run |
+| A VPN with split DNS works | Nothing | Not run | Not run |
