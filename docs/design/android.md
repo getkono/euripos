@@ -83,6 +83,11 @@ For the constraint:
 1. Data Saver: `getRestrictBackgroundStatus()` `ENABLED` on a metered network is `Constrained`.
 2. `Unknown` always.
 
+For ultra-constrained:
+1. A network without `NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED` from API 36, and before it one with `TRANSPORT_SATELLITE` and without that capability.
+2. A network with `TRANSPORT_SATELLITE`.
+3. A network without the capability, on every release.
+
 ### Choice
 
 Option 1 in each. The callback keeps the default network's last `NetworkCapabilities`, `LinkProperties` and blocked status, forgets them when another network becomes the default or the network is lost, and reports after every callback; a receiver for `ACTION_RESTRICT_BACKGROUND_CHANGED` and `PROXY_CHANGE_ACTION` reports too, as Data Saver and a global proxy change without a callback. Each report replaces the last one and wakes the monitor. Opening the source waits up to 250 ms for the first report, as on Linux.
@@ -91,7 +96,7 @@ From a report:
 - `network()`: the handle, hashed; `None` with no default network.
 - `interface()`: a VPN is `Other`, as a tunnel is on Linux and Windows; otherwise `TRANSPORT_WIFI` is Wi-Fi, `TRANSPORT_CELLULAR` cellular, `TRANSPORT_ETHERNET` Ethernet, any other transport `Other`.
 - `metering()`: `NOT_METERED` is unmetered, `TEMPORARILY_NOT_METERED` (API 30) temporarily unmetered, and neither metered, as `isActiveNetworkMetered` reads it.
-- `constraint()`: `Constrained` where Data Saver is on for the app and the network is metered; `Unknown` while the metering or the Data Saver status is unknown; `Unconstrained` otherwise.
+- `constraint()`: `UltraConstrained` where the network is bandwidth-constrained, as above, whatever Data Saver and the metering say; otherwise `Constrained` where Data Saver is on for the app and the network is metered; `Unknown` while the metering or the Data Saver status is unknown; `Unconstrained` otherwise.
 - `ipv4()` and `ipv6()`: `Available` where `LinkProperties` has a default route of that version, `Unavailable` where it has none.
 - `proxy()`: as "Proxy" below.
 
@@ -105,9 +110,13 @@ The network handle names exactly one network for as long as it exists and a new 
 
 Data Saver is the Android form of the user asking apps to limit their traffic, which is what `Constrained` means on every platform, and it applies only to metered networks. Reporting `Unknown` (option 2) would discard a fact the platform states.
 
+A bandwidth-constrained network is one that, in the platform's words, cannot support high-bandwidth transfers and whose use the system may block, which is what `UltraConstrained` means. The platform says so by leaving a capability out, so its absence can be read only where the release knows it: API 36 added the constant, and AOSP gives the capability to every network by default from API 35. Reading its absence everywhere (option 3) would report every network on API 29 to 34 as ultra-constrained. The transport alone (option 2) is wrong for a satellite network that is not constrained, but it is the only sign before API 36, unless an update of the connectivity module brought the capability, which then wins. A request for a network asks for the capability by default, so an app that has not opted in is not given such a network.
+
+Coverage gap: no network without the capability, nor a satellite one, has been seen on a device (#257).
+
 ### Validated by
 
-On the emulator: `platform::android::tests::no_default_network_routes_nothing_and_names_nothing`, `a_network_is_named_by_its_handle`, `facts_not_yet_reported_are_unknown`, `transports_map_to_interface_kinds`, `capabilities_map_to_metering`, `data_saver_constrains_metered_networks_only`, `default_routes_map_to_ip_availability`, `the_end_of_a_block_on_the_same_network_counts_as_a_resume`, `the_proxy_fact_follows_the_reported_settings`. Reports from a device's real callback: #55.
+On the emulator: `platform::android::tests::no_default_network_routes_nothing_and_names_nothing`, `a_network_is_named_by_its_handle`, `facts_not_yet_reported_are_unknown`, `transports_map_to_interface_kinds`, `capabilities_map_to_metering`, `data_saver_constrains_metered_networks_only`, `a_satellite_or_bandwidth_constrained_network_is_ultra_constrained`, `default_routes_map_to_ip_availability`, `the_end_of_a_block_on_the_same_network_counts_as_a_resume`, `the_proxy_fact_follows_the_reported_settings`. Reports from a device's real callback: #55.
 
 ## Per-network sockets
 

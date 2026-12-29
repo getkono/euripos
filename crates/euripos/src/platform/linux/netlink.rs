@@ -9,6 +9,9 @@
 use std::io;
 use std::net::IpAddr;
 
+#[cfg(test)]
+use std::os::fd::FromRawFd as _;
+
 use netlink_sys::protocols::NETLINK_ROUTE;
 use netlink_sys::{AsyncSocket, AsyncSocketExt, Socket, SocketAddr, TokioSocket};
 
@@ -39,6 +42,7 @@ const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PREFSRC: u16 = 7;
 const RTA_TABLE: u16 = 15;
+const RTA_VIA: u16 = 18;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_WIRELESS: u16 = 11;
 
@@ -96,23 +100,34 @@ impl Kernel {
         })
     }
 
+    /// A request socket on which every request fails.
+    #[cfg(test)]
+    pub(super) fn broken() -> Self {
+        // SAFETY: the descriptor is open, and owned by nothing else.
+        let socket = unsafe { Socket::from_raw_fd(not_netlink()) };
+        Self {
+            socket,
+            sequence: 0,
+        }
+    }
+
     /// The route the kernel picks to `destination` now, as `ip route get`
     /// reports it, after policy rules. No packet is sent. `None` when the
-    /// destination is unreachable.
+    /// destination is unreachable, and an error when the kernel did not say.
     pub(super) fn route_to(&mut self, destination: IpAddr) -> io::Result<Option<Route>> {
         let reply = self.request(RTM_GETROUTE, &route_request(destination))?;
-        Ok(match reply {
-            Reply::Message(RTM_NEWROUTE, payload) => parse_route(&payload),
-            Reply::Message(..) | Reply::Error => None,
+        Ok(match answered(reply)? {
+            Some((RTM_NEWROUTE, payload)) => parse_route(&payload),
+            _ => None,
         })
     }
 
     /// The interface with index `index`, if it exists.
     pub(super) fn link(&mut self, index: u32) -> io::Result<Option<Link>> {
         let reply = self.request(RTM_GETLINK, &link_request(index))?;
-        Ok(match reply {
-            Reply::Message(RTM_NEWLINK, payload) => parse_link(&payload),
-            Reply::Message(..) | Reply::Error => None,
+        Ok(match answered(reply)? {
+            Some((RTM_NEWLINK, payload)) => parse_link(&payload),
+            _ => None,
         })
     }
 
@@ -132,7 +147,7 @@ impl Kernel {
                     continue;
                 }
                 if message.kind == NLMSG_ERROR {
-                    return Ok(Reply::Error);
+                    return Ok(Reply::Error(error_code(message.payload)));
                 }
                 return Ok(Reply::Message(message.kind, message.payload.to_vec()));
             }
@@ -144,9 +159,33 @@ impl Kernel {
 enum Reply {
     /// A message of this type, with its payload.
     Message(u16, Vec<u8>),
-    /// An error: for a route, the destination is unreachable; for a link,
-    /// there is no such link.
-    Error,
+    /// An error, with its `errno`.
+    Error(i32),
+}
+
+/// The message in `reply`, or `None` where the kernel answered that there is
+/// no such route or link.
+///
+/// It says so with more than one `errno`: `ENETUNREACH` where nothing routes
+/// there, the one an `unreachable`, `prohibit` or `blackhole` route names, and
+/// `EOPNOTSUPP` for an IP version it was built or started without. An `errno`
+/// that says it could not look is an error here.
+fn answered(reply: Reply) -> io::Result<Option<(u16, Vec<u8>)>> {
+    match reply {
+        Reply::Message(kind, payload) => Ok(Some((kind, payload))),
+        Reply::Error(code @ (libc::ENOMEM | libc::ENOBUFS | libc::EINTR)) => {
+            Err(io::Error::from_raw_os_error(code))
+        }
+        Reply::Error(_) => Ok(None),
+    }
+}
+
+/// The `errno` in the payload of an `NLMSG_ERROR` message, which holds it
+/// negated; 0 in one too short to hold it.
+fn error_code(payload: &[u8]) -> i32 {
+    payload
+        .first_chunk::<4>()
+        .map_or(0, |code| i32::from_ne_bytes(*code).saturating_neg())
 }
 
 /// A netlink socket subscribed to link, address, route and routing-rule
@@ -163,24 +202,44 @@ impl Signals {
         Ok(Self { socket })
     }
 
+    /// A subscription whose socket fails when it is read.
+    #[cfg(test)]
+    pub(super) fn broken() -> Self {
+        // SAFETY: the descriptor is open, non-blocking, and owned by nothing
+        // else.
+        let socket = unsafe { TokioSocket::from_raw_fd(not_netlink()) };
+        Self { socket }
+    }
+
     /// Resolves at the next change that may move the route to the internet.
     ///
     /// A lost notification (`ENOBUFS`, when changes arrive faster than they
     /// are read) is a signal too: what was lost is unknown. Cancel-safe.
-    pub(super) async fn next(&mut self) {
+    ///
+    /// # Errors
+    ///
+    /// The socket is broken: no change will be heard on it again.
+    pub(super) async fn next(&mut self) -> io::Result<()> {
         loop {
             match self.socket.recv_from_full().await {
                 Ok((datagram, from)) => {
                     if from.port_number() == 0 && is_signal(&datagram) {
-                        return;
+                        return Ok(());
                     }
                 }
-                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => return,
-                // The socket is broken; the facts stay as last read.
-                Err(_) => std::future::pending::<()>().await,
+                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => return Ok(()),
+                Err(error) => return Err(error),
             }
         }
     }
+}
+
+/// A TCP socket that is not connected: it is ready to read, and each read and
+/// each request on it fails.
+#[cfg(test)]
+fn not_netlink() -> std::os::fd::RawFd {
+    use std::os::fd::IntoRawFd as _;
+    tokio::net::TcpSocket::new_v4().unwrap().into_raw_fd()
 }
 
 /// Whether a notification may change the route to the internet or the link
@@ -265,6 +324,9 @@ fn parse_route(payload: &[u8]) -> Option<Route> {
         match kind {
             RTA_OIF => route.interface = u32::from_ne_bytes(*value.first_chunk::<4>()?),
             RTA_GATEWAY => route.gateway = address(value),
+            // `struct rtvia`: a next hop of another IP version than the
+            // route's, after that version in 2 bytes.
+            RTA_VIA => route.gateway = value.get(2..).and_then(address),
             RTA_PREFSRC => route.source = address(value),
             _ => {}
         }
@@ -395,9 +457,10 @@ mod tests {
 
     use super::{
         AF_INET, IFINFOMSG_LEN, IFLA_IFNAME, IFLA_WIRELESS, Kernel, Link, RTA_GATEWAY, RTA_OIF,
-        RTA_PREFSRC, RTA_TABLE, RTM_DELROUTE, RTM_DELRULE, RTM_F_CLONED, RTM_NEWADDR, RTM_NEWLINK,
-        RTM_NEWROUTE, RTM_NEWRULE, RTN_UNICAST, RULE_HEADER_LEN, Route, check, encode, is_signal,
-        messages, parse_link, parse_route, push_attribute, route_request,
+        RTA_PREFSRC, RTA_TABLE, RTA_VIA, RTM_DELROUTE, RTM_DELRULE, RTM_F_CLONED, RTM_NEWADDR,
+        RTM_NEWLINK, RTM_NEWROUTE, RTM_NEWRULE, RTN_UNICAST, RULE_HEADER_LEN, Reply, Route,
+        answered, check, encode, error_code, is_signal, messages, parse_link, parse_route,
+        push_attribute, route_request,
     };
     use crate::property::{bytes, config};
     use proptest::prelude::{any, prop_assert_eq, proptest};
@@ -540,6 +603,44 @@ mod tests {
                 source: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
             })
         );
+    }
+
+    #[test]
+    fn an_ipv6_next_hop_of_an_ipv4_route_is_its_gateway() {
+        let route = |router: &str| {
+            let router: Ipv6Addr = router.parse().unwrap();
+            let mut via = 10_u16.to_ne_bytes().to_vec();
+            via.extend_from_slice(&router.octets());
+            let mut body = rtmsg(AF_INET, 254, RTN_UNICAST, 0);
+            push_attribute(&mut body, RTA_OIF, &3_u32.to_ne_bytes());
+            push_attribute(&mut body, RTA_VIA, &via);
+            parse_route(&body).unwrap().gateway
+        };
+        assert_eq!(route("fe80::1"), Some("fe80::1".parse().unwrap()));
+        assert_ne!(route("fe80::1"), route("fe80::2"));
+    }
+
+    #[test]
+    fn an_error_is_no_route_only_where_the_kernel_looked() {
+        let reply = |code: i32| {
+            let message = encode(super::NLMSG_ERROR, 0, 0, &(-code).to_ne_bytes());
+            let payload = messages(&message).next().unwrap().payload.to_vec();
+            answered(Reply::Error(error_code(&payload)))
+        };
+        for code in [
+            libc::ENETUNREACH,
+            libc::EHOSTUNREACH,
+            libc::EACCES,
+            libc::EINVAL,
+            libc::EOPNOTSUPP,
+            libc::ENODEV,
+        ] {
+            assert_eq!(reply(code).unwrap(), None);
+        }
+        for code in [libc::ENOMEM, libc::ENOBUFS, libc::EINTR] {
+            assert_eq!(reply(code).unwrap_err().raw_os_error(), Some(code));
+        }
+        assert_eq!(error_code(&[1]), 0);
     }
 
     #[test]

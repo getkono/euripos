@@ -28,12 +28,46 @@ pub(super) struct Cost {
     events: Option<(IConnectionPoint, u32)>,
 }
 
+/// A `T` that is opened again once reading it fails.
+///
+/// The Network List Manager is a service of its own. Once it has restarted,
+/// every call on an object it handed out before fails, and no event comes
+/// from it.
+pub(super) struct Reopened<T> {
+    open: Box<dyn Fn() -> Result<T>>,
+    /// `None` where the last attempt to open it failed.
+    pub(super) held: Option<T>,
+}
+
+impl<T> Reopened<T> {
+    pub(super) fn new(open: impl Fn() -> Result<T> + 'static) -> Self {
+        Self {
+            held: open().ok(),
+            open: Box::new(open),
+        }
+    }
+
+    /// What `read` gives, over a new `T` where the one held fails or there is
+    /// none; `None` where that fails too, until it is asked again.
+    pub(super) fn read<R>(&mut self, read: impl Fn(&T) -> Result<R>) -> Option<R> {
+        if let Some(value) = self.held.as_ref().and_then(|held| read(held).ok()) {
+            return Some(value);
+        }
+        // The old one goes first: it ends its subscription as it is dropped.
+        self.held = None;
+        self.held = (self.open)().ok();
+        self.held.as_ref().and_then(|held| read(held).ok())
+    }
+}
+
 impl Cost {
     /// Open the cost manager on this thread, joining the multithreaded COM
-    /// apartment, and subscribe `notify` to its `CostChanged` event.
+    /// apartment, and subscribe `notify` to its `CostChanged` event. It may
+    /// be called again on the same thread.
     pub(super) fn open(notify: &Arc<Notify>) -> Result<Self> {
         // SAFETY: called on the monitor's own thread, which no other code
-        // initialises COM on; the apartment lasts as long as the thread.
+        // initialises COM on; the apartment lasts as long as the thread, and
+        // joining it again succeeds.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
         // SAFETY: COM is initialised on this thread.
         let manager: INetworkCostManager =
@@ -43,10 +77,9 @@ impl Cost {
     }
 
     /// The cost of the machine's connections now, as metering and
-    /// constraint; `Unknown` for both where it cannot be read.
-    pub(super) fn read(&self) -> (Metering, Constraint) {
-        self.cost()
-            .map_or((Metering::Unknown, Constraint::Unknown), classify)
+    /// constraint.
+    pub(super) fn read(&self) -> Result<(Metering, Constraint)> {
+        self.cost().map(classify)
     }
 
     /// The `NLM_CONNECTION_COST` bits of the machine's connections.
@@ -158,11 +191,15 @@ pub(super) fn unregistered(error: &windows::core::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::sync::Arc;
 
     use tokio::sync::Notify;
 
-    use super::{Cost, classify, unregistered};
+    use windows::Win32::Foundation::E_FAIL;
+
+    use super::{Cost, Reopened, classify, unregistered};
     use crate::{Constraint, Metering};
 
     const UNKNOWN: u32 = 0;
@@ -197,6 +234,51 @@ mod tests {
             constrained(Metering::Metered)
         );
         assert_eq!(classify(VARIABLE | ROAMING), constrained(Metering::Metered));
+    }
+
+    // The service restarts: what it handed out before fails from then on.
+    #[test]
+    fn a_manager_that_fails_is_opened_again() {
+        let (running, opened) = (Rc::new(Cell::new(Some(1))), Rc::new(Cell::new(0)));
+        let mut manager = {
+            let (running, opened) = (Rc::clone(&running), Rc::clone(&opened));
+            Reopened::new(move || {
+                opened.set(opened.get() + 1);
+                running.get().ok_or_else(|| E_FAIL.into())
+            })
+        };
+        let read = |held: &u32| {
+            if running.get() == Some(*held) {
+                Ok(*held)
+            } else {
+                Err(E_FAIL.into())
+            }
+        };
+        assert_eq!(manager.read(read), Some(1));
+        assert_eq!(manager.read(read), Some(1));
+        assert_eq!(opened.get(), 1);
+
+        running.set(Some(2));
+        assert_eq!(manager.read(read), Some(2));
+        assert_eq!(opened.get(), 2);
+
+        // Down when it is asked, and back the next time.
+        running.set(None);
+        assert_eq!(manager.read(read), None);
+        assert!(manager.held.is_none());
+        running.set(Some(3));
+        assert_eq!(manager.read(read), Some(3));
+    }
+
+    #[test]
+    fn the_host_cost_opens_twice_on_one_thread() {
+        let notify = Arc::new(Notify::new());
+        std::thread::spawn(move || {
+            let first = Cost::open(&notify);
+            assert_eq!(first.is_ok(), Cost::open(&notify).is_ok());
+        })
+        .join()
+        .unwrap();
     }
 
     // The host's own Network List Manager: the cost reads, whatever it is,
