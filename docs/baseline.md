@@ -250,7 +250,18 @@ Option 1 in each.
 
 A copy of a `HeaderMap` and a `Uri` is two allocations however many headers there are, because names and values share their bytes, and none for a request with no headers. In a loop on a shared virtual machine it took about 0.1 µs with 5 headers and 0.3 µs with 20. That is an order of magnitude, not a benchmark, and it is enough: the smallest exchange with a server costs many times that in system calls. Option 2 would spare it only for a client with both redirects and retries off.
 
-The proxy is part of what a pooled connection is keyed by, so a request has to know it before it can look for one. On Linux it is a few `getenv` calls and on Android a value the callback keeps. On Windows and Apple it is a system call on a blocking thread, and what that costs is not known: the hosted runners print it, and #256 records it and decides. Windows can say when the settings change; Apple's path monitor cannot, so a copy there could go stale.
+The proxy is part of what a pooled connection is keyed by, so a request has to know it before it can look for one. On Linux it is a few `getenv` calls and on Android a value the callback keeps. On Windows and Apple it is a system call on a blocking thread, whose time the CI jobs print:
+
+| CI job | Runner | Mean time a request waits for the settings |
+|---|---|---|
+| `test (aarch64-apple-darwin)` | `macos-15` | 23 to 95 µs |
+| `ios` (simulator) | `macos-15` | 102 to 368 µs |
+| `test (x86_64-pc-windows-msvc)` | `windows-2025` | 0.54 to 0.90 ms |
+| `test (aarch64-pc-windows-msvc)` | `windows-11-arm` | 0.91 to 1.24 ms |
+
+Each is the range of the means, each of 200 readings, that the [first](https://github.com/getkono/euripos/actions/runs/52404857049), [second](https://github.com/getkono/euripos/actions/runs/52421434889) and [third](https://github.com/getkono/euripos/actions/runs/52442146792) CI runs with the test printed: three means a run, and one a run on the simulator. The runners are shared, and one job's means differ up to fourfold, so these too are orders of magnitude. None is from a phone or a machine with a proxy.
+
+On Apple the settings are read each time. The path monitor does not say when they change, so a copy could go stale, and tens of microseconds on macOS leave little to win. On Windows a request pays between half a millisecond and just over one, on a pooled connection too, where reqwest pays nothing because it reads the settings once. That is worth trying to remove, and the registry watch can say when the user's settings change. It is still not evidence of a win, and a copy that drops a change made just before a request would break the constraint above, so the settings are read each time there as well until #267 has measured a copy that keeps it.
 
 ### Validated by
 
