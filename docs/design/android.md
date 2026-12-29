@@ -149,6 +149,8 @@ On the emulator: `platform::android::tests::no_default_network_routes_nothing_an
 | `10.200.0.0/16`, `2000::/4` and `3000::/4` | `Unknown` | `Available` |
 | `0.0.0.0/0` without `192.168.0.0/16`, on API 37.2 | `Available` | `Unavailable` |
 | `0.0.0.0/1` without `128.0.0.0/1`, on API 37.2 | `Unknown` | `Unavailable` |
+| `0.0.0.0/0` without `128.0.0.0/1`, on API 37.2 | `Available` | `Unavailable` |
+| `10.200.0.0/16`, with an IPv6 address and without `::/0` or without `0.0.0.0/0`, on API 37.2 | `Unknown` | `Unknown` |
 
 ## Per-network sockets
 
