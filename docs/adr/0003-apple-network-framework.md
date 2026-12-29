@@ -111,7 +111,11 @@ Option 4. A connection that enters `waiting` is held, and goes on, when its curr
 
 Every other `waiting` fails at once. The path is read again each time the state is entered, so a held connection that then waits for something else, such as a server that refuses, fails there and then.
 
-A held attempt lets the next pinned address be tried at once, as a failed one does, and may still connect; the first address to connect is used, and the others are cancelled. When the connect timeout ends an attempt that is still held, the error is `Timeout(Connect)` with Network.framework's error as its source.
+A held attempt lets the next pinned address be tried at once, as a failed one does, and may still connect; the first address to connect is used, and the others are cancelled.
+
+A held route gives way to the next one ([proxy.md](../design/proxy.md), "Platform proxy") exactly as one that cannot connect does: once every address of the proxy is held or has failed, the attempts are cancelled and the next route is tried, be it a proxy or `DIRECT`. The last route has none to give way to and stays held, so a request never goes around a proxy whose settings name nothing else.
+
+When the connect timeout ends an attempt that is still held, the error is `Timeout(Connect)` with Network.framework's error as its source.
 
 An app that connects to hosts on the local network needs `NSLocalNetworkUsageDescription` in its `Info.plist`; the README says so.
 
@@ -132,10 +136,12 @@ Option 2 pays the last three. Option 3 cannot work if the pending alert and bein
 
 The price is the second row: after a refusal, each request to a local address takes the connect timeout instead of failing at once, because a refusal and an unanswered alert look the same. A person can also take longer than the timeout to answer; that request fails, and the next one succeeds. The wait counts toward the total timeout.
 
+A route list is there for a proxy that cannot be reached, so waiting on the first entry would cost each new connection the whole connect timeout after a refusal, where it failed over at once before. The price of giving way is that a request sent while the alert for a proxy on the local network is open takes the next route, or fails if that cannot connect; once the user allows it, new connections use the proxy. Keeping the held proxy in the race with the next route would save that request, but needs two routes, each with its own pool entry, checked out at once.
+
 This table comes from Apple's documentation and the SDK's headers. **None of it has been observed**, save the refusal, which a test makes. In particular, that a VPN On Demand shows as a satisfiable path is an inference from the header.
 
 ### Validated by
 
-`platform::apple::connection::tests::only_a_wait_the_system_can_end_holds_a_connection` (the paths of the table) and `a_held_connection_goes_on_until_it_is_ready_or_waits_for_something_else` (the sequence of states, as Network.framework would report them), on the macOS and iOS simulator jobs; `a_refused_connection_fails_as_connect` there makes a real `waiting` that must fail. `pool::tests::a_held_pinned_address_gives_way_and_may_still_connect` and `a_connect_timeout_says_why_the_attempt_was_held` run on every platform.
+`platform::apple::connection::tests::only_a_wait_the_system_can_end_holds_a_connection` (the paths of the table) and `a_held_connection_goes_on_until_it_is_ready_or_waits_for_something_else` (the sequence of states, as Network.framework would report them), on the macOS and iOS simulator jobs; `a_refused_connection_fails_as_connect` there makes a real `waiting` that must fail. `pool::tests::a_held_pinned_address_gives_way_and_may_still_connect`, `a_held_route_gives_way_only_to_another_and_once_every_address_is_held` and `a_connect_timeout_says_why_an_attempt_is_still_held` run on every platform, with attempts that stand in for Network.framework's.
 
-Coverage gaps: no test shows the alert, a VPN On Demand or an offline device; #264 holds those checks, for an iPhone and a Mac.
+Coverage gaps: no test takes a held reason through Apple's `connect` to the pool, nor a held proxy through a route list to `DIRECT`; none shows the alert, a VPN On Demand or an offline device; #264 holds those checks, for an iPhone and a Mac.

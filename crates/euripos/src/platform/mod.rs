@@ -4,7 +4,7 @@
 //! the rest of the crate branches on the capabilities reported here.
 
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 #[cfg(not(any(
     target_os = "linux",
     target_os = "android",
@@ -391,51 +391,62 @@ pub(crate) struct Race<'a> {
     pub(crate) records: bool,
 }
 
-/// Why the system holds back connection attempts that it may still let go on:
-/// it asks the user to allow them, or brings up what carries them. Only
-/// Network.framework says so; elsewhere no attempt is held.
-#[derive(Debug, Default)]
-pub(crate) struct Held(Mutex<HeldState>);
-
-#[derive(Debug, Default)]
-struct HeldState {
-    /// The last reason given, unless the attempt it was given for went on.
-    reason: Option<io::Error>,
-    /// It was given since [`Held::is_new`] was asked last.
-    new: bool,
-}
+/// Why the system holds back one connection attempt that it may still let go
+/// on, if it does: it asks the user to allow it, or brings up what carries it.
+/// Only Network.framework says so; elsewhere no attempt is held.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Held(Arc<Mutex<Option<io::Error>>>);
 
 impl Held {
-    fn lock(&self) -> MutexGuard<'_, HeldState> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Records that an attempt is held for `reason`, or no longer.
+    /// Records that the attempt is held for `reason`, or no longer.
     #[cfg_attr(
         not(any(test, target_os = "macos", target_os = "ios")),
         expect(dead_code, reason = "only Network.framework holds an attempt")
     )]
     pub(crate) fn set(&self, reason: Option<io::Error>) {
-        let mut state = self.lock();
-        state.new = reason.is_some();
-        state.reason = reason;
+        *lock(&self.0) = reason;
     }
 
-    /// Whether an attempt was held since this was asked last.
-    pub(crate) fn is_new(&self) -> bool {
-        std::mem::take(&mut self.lock().new)
+    /// Whether the attempt is held now.
+    pub(crate) fn is_held(&self) -> bool {
+        lock(&self.0).is_some()
+    }
+}
+
+/// The attempts in progress to open one connection. One that is dropped, with
+/// its [`Held`], is no longer among them.
+#[derive(Debug, Default)]
+pub(crate) struct Attempts(Mutex<Vec<Weak<Mutex<Option<io::Error>>>>>);
+
+impl Attempts {
+    /// A new attempt, which is not held.
+    pub(crate) fn start(&self) -> Held {
+        let held = Held::default();
+        let mut attempts = lock(&self.0);
+        attempts.retain(|attempt| attempt.strong_count() > 0);
+        attempts.push(Arc::downgrade(&held.0));
+        held
     }
 
-    /// `error`, with why an attempt was still held as its cause where it is a
-    /// timeout.
-    pub(crate) fn explain(&self, error: crate::Error) -> crate::Error {
-        match (error.kind(), self.lock().reason.take()) {
-            (kind @ crate::ErrorKind::Timeout(_), Some(reason)) => {
-                crate::Error::with_source(kind, reason)
-            }
-            _ => error,
-        }
+    /// Why an attempt is held, taken from it, where one is.
+    pub(crate) fn take_reason(&self) -> Option<io::Error> {
+        let attempts = lock(&self.0);
+        attempts
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find_map(|attempt| lock(&attempt).take())
     }
+
+    /// Whether there are attempts, and every one is held.
+    pub(crate) fn all_held(&self) -> bool {
+        let attempts = lock(&self.0);
+        let mut live = attempts.iter().filter_map(Weak::upgrade).peekable();
+        live.peek().is_some() && live.all(|attempt| lock(&attempt).is_some())
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Open a TCP connection to `host` (a name or an IP address) on `port`.

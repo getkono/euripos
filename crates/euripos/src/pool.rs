@@ -39,7 +39,7 @@ use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, ready};
@@ -65,7 +65,7 @@ use tower_service::Service;
 
 use crate::estimator::{self, Estimator, Meter, Observed, Receiving};
 use crate::monitor::{NetworkMonitor, Resumes, Stay};
-use crate::platform::{ConnectionPath, Held, Race, Racing};
+use crate::platform::{Attempts, ConnectionPath, Held, Race, Racing};
 use crate::proxy::{Hop, Setting};
 use crate::timeout::{POOL_IDLE, Progress, Stall, Timeouts, deadline, until};
 use crate::tls::{Trust, negotiated_h2};
@@ -136,6 +136,9 @@ pub(crate) struct Dst {
     /// The stay a connection to it belongs to. `None` where the platform does
     /// not report the network, or the connection does not leave the host.
     stay: Option<Stay>,
+    /// Whether another route is left to try, for which an attempt the system
+    /// holds back gives this one up.
+    gives_way: bool,
 }
 
 impl Dst {
@@ -170,6 +173,7 @@ impl Dst {
             proxy: None,
             pinned: None,
             stay: None,
+            gives_way: false,
         })
     }
 
@@ -183,9 +187,11 @@ impl Dst {
         stay: Option<Stay>,
     ) -> Result<Vec<Self>, Error> {
         let routes = setting.routes(self.tls, &self.host, self.port).await?;
+        let count = routes.len();
         Ok(routes
             .into_iter()
-            .map(|proxy| {
+            .enumerate()
+            .map(|(index, proxy)| {
                 let pinned = pins.get(proxy.as_ref().map_or(&self.host, |proxy| &proxy.host));
                 let on_this_host = match &pinned {
                     Some(addresses) => addresses
@@ -199,6 +205,7 @@ impl Dst {
                     stay: stay.clone().filter(|_| proxy.is_some() || !on_this_host),
                     proxy,
                     pinned,
+                    gives_way: index + 1 < count,
                     ..self.clone()
                 }
             })
@@ -224,23 +231,23 @@ impl Dst {
     }
 
     /// Opens a connection to the first host of the route: the proxy, or else
-    /// the origin. `held` is told while the system holds the attempt back.
+    /// the origin. `attempts` has each attempt in progress.
     async fn connect(
         &self,
         race: Option<Race<'_>>,
-        held: &Held,
+        attempts: &Attempts,
     ) -> Result<platform::Stream, Error> {
         let (host, port, default_port) = match &self.proxy {
             Some(proxy) => (&proxy.host, proxy.port, 80),
             None => (&self.host, self.port, if self.tls { 443 } else { 80 }),
         };
         let Some(pinned) = &self.pinned else {
-            return platform::connect(host, port, race, held).await;
+            return platform::connect(host, port, race, &attempts.start()).await;
         };
         let delay = race.map(|_| PINNED_DELAY);
-        connect_to_first(pinned, delay, held, |address| {
+        connect_to_first(pinned, delay, attempts, |address, held| {
             let port = pinned_port(address, port, default_port);
-            async move { platform::connect(&literal(address), port, race, held).await }
+            async move { platform::connect(&literal(address), port, race, &held).await }
         })
         .await
     }
@@ -274,13 +281,13 @@ fn literal(address: SocketAddr) -> String {
 
 /// The connection `attempt` makes to the first of `addresses` it can, trying
 /// them in order: each once the one before has failed or, with a `delay`, has
-/// taken that long, or once the system holds it back, which `held` is told.
+/// taken that long, or once the system holds it back, which its [`Held`] says.
 /// Attempts still in progress then go on, and are dropped once one is made.
 async fn connect_to_first<T, F>(
     addresses: &[SocketAddr],
     delay: Option<Duration>,
-    held: &Held,
-    attempt: impl Fn(SocketAddr) -> F,
+    in_progress: &Attempts,
+    attempt: impl Fn(SocketAddr, Held) -> F,
 ) -> Result<T, Error>
 where
     F: Future<Output = Result<T, Error>>,
@@ -292,7 +299,8 @@ where
     loop {
         if let Some(&address) = untried.next() {
             started += 1;
-            attempts.push((started, Box::pin(attempt(address))));
+            let held = in_progress.start();
+            attempts.push((started, held.clone(), Box::pin(attempt(address, held))));
         } else if attempts.is_empty() {
             return Err(failure.unwrap_or_else(|| {
                 Error::with_source(ErrorKind::Connect, "the host is pinned to no address")
@@ -304,11 +312,12 @@ where
         loop {
             let finished = poll_fn(|cx| {
                 for index in 0..attempts.len() {
-                    if let Poll::Ready(result) = attempts[index].1.as_mut().poll(cx) {
+                    let (number, held, attempt) = &mut attempts[index];
+                    if let Poll::Ready(result) = attempt.as_mut().poll(cx) {
                         return Poll::Ready((attempts.remove(index).0, Some(result)));
                     }
                     // An earlier one leaves the latest its delay.
-                    if held.is_new() && attempts[index].0 == started {
+                    if untried.len() > 0 && *number == started && held.is_held() {
                         return Poll::Ready((started, None));
                     }
                 }
@@ -332,6 +341,45 @@ where
             }
         }
     }
+}
+
+/// The connection `connecting` makes. Where it `gives_way`, it fails once the
+/// system holds back every one of its `attempts`, as if they had failed.
+async fn unless_held<T>(
+    attempts: &Attempts,
+    gives_way: bool,
+    connecting: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    let mut connecting = pin!(connecting);
+    poll_fn(|cx| {
+        let connected = connecting.as_mut().poll(cx);
+        if connected.is_pending()
+            && gives_way
+            && attempts.all_held()
+            && let Some(reason) = attempts.take_reason()
+        {
+            return Poll::Ready(Err(Error::with_source(ErrorKind::Connect, reason)));
+        }
+        connected
+    })
+    .await
+}
+
+/// What `opening` gives by `deadline`, the end of the connect timeout. Where
+/// one of its `attempts` is still held then, the error has the reason as its
+/// source.
+async fn open_by<T>(
+    deadline: Instant,
+    attempts: &Attempts,
+    opening: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    // Outlives the timeout, and the attempts with it.
+    let mut opening = pin!(opening);
+    let opened = until(deadline, TimeoutKind::Connect, opening.as_mut()).await;
+    opened.map_err(|error| match (error.kind(), attempts.take_reason()) {
+        (kind @ ErrorKind::Timeout(_), Some(reason)) => Error::with_source(kind, reason),
+        _ => error,
+    })
 }
 
 /// Whether `host` names this host.
@@ -942,7 +990,8 @@ where
 /// Whether a route that failed to connect with `error` gives way to the
 /// next one, as a browser moves down a PAC script's list: the proxy or the
 /// origin could not be reached, the tunnel broke, or the connection did not
-/// complete within the connect timeout. A TLS failure, or a proxy refusing
+/// complete within the connect timeout, or the system holds it back
+/// ([`unless_held`]). A TLS failure, or a proxy refusing
 /// the credentials, would fail the same way on the next route, and is
 /// reported. So is a proxy's answer refusing the tunnel ([`Refused`]): it is
 /// the proxy's decision, as its refusal of a forwarded `http` request is,
@@ -1467,9 +1516,10 @@ impl Service<Dst> for Connector {
                 racing,
                 records: dst.reads_https_records(),
             });
-            let held = Held::default();
-            let (tcp, path) = until(deadline(timeouts.connect), TimeoutKind::Connect, async {
-                let tcp = dst.connect(race, &held).await?;
+            let attempts = Attempts::default();
+            let opening = Box::pin(async {
+                let connecting = dst.connect(race, &attempts);
+                let tcp = unless_held(&attempts, dst.gives_way, connecting).await?;
                 let path = path(&tcp);
                 let tcp = Observed::new(tcp, meter.clone(), platform::round_trip_time);
                 let raw = match &dst.proxy {
@@ -1477,9 +1527,8 @@ impl Service<Dst> for Connector {
                     _ => Raw::Tcp(tcp),
                 };
                 Ok((raw, path))
-            })
-            .await
-            .map_err(|error| held.explain(error))?;
+            });
+            let (tcp, path) = open_by(deadline(timeouts.connect), &attempts, opening).await?;
             let watched = || Watched {
                 meter,
                 path: path.map(ConnectionPath::in_use),
@@ -2345,11 +2394,11 @@ fn host_header(authority: &Authority, scheme: Option<&Scheme>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoxError, Dst, Form, GRACE, Held, Hop, Http1Io, Http1Sender, Http2Sender, Io, Lease,
-        Observed, Origin, Origins, PINNED_DELAY, POOL_IDLE, Pins, Pool, Progress, Refused, Resumes,
-        Sent, Setting, Stay, StayFn, TokioExecutor, TokioIo, Unused, Wait, absolute_form,
-        connect_to_first, fails_over, http1, http2, literal, origin_form, pinned_port, platform,
-        shared, unsent,
+        Attempts, BoxError, Dst, Form, GRACE, Held, Hop, Http1Io, Http1Sender, Http2Sender, Io,
+        Lease, Observed, Origin, Origins, PINNED_DELAY, POOL_IDLE, Pins, Pool, Progress, Refused,
+        Resumes, Sent, Setting, Stay, StayFn, TokioExecutor, TokioIo, Unused, Wait, absolute_form,
+        connect_to_first, fails_over, http1, http2, literal, open_by, origin_form, pinned_port,
+        platform, shared, unless_held, unsent,
     };
     use crate::NetworkFacts;
     use crate::monitor::Reading;
@@ -2507,6 +2556,7 @@ mod tests {
                 proxy: None,
                 pinned: None,
                 stay: None,
+                gives_way: false,
             }
         );
         let dst = Dst::from_uri(&Uri::from_static("http://[::1]:8080/")).expect("origin");
@@ -2519,6 +2569,7 @@ mod tests {
                 proxy: None,
                 pinned: None,
                 stay: None,
+                gives_way: false,
             }
         );
     }
@@ -2671,20 +2722,21 @@ mod tests {
             .collect();
         let start = tokio::time::Instant::now();
         let started = std::cell::RefCell::new(Vec::new());
-        let connected = connect_to_first(&addresses, delay, &Held::default(), |address| {
-            started.borrow_mut().push(start.elapsed().as_millis());
-            let index = usize::from(address.port());
-            let (takes, connects) = outcomes[index];
-            async move {
-                tokio::time::sleep(Duration::from_millis(takes)).await;
-                if connects {
-                    Ok(index)
-                } else {
-                    Err(Error::with_source(ErrorKind::Connect, "refused"))
+        let connected =
+            connect_to_first(&addresses, delay, &Attempts::default(), |address, _held| {
+                started.borrow_mut().push(start.elapsed().as_millis());
+                let index = usize::from(address.port());
+                let (takes, connects) = outcomes[index];
+                async move {
+                    tokio::time::sleep(Duration::from_millis(takes)).await;
+                    if connects {
+                        Ok(index)
+                    } else {
+                        Err(Error::with_source(ErrorKind::Connect, "refused"))
+                    }
                 }
-            }
-        })
-        .await;
+            })
+            .await;
         (
             connected.map_err(|error| error.kind()),
             started.into_inner(),
@@ -2743,11 +2795,11 @@ mod tests {
         // connects before that, or fails.
         for (last_connects, delay) in [(true, None), (false, None), (true, Some(PINNED_DELAY))] {
             let addresses = [1, 2].map(|port| ([192, 0, 2, 1], port).into());
-            let held = Held::default();
+            let attempts = Attempts::default();
             let dropped = std::cell::Cell::new(false);
             let start = tokio::time::Instant::now();
-            let connected = connect_to_first(&addresses, delay, &held, |address| {
-                let (held, dropped) = (&held, &dropped);
+            let connected = connect_to_first(&addresses, delay, &attempts, |address, held| {
+                let dropped = &dropped;
                 async move {
                     if address.port() == 2 {
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2781,29 +2833,106 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_connect_timeout_says_why_the_attempt_was_held() {
+    /// The source of the connect timeout that ends `opening`.
+    async fn timeout_source<T: std::fmt::Debug>(
+        attempts: &Attempts,
+        opening: impl Future<Output = Result<T, Error>>,
+    ) -> Option<std::io::ErrorKind> {
         use std::error::Error as _;
-        let timed_out = || Error::new(ErrorKind::Timeout(TimeoutKind::Connect));
-        let reason = || Some(std::io::ErrorKind::NetworkDown.into());
-        let held = Held::default();
-        assert!(held.explain(timed_out()).source().is_none());
-        held.set(reason());
-        let error = held.explain(timed_out());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let error = open_by(deadline, attempts, opening)
+            .await
+            .expect_err("times out");
         assert_eq!(error.kind(), ErrorKind::Timeout(TimeoutKind::Connect));
-        let source = error.source().expect("the reason").to_string();
-        assert_eq!(
-            source,
-            std::io::Error::from(std::io::ErrorKind::NetworkDown).to_string()
-        );
-        // An attempt that went on was not held when the time ran out.
-        held.set(reason());
-        held.set(None);
-        assert!(held.explain(timed_out()).source().is_none());
-        // Another failure keeps its own cause.
-        held.set(reason());
-        let refused = held.explain(Error::with_source(ErrorKind::Connect, "refused"));
-        assert_eq!(refused.source().expect("a cause").to_string(), "refused");
+        let source = error.source()?.downcast_ref::<std::io::Error>();
+        Some(source.expect("the system's error").kind())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_timeout_says_why_an_attempt_is_still_held() {
+        use std::io::ErrorKind::{NetworkDown, NetworkUnreachable};
+        let addresses = [1, 2].map(|port| ([192, 0, 2, 1], port).into());
+
+        // The first is held, the second goes on after it was: the reason is
+        // the first's.
+        let attempts = Attempts::default();
+        let opening = connect_to_first(&addresses, None, &attempts, |address, held| async move {
+            if address.port() == 1 {
+                held.set(Some(NetworkDown.into()));
+            } else {
+                held.set(Some(NetworkUnreachable.into()));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                held.set(None);
+            }
+            std::future::pending::<Result<(), Error>>().await
+        });
+        assert_eq!(timeout_source(&attempts, opening).await, Some(NetworkDown));
+
+        // The second connects, so what times out afterwards, as a tunnel
+        // does, is not for the first.
+        let attempts = Attempts::default();
+        let opening = async {
+            let connecting = |address: std::net::SocketAddr, held: Held| async move {
+                if address.port() == 1 {
+                    held.set(Some(NetworkDown.into()));
+                    std::future::pending::<()>().await;
+                }
+                Ok(address.port())
+            };
+            let connected = connect_to_first(&addresses, None, &attempts, connecting).await?;
+            assert_eq!(connected, 2);
+            std::future::pending::<Result<(), Error>>().await
+        };
+        assert_eq!(timeout_source(&attempts, opening).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_failure_while_an_attempt_is_held_keeps_its_own_cause() {
+        use std::error::Error as _;
+        let attempts = Attempts::default();
+        let held = attempts.start();
+        held.set(Some(std::io::ErrorKind::NetworkDown.into()));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let refused = async { Err::<(), _>(Error::with_source(ErrorKind::Connect, "refused")) };
+        let error = open_by(deadline, &attempts, refused)
+            .await
+            .expect_err("refused");
+        assert_eq!(error.source().expect("a cause").to_string(), "refused");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_route_gives_way_only_to_another_and_once_every_address_is_held() {
+        // Whether another route is left, whether the second address connects,
+        // and what comes of the route: the address connected to, if any.
+        for (gives_way, second_connects, expected) in [
+            (true, false, None),
+            (true, true, Some(2)),
+            (false, false, Some(1)),
+        ] {
+            let addresses = [1, 2].map(|port| ([192, 0, 2, 1], port).into());
+            let attempts = Attempts::default();
+            let connecting =
+                connect_to_first(&addresses, None, &attempts, |address, held| async move {
+                    if address.port() == 2 && second_connects {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        return Ok(2);
+                    }
+                    held.set(Some(std::io::ErrorKind::NetworkDown.into()));
+                    if address.port() == 2 {
+                        return std::future::pending().await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Ok(1)
+                });
+            match unless_held(&attempts, gives_way, connecting).await {
+                Ok(port) => assert_eq!(Some(port), expected),
+                Err(error) => {
+                    assert_eq!(expected, None);
+                    assert_eq!(error.kind(), ErrorKind::Connect);
+                    assert!(fails_over(&error));
+                }
+            }
+        }
     }
 
     /// Answers every connection with one `200 OK` whose body is `body`,
@@ -2867,6 +2996,7 @@ mod tests {
                 }),
                 pinned: None,
                 stay: None,
+                gives_way: false,
             })
             .collect()
     }
@@ -4087,6 +4217,7 @@ mod tests {
                 }),
                 pinned: None,
                 stay: None,
+                gives_way: false,
             })
             .collect();
         let request = Request::get("https://example.com/")
