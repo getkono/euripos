@@ -44,7 +44,7 @@ The `vibe-check` job adds what no task covers. [vibe-check.toml](vibe-check.toml
 
 `apple:floor TARGET` builds the minimal client for an Apple target triple, such as `aarch64-apple-ios`, and fails when the binary names another OS version than the floor `mise.toml` sets, or when the Xcode project or `scripts/verify-apple` names other floors ([docs/scope.md](docs/scope.md) states them). It needs a Mac with Xcode and `rustup target add` for that target; CI's `ios` and `verify-apple` jobs run it.
 
-`verify:ios` and `verify:macos` need a Mac with Xcode 16 or later, `jq`, and `rustup target add` for `aarch64-apple-ios` or, with `--simulator`, `aarch64-apple-ios-sim`; `scripts/verify-apple --help` lists the options. Both are meant to run over SSH too, `verify:macos` while the same user is logged in at the Mac; neither has yet (#139). An iPhone needs:
+`verify:ios` and `verify:macos` need a Mac with Xcode 16 or later, `jq`, and `rustup target add` for `aarch64-apple-ios` or, with `--simulator`, `aarch64-apple-ios-sim`; `scripts/verify-apple --help` lists the options. Both are meant to run over SSH too, `verify:macos` while the same user is logged in at the Mac; neither has yet (#232). An iPhone needs:
 
 - Developer Mode on, and the iPhone paired with the Mac (Xcode does both on first connection).
 - `EURIPOS_APPLE_TEAM`, the identifier of the team that signs the app, in the environment or in an uncommitted `mise.local.toml`, and that team's account in Xcode's settings.
