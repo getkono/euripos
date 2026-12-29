@@ -120,8 +120,9 @@ fn without_root(host: &str) -> &str {
     host.strip_suffix('.').unwrap_or(host)
 }
 
-/// An origin, the proxy it is reached through and the stay on a network it is
-/// reached in: the pool key, and what the connector connects to.
+/// An origin, the proxy it is reached through, the stay on a network it is
+/// reached in and whether another route is left: the pool key, and what the
+/// connector connects to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Dst {
     tls: bool,
