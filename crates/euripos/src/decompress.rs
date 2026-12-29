@@ -687,6 +687,48 @@ mod tests {
         assert!(Decoder::for_coding("X-GZIP").is_some());
     }
 
+    /// RFC 1952 §2.2: a gzip stream is one member after another, as `cat a.gz
+    /// b.gz` makes it, and the members decode to one body.
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn gzip_decodes_member_after_member_and_rejects_a_truncated_one() {
+        let member = include_bytes!("../tests/parity/fixtures/hello.gz");
+        let encoded = [&member[..], member, member].concat();
+        for step in [1, 7, member.len(), encoded.len()] {
+            let decoded = decode_in_steps("gzip", &encoded, step).expect("decodes");
+            assert_eq!(decoded, plain().repeat(3).into_bytes(), "{step}");
+        }
+        // Cut inside the last member's trailer, then inside its header.
+        for cut in [3, member.len() - 5] {
+            let truncated = &encoded[..encoded.len() - cut];
+            assert!(decode_in_steps("gzip", truncated, 7).is_err(), "{cut}");
+        }
+    }
+
+    /// What follows the end of the encoded stream and starts no other is
+    /// not dropped in silence: the body is not what its coding says.
+    #[cfg(any(feature = "gzip", feature = "brotli", feature = "zstd"))]
+    #[test]
+    fn data_after_the_end_of_a_coding_is_refused() {
+        let fixtures: [(&str, &[u8]); 3] = [
+            ("gzip", include_bytes!("../tests/parity/fixtures/hello.gz")),
+            ("br", include_bytes!("../tests/parity/fixtures/hello.br")),
+            ("zstd", include_bytes!("../tests/parity/fixtures/hello.zst")),
+        ];
+        for (coding, encoded) in fixtures {
+            if Decoder::for_coding(coding).is_none() {
+                continue;
+            }
+            for trailing in [&b"trailing data"[..], b"x", b"\0"] {
+                let encoded = [encoded, trailing].concat();
+                for step in [1, 7, encoded.len()] {
+                    let decoded = decode_in_steps(coding, &encoded, step);
+                    assert!(decoded.is_err(), "{coding}: {trailing:?} by {step}");
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "brotli")]
     #[test]
     fn brotli_decodes_in_any_pieces_and_rejects_truncation() {
