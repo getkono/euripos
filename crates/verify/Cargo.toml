@@ -8,6 +8,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+default-run = "verify"
 
 # An app links the library as a shared object (Android) or an archive (iOS and
 # macOS); the runner and the tests link it as Rust.

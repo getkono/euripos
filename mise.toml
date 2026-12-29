@@ -13,6 +13,8 @@ cargo-deny = "0.20.2"
 cargo-binstall = "1.23.0"
 # javac for `android:dex`; the exact build, since the dex is committed.
 java = "temurin-21.0.12+8.0.LTS"
+# Builds apps/android for `verify:android`.
+gradle = "9.9.4"
 
 [settings]
 # Install cargo tools from prebuilt binaries where one exists.
@@ -308,6 +310,11 @@ fi
 # The runner failed because of that check, not before it ran.
 jq -e '[.checks[] | select(.outcome == "failed") | .name] == ["closed-while-idle"] and .outcome == "failed"' "$out"
 '''
+
+# Arguments after the task name go to the driver; `--help` lists them.
+[tasks."verify:android"]
+description = "Build the verification app, run it on the device adb sees and collect its reports (docs/design/verify.md)"
+run = "apps/android/drive"
 
 # Arguments after the task name go to the script; `scripts/verify-apple --help`
 # lists them, while `--help` after the task name is mise's own.

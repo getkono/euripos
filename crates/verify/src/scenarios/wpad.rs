@@ -183,6 +183,7 @@ mod tests {
             ..Settings::default()
         };
         let context = Context {
+            hand_over: None,
             settings: &settings,
             announce: Some(&announce),
         };

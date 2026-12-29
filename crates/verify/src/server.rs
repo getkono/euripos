@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rustls::ServerConfig;
-use rustls::pki_types::PrivatePkcs8KeyDer;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -66,8 +66,6 @@ struct Events {
     script_fetched: AtomicBool,
     /// A connection was closed or reset on purpose.
     ended: Notify,
-    /// A client refused the certificate with a TLS alert.
-    refused: Notify,
 }
 
 impl Drop for FaultServer {
@@ -108,26 +106,30 @@ impl FaultServer {
     pub(crate) async fn start_untrusted() -> io::Result<Self> {
         let issued = rcgen::generate_simple_self_signed([Ipv4Addr::LOCALHOST.to_string()])
             .map_err(io::Error::other)?;
+        Self::start_tls(issued.cert.der().clone(), &issued.signing_key).await
+    }
+
+    /// Starts a server over TLS with this certificate.
+    pub(crate) async fn start_tls(
+        certificate: CertificateDer<'static>,
+        key: &rcgen::KeyPair,
+    ) -> io::Result<Self> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?
             .with_no_client_auth()
             .with_single_cert(
-                vec![issued.cert.der().clone()],
-                PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der()).into(),
+                vec![certificate],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
             )
             .map_err(io::Error::other)?;
         let acceptor = TlsAcceptor::from(Arc::new(config));
         Self::accept(0, move |address, number, tcp, events| {
             let acceptor = acceptor.clone();
             async move {
-                match acceptor.accept(tcp).await {
-                    Ok(mut tls) => {
-                        let _ = serve(&mut tls, address, number, None, &events).await;
-                    }
-                    Err(error) if is_alert(&error) => events.refused.notify_one(),
-                    Err(_) => {}
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let _ = serve(&mut tls, address, number, None, &events).await;
                 }
             }
         })
@@ -204,21 +206,6 @@ impl FaultServer {
             .await
             .is_ok()
     }
-
-    /// Waits until a client has refused the certificate; `false` when none
-    /// does within `bound`.
-    pub(crate) async fn refused(&self, bound: Duration) -> bool {
-        tokio::time::timeout(bound, self.events.refused.notified())
-            .await
-            .is_ok()
-    }
-}
-
-fn is_alert(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .and_then(|error| error.downcast_ref::<rustls::Error>())
-        .is_some_and(|error| matches!(error, rustls::Error::AlertReceived(_)))
 }
 
 /// A request's target and `Proxy-Authorization`; `None` once the client has

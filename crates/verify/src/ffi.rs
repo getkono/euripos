@@ -46,6 +46,7 @@ pub unsafe extern "C" fn euripos_verify_run(
         &scenario,
         &settings,
         announce.as_ref().map(|announce| announce as &dyn Fn(&str)),
+        None,
     );
     // JSON escapes a NUL, so none is left to refuse.
     CString::new(report).unwrap_or_default().into_raw()
@@ -110,6 +111,6 @@ mod tests {
         assert_eq!(report["scenario"], "suspend-resume");
         assert_eq!(report["device"], "a phone");
         assert_eq!(report["outcome"], "failed");
-        assert_eq!(told.len(), 1);
+        assert!(told[0].to_bytes().starts_with(b"Suspend"), "{told:?}");
     }
 }

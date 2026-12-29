@@ -1,4 +1,8 @@
 /target
+# The Android app of the verification suite.
+/apps/android/.gradle/
+/apps/android/.kotlin/
+/apps/android/build/
 # What `mise run fuzz` builds, copies and finds; the seeds are committed.
 /crates/euripos/fuzz/target/
 /crates/euripos/fuzz/corpus/

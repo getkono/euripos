@@ -38,6 +38,15 @@ What the embedding app provides:
 - `ndk_context::initialize_android_context(vm, context)` before the first request, `network_facts` or `watch_network_facts` call, with the process's `JavaVM` and a global reference to its `Context`. Apps built on `android-activity` already have it.
 - `android.permission.INTERNET` and `android.permission.ACCESS_NETWORK_STATE` in its manifest. Without the second the monitor does not start and the facts are `Unknown`; a later Data Saver or proxy broadcast can also crash the app, from its first request on (#135).
 - rustls-platform-verifier's Kotlin component in its Gradle build, as [that crate's Android section](https://github.com/rustls/rustls-platform-verifier#android) describes. Without it, certificate verification fails as `ErrorKind::Tls`.
+- A keep rule for that component, where R8 shrinks the app, as a release build usually does. euripos calls it over JNI, which R8 does not see, and the component's package carries no rule of its own. Without the rule R8 removes it, and every `https` request of the release build fails as `ErrorKind::Tls` while a debug build works:
+
+  ```text
+  -keep, includedescriptorclasses class org.rustls.platformverifier.** { *; }
+  ```
+
+  euripos's own Java needs no rule: it is in the library, where R8 does not look, and calls only the platform.
+
+`apps/android` is an app that does all of this.
 
 ### Rationale
 
@@ -51,7 +60,9 @@ The rustls-platform-verifier component remains the app's: it is that crate's Kot
 
 ### Validated by
 
-`platform::android::tests::without_an_android_context_nothing_is_observed_or_verified` on the emulator, where the test binaries run outside any app; the `android` CI job's dex check. The JNI path itself runs only inside an app: #55.
+`platform::android::tests::without_an_android_context_nothing_is_observed_or_verified` on the emulator, where the test binaries run outside any app; the `android` CI job's dex check. Inside an app, as a debug build and minified by R8 with the keep rule above, on API 29 and the newest level: the `verify-android` CI job ([verify.md](verify.md), "Android app"), whose `late-context` scenario covers the app that initialises `ndk-context` too late. Without the keep rule its `trusted-certificate` check fails, seen by hand on API 29.
+
+An app without `ACCESS_NETWORK_STATE` does not get `Unknown` facts yet: a broadcast crashes it (#135). `mise run verify:android --restricted` shows it.
 
 ## Android monitor
 
@@ -116,7 +127,7 @@ Coverage gap: no network without the capability, nor a satellite one, has been s
 
 ### Validated by
 
-On the emulator: `platform::android::tests::no_default_network_routes_nothing_and_names_nothing`, `a_network_is_named_by_its_handle`, `facts_not_yet_reported_are_unknown`, `transports_map_to_interface_kinds`, `capabilities_map_to_metering`, `data_saver_constrains_metered_networks_only`, `a_satellite_or_bandwidth_constrained_network_is_ultra_constrained`, `default_routes_map_to_ip_availability`, `the_end_of_a_block_on_the_same_network_counts_as_a_resume`, `the_proxy_fact_follows_the_reported_settings`. Reports from a device's real callback: #55.
+On the emulator: `platform::android::tests::no_default_network_routes_nothing_and_names_nothing`, `a_network_is_named_by_its_handle`, `facts_not_yet_reported_are_unknown`, `transports_map_to_interface_kinds`, `capabilities_map_to_metering`, `data_saver_constrains_metered_networks_only`, `a_satellite_or_bandwidth_constrained_network_is_ultra_constrained`, `default_routes_map_to_ip_availability`, `the_end_of_a_block_on_the_same_network_counts_as_a_resume`, `the_proxy_fact_follows_the_reported_settings`. Reports from a real callback, on the emulator: the `verify-android` CI job's `facts`, `metering`, `network-change` and `proxy` scenarios. On a phone: #55.
 
 ## Per-network sockets
 
@@ -179,7 +190,7 @@ Option 1 in each. `proxy()` is `Automatic` with a PAC URL, `Manual` with a fixed
 
 ### Validated by
 
-On the emulator: `platform::android::proxy::tests::settings_map_to_the_configuration_they_describe`, `a_fixed_proxy_carries_every_host_but_its_exclusions`, `a_pac_script_sends_every_host_to_the_local_pac_proxy_once_it_listens`, `an_ipv6_proxy_is_bracketed_and_no_port_is_direct`, `patterns_match_whole_hosts_with_stars_anywhere`. A network configured with a proxy or a PAC URL: #55.
+On the emulator: `platform::android::proxy::tests::settings_map_to_the_configuration_they_describe`, `a_fixed_proxy_carries_every_host_but_its_exclusions`, `a_pac_script_sends_every_host_to_the_local_pac_proxy_once_it_listens`, `an_ipv6_proxy_is_bracketed_and_no_port_is_direct`, `patterns_match_whole_hosts_with_stars_anywhere`. A global proxy, by address and by PAC script, set and removed while an app runs: the `verify-android` CI job's `configured-proxy` and `pac-script`. A proxy set on one Wi-Fi network: #55.
 
 ## Platform verifier
 
@@ -212,7 +223,7 @@ The platform still goes first, so without a `Context` or the Kotlin component ev
 
 ### Validated by
 
-`platform::android::tests::without_an_android_context_nothing_is_observed_or_verified` and `tls::tests::an_unavailable_platform_verifier_fails_as_tls`. `platform::tests::an_extra_root_is_asked_only_where_the_platform_knows_no_issuer` and `an_extra_root_vouches_only_for_its_own_certificates_and_names` cover the added roots behind a stand-in for the platform's verifier, on every platform, and `an_extra_root_completes_a_handshake_only_with_its_own_key` covers the handshake through it over TLS 1.2 and 1.3. Verification against Android's own trust store runs only inside an app: #133, and #166 for added roots and what the trust manager's refusals do to them.
+`platform::android::tests::without_an_android_context_nothing_is_observed_or_verified` and `tls::tests::an_unavailable_platform_verifier_fails_as_tls`. `platform::tests::an_extra_root_is_asked_only_where_the_platform_knows_no_issuer` and `an_extra_root_vouches_only_for_its_own_certificates_and_names` cover the added roots behind a stand-in for the platform's verifier, on every platform, and `an_extra_root_completes_a_handshake_only_with_its_own_key` covers the handshake through it over TLS 1.2 and 1.3. Verification against Android's own trust store: the `verify-android` CI job's `trusted-certificate`, whose authority is one the user added to the device, and `untrusted-certificate`. Still open: #166, for added roots and what the trust manager's refusals do to them.
 
 ## Resume after Doze
 
@@ -271,11 +282,11 @@ Closing the idle connections costs a handshake for each origin used again, where
 
 A request without a connection is not left alone, as it is at a `suspend` unless it is racing: there nothing says that traffic was stopped, and here the platform does. The packets of its attempt were dropped, and TCP sends the next one after a wait that doubles each time, so a new attempt is sooner. A connection another request was making may date from before the block. Nothing was sent, so starting over repeats nothing.
 
-Coverage gaps: neither the failure nor the fix has been seen on a device or an emulator; the tests stand in for the monitor (#183, #55). A resume is published at least 50 ms after the block ends, once the signals settle, and a request sent in that time can still be given a connection from before the block.
+Coverage gaps: the failure has not been seen on a device or an emulator, and that the client closes its idle connections when Doze ends is not observed there; the tests stand in for the monitor (#183, #55). A resume is published at least 50 ms after the block ends, once the signals settle, and a request sent in that time can still be given a connection from before the block.
 
 ### Validated by
 
-`monitor::tests::the_end_of_a_block_on_the_same_network_is_a_resume`, `the_end_of_a_block_is_published_without_confirmation`, `a_block_ended_within_one_settle_window_is_a_resume` and `a_block_and_its_end_folded_into_one_change_are_a_resume`; `platform::android::tests::the_end_of_a_block_on_the_same_network_counts_as_a_resume`. Real Doze: #55.
+`monitor::tests::the_end_of_a_block_on_the_same_network_is_a_resume`, `the_end_of_a_block_is_published_without_confirmation`, `a_block_ended_within_one_settle_window_is_a_resume` and `a_block_and_its_end_folded_into_one_change_are_a_resume`; `platform::android::tests::the_end_of_a_block_on_the_same_network_counts_as_a_resume`. The `verify-android` CI job's `request-after-doze` forces Doze on the emulator, sees the app's traffic blocked, and sends a request on a connection from before it. That the monitor publishes `Resumed` then is not observed: the event is internal until #91 gives callers a way to see changes. Doze and App Standby on a phone: #55.
 
 The pool, on every platform: `monitor::tests::only_the_end_of_a_block_is_a_resume_to_the_pool`, and with a stand-in for the monitor `pool::tests::a_connection_idle_through_a_block_is_not_used_after_it`, `an_idle_connection_closes_when_a_block_ends`, `an_http1_connection_in_use_when_a_block_ends_is_not_reused`, `an_h2_connection_in_use_when_a_block_ends_keeps_its_request_and_takes_no_more`, `a_request_still_connecting_when_a_block_ends_starts_over` and `a_connection_handed_out_as_a_block_ends_is_not_reused`, which ends 200 blocks while a request takes the idle connection.
 

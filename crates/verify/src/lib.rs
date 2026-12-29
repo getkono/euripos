@@ -10,12 +10,14 @@ mod device;
 mod ffi;
 #[cfg(target_os = "android")]
 mod jni;
+mod origin;
 mod report;
 mod scenarios;
 mod server;
 mod settings;
 
 pub use ffi::{euripos_verify_free, euripos_verify_run};
+pub use origin::serve_origin;
 pub use report::{CheckReport, Outcome, Report};
 pub use settings::Settings;
 
@@ -48,17 +50,37 @@ pub fn scenario_names() -> Vec<&'static str> {
 /// failed report that says why.
 #[must_use]
 pub fn run(scenario: &str, settings: &Settings, announce: Option<&dyn Fn(&str)>) -> Report {
+    run_with(scenario, settings, announce, None)
+}
+
+/// [`run`], for an Android app that has yet to give euripos its `Context`.
+fn run_with(
+    scenario: &str,
+    settings: &Settings,
+    announce: Option<&dyn Fn(&str)>,
+    hand_over: Option<&dyn Fn() -> Result<(), String>>,
+) -> Report {
     let mut report = Report::new(scenario, settings);
-    if let Err(error) = run_checks(scenario, settings, announce, &mut report) {
+    let context = Context {
+        settings,
+        announce,
+        hand_over,
+    };
+    if let Err(error) = run_checks(scenario, &context, &mut report) {
         report.reject(error);
     }
     report
 }
 
-/// [`run`], with the settings as a JSON object and the report as JSON.
-fn run_json(scenario: &str, settings: &str, announce: Option<&dyn Fn(&str)>) -> String {
+/// [`run_with`], with the settings as a JSON object and the report as JSON.
+fn run_json(
+    scenario: &str,
+    settings: &str,
+    announce: Option<&dyn Fn(&str)>,
+    hand_over: Option<&dyn Fn() -> Result<(), String>>,
+) -> String {
     let report = match serde_json::from_str(settings) {
-        Ok(settings) => run(scenario, &settings, announce),
+        Ok(settings) => run_with(scenario, &settings, announce, hand_over),
         Err(error) => {
             let mut report = Report::new(scenario, &Settings::default());
             report.reject(format!("invalid settings: {error}"));
@@ -68,12 +90,8 @@ fn run_json(scenario: &str, settings: &str, announce: Option<&dyn Fn(&str)>) -> 
     report.to_json()
 }
 
-fn run_checks(
-    scenario: &str,
-    settings: &Settings,
-    announce: Option<&dyn Fn(&str)>,
-    report: &mut Report,
-) -> Result<(), String> {
+fn run_checks(scenario: &str, context: &Context<'_>, report: &mut Report) -> Result<(), String> {
+    let settings = context.settings;
     let checks: Vec<_> = scenarios::CHECKS
         .iter()
         .filter(|check| scenario == ALL || check.scenario == scenario)
@@ -95,10 +113,9 @@ fn run_checks(
         .enable_all()
         .build()
         .map_err(|error| format!("no runtime: {error}"))?;
-    let context = Context { settings, announce };
     runtime.block_on(async {
         for check in checks {
-            report.push(check.run(&context).await);
+            report.push(check.run(context).await);
         }
     });
     Ok(())
@@ -186,7 +203,7 @@ mod tests {
                 "recordless_host",
             ),
         ] {
-            let report = run_json(scenario, settings, None);
+            let report = run_json(scenario, settings, None, None);
             let report: serde_json::Value = serde_json::from_str(&report).expect("a report");
             assert_eq!(report["outcome"], "failed", "{report}");
             let error = report["error"].as_str().expect("an error");
@@ -222,7 +239,7 @@ mod tests {
         let report = run("suspend-resume", &settings, Some(&announce));
         assert_eq!(report.outcome, Outcome::Failed, "{}", report.to_json());
         let told = told.into_inner();
-        assert_eq!(told.len(), 1);
+        assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].contains("Suspend"), "{told:?}");
     }
 

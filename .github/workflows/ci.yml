@@ -305,5 +305,54 @@ jobs:
           emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
           script: mise run test:android x86_64-linux-android
 
+  # The device verification suite in the app, on the API floor and the newest
+  # stable level: as a debug build, then minified as a release is. The driver
+  # does over adb what the suite asks of a person. The reports are kept.
+  verify-android:
+    name: verify-android (${{ matrix.api }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # The first is EURIPOS_ANDROID_API in mise.toml; the second moves with
+        # each stable release. A string: 37.0 would lose its zero.
+        api: ["29", "37.2"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@f5be966e4a917d54244728e6a5fdcd1d93a35e6c # v5.2.6
+        with:
+          install_args: cargo-binstall cargo:cargo-ndk java gradle
+      - run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;$EURIPOS_ANDROID_PLATFORM" "build-tools;$EURIPOS_ANDROID_BUILD_TOOLS" > /dev/null
+      - run: rustup toolchain install
+      - run: rustup target add x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: ${{ matrix.api }}
+          arch: x86_64
+          target: default
+          ram-size: 3072M
+          disable-animations: true
+          # `swangle` is the renderer the suite has passed on outside CI too.
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swangle
+          script: |
+            mise run verify:android --out verify-android/debug
+            mise run verify:android --release --out verify-android/release
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-android-${{ matrix.api }}
+          path: verify-android/
+
 # The stripped size of the minimal client per target, and its budget, are the
 # size-budget workflow.

@@ -33,12 +33,15 @@ The `vibe-check` job adds what no task covers. [vibe-check.toml](vibe-check.toml
 | `mise run commits:check [base]` | Conventional Commits on the branch since `base` |
 | `mise run netlab [options]` | Compares two revisions, `v0.1.0` and `HEAD` by default, over emulated paths on a quiet Linux machine, and writes the results file an `evidence-gated` issue cites ([docs/design/netlab.md](docs/design/netlab.md), "Running a batch") |
 | `mise run verify [scenario] [options]` | The device verification suite on this Linux or Windows machine ([docs/design/verify.md](docs/design/verify.md)) |
+| `mise run verify:android [scenario] [options]` | The same suite in the app of `apps/android`, on the phone or emulator adb sees; the driver does over adb what the suite asks of a person |
 | `mise run verify:ios [scenario] [options]` | The same suite in the app of `apps/apple`, on the connected iPhone, or with `--simulator` on a simulator |
 | `mise run verify:macos [scenario] [options]` | The same app on this Mac |
 | `mise run verify:selftest` | Proves that a broken check fails the verification report |
 | `mise run netlab:smoke` | A short netlab batch on any Linux machine, to test the harness; its result is not citable |
 
 `test:ios-sim` and `test:android` run the test binaries on a simulator or an emulator; CI uses them, and they work locally with Xcode or with an Android NDK and a device on adb.
+
+`verify:android` needs `ANDROID_HOME` with the platform and build-tools that `mise.toml` pins and `platform-tools`, an NDK, and `rustup target add` for the device's ABI (`aarch64-linux-android` for a phone). Its options are in `apps/android/drive --help`.
 
 `test:system-proxy` runs the test of a proxy and bypass list configured on the machine (`crates/euripos/tests/system_proxy.rs`). It changes the system's proxy settings and puts them back, so the test is ignored by default, which keeps it out of `mise run test`, and it refuses to run anywhere but on a GitHub-hosted macOS or Windows runner. CI's macOS and Windows `test` jobs run it.
 
