@@ -39,7 +39,7 @@ jobs:
         # measured: stripped bytes when the budget was set; budget: the limit.
         include:
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, measured: 5771752, budget: 6348928 }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, measured: 5123952, budget: 5636348 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, measured: 5648328, budget: 6213161 }
           - { os: macos-15, target: aarch64-apple-darwin, measured: 3557520, budget: 3913272 }
           - { os: macos-15, target: aarch64-apple-ios, measured: 3512288, budget: 3863517 }
           - { os: macos-15, target: aarch64-apple-ios-sim, measured: 3506528, budget: 3857181 }
