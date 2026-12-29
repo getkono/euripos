@@ -319,7 +319,13 @@ run() {
   # Quoted for the device's shell.
   device am start -W -n "$application/$app.MainActivity" \
     --es scenario "'$2'" --es settings "'${3//\'/}'" >/dev/null
-  pid="$(device pidof "$application")" || {
+  # `-W` may have waited for the launcher, which the old app's end brings up,
+  # and the new process may be yet to come.
+  for ((tries = 0; tries < 50; tries++)); do
+    if pid="$(device pidof "$application")"; then break; fi
+    sleep 0.2
+  done
+  [ -n "$pid" ] || {
     ended "$4"
     return
   }
