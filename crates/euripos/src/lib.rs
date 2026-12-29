@@ -6,7 +6,8 @@
 //! rustls with the platform verifier, and four finite timeouts, with no
 //! adaptive behaviour. On top of it sit the features an application expects
 //! of a reqwest-level client, none of them adaptive: redirects
-//! ([`ClientBuilder::max_redirects`]), a cookie store
+//! ([`ClientBuilder::max_redirects`]), the URL and address a response is from
+//! ([`ResponseInfo`]), a cookie store
 //! ([`ClientBuilder::cookie_store`]), streaming bodies ([`Body::wrap`],
 //! [`Body::chunk`]), JSON ([`Body::from_json`], [`Body::json`]),
 //! URL-encoded forms ([`Body::from_form`]), `multipart/form-data` ([`Form`]),
@@ -67,7 +68,7 @@ mod tls;
 mod urlencoded;
 
 pub use body::Body;
-pub use client::{Client, ClientBuilder};
+pub use client::{Client, ClientBuilder, ResponseInfo};
 pub use error::{Error, ErrorKind, TimeoutKind};
 pub use estimator::NetworkQuality;
 pub use facts::{

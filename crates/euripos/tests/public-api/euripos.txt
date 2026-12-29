@@ -488,3 +488,24 @@ impl core::marker::Unpin for euripos::Proxy
 impl core::marker::UnsafeUnpin for euripos::Proxy
 impl core::panic::unwind_safe::RefUnwindSafe for euripos::Proxy
 impl core::panic::unwind_safe::UnwindSafe for euripos::Proxy
+pub struct euripos::ResponseInfo
+impl euripos::ResponseInfo
+pub fn euripos::ResponseInfo::remote_addr(&self) -> core::option::Option<core::net::socket_addr::SocketAddr>
+pub fn euripos::ResponseInfo::uri(&self) -> &http::uri::Uri
+impl core::clone::Clone for euripos::ResponseInfo
+pub fn euripos::ResponseInfo::clone(&self) -> Self
+impl core::cmp::Eq for euripos::ResponseInfo
+impl core::cmp::PartialEq for euripos::ResponseInfo
+pub fn euripos::ResponseInfo::eq(&self, &Self) -> bool
+impl core::fmt::Debug for euripos::ResponseInfo
+pub fn euripos::ResponseInfo::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for euripos::ResponseInfo
+pub fn euripos::ResponseInfo::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for euripos::ResponseInfo
+impl !core::marker::Freeze for euripos::ResponseInfo
+impl core::marker::Send for euripos::ResponseInfo
+impl core::marker::Sync for euripos::ResponseInfo
+impl core::marker::Unpin for euripos::ResponseInfo
+impl core::marker::UnsafeUnpin for euripos::ResponseInfo
+impl core::panic::unwind_safe::RefUnwindSafe for euripos::ResponseInfo
+impl core::panic::unwind_safe::UnwindSafe for euripos::ResponseInfo
