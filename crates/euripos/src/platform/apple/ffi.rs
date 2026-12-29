@@ -44,6 +44,7 @@ pub(crate) type ConfigureProtocol = Block<dyn Fn(nw_protocol_options_t)>;
 
 /// `nw_connection_state_t`.
 pub(crate) const NW_CONNECTION_STATE_WAITING: u32 = 1;
+pub(crate) const NW_CONNECTION_STATE_PREPARING: u32 = 2;
 pub(crate) const NW_CONNECTION_STATE_READY: u32 = 3;
 pub(crate) const NW_CONNECTION_STATE_FAILED: u32 = 4;
 pub(crate) const NW_CONNECTION_STATE_CANCELLED: u32 = 5;
@@ -54,6 +55,10 @@ pub(crate) const NW_ERROR_DOMAIN_DNS: u32 = 2;
 
 /// `nw_path_status_t`.
 pub(crate) const NW_PATH_STATUS_SATISFIED: u32 = 1;
+pub(crate) const NW_PATH_STATUS_SATISFIABLE: u32 = 3;
+
+/// `nw_path_unsatisfied_reason_t`.
+pub(crate) const NW_PATH_UNSATISFIED_REASON_LOCAL_NETWORK_DENIED: u32 = 3;
 
 /// `nw_interface_type_t`.
 pub(crate) const NW_INTERFACE_TYPE_WIFI: u32 = 1;
@@ -65,6 +70,7 @@ pub(crate) const NW_ENDPOINT_TYPE_ADDRESS: u32 = 1;
 
 #[link(name = "Network", kind = "framework")]
 unsafe extern "C" {
+    pub(crate) fn nw_retain(object: nw_object_t) -> nw_object_t;
     pub(crate) fn nw_release(object: nw_object_t);
 
     pub(crate) fn nw_endpoint_create_host(
@@ -156,6 +162,7 @@ unsafe extern "C" {
 
     pub(crate) fn nw_path_copy_effective_remote_endpoint(path: nw_path_t) -> nw_endpoint_t;
     pub(crate) fn nw_path_get_status(path: nw_path_t) -> u32;
+    pub(crate) fn nw_path_get_unsatisfied_reason(path: nw_path_t) -> u32;
     pub(crate) fn nw_path_is_expensive(path: nw_path_t) -> bool;
     pub(crate) fn nw_path_is_constrained(path: nw_path_t) -> bool;
     pub(crate) fn nw_path_has_ipv4(path: nw_path_t) -> bool;

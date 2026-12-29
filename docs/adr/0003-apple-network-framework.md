@@ -36,7 +36,7 @@ For TLS:
 
 Bindings option 2 and TLS option 2.
 
-`crates/euripos/src/platform/apple/ffi.rs` declares the Network.framework and libdispatch functions the platform calls, and `connection.rs` wraps an `nw_connection` as a `Stream` the connector hands to TLS and hyper. `platform::connect(host, port)` creates an endpoint by name (`nw_endpoint_create_host`), so Network.framework resolves the host, races its addresses and brings up VPN On Demand, with TCP's default options and TLS disabled. The connection is ready when Network.framework says so; one that enters `waiting` or `failed` first fails as `ErrorKind::Connect` with Network.framework's error, its POSIX code kept as the `io::Error`'s OS error. The client does not wait for connectivity: the connect timeout bounds the attempt, and dropping it cancels the connection. TLS then runs in `crate::tls` over the stream, under the TLS timeout, exactly as over a socket.
+`crates/euripos/src/platform/apple/ffi.rs` declares the Network.framework and libdispatch functions the platform calls, and `connection.rs` wraps an `nw_connection` as a `Stream` the connector hands to TLS and hyper. `platform::connect(host, port)` creates an endpoint by name (`nw_endpoint_create_host`), so Network.framework resolves the host, races its addresses and brings up VPN On Demand, with TCP's default options and TLS disabled. The connection is ready when Network.framework says so; one that enters `failed` first, or `waiting` for a reason other than the two "Connections that wait" names, fails as `ErrorKind::Connect` with Network.framework's error, its POSIX code kept as the `io::Error`'s OS error. The client does not otherwise wait for connectivity: the connect timeout bounds the attempt, and dropping it cancels the connection. TLS then runs in `crate::tls` over the stream, under the TLS timeout, exactly as over a socket.
 
 The stream keeps one receive outstanding, up to 64 KiB, while a read waits. Its completion keeps the dispatch data it was given, and the reading task copies from it straight into the reader's buffer; every receive of a connection uses one completion block. A write copies all its pieces into one dispatch data object and hands that to `nw_connection_send`; once 256 KiB are handed over and not yet reported sent, a write waits. A flush is ready at once, as a socket's is: Network.framework already has every byte written and sends it unasked. A send that failed fails the next write, flush or shutdown. A shutdown waits for every send to complete, then sends the end of the stream (`NW_CONNECTION_FINAL_MESSAGE_CONTEXT`). A peer that closes its side reads as the end of the stream. Dropping the stream cancels the connection. Every connection and the path monitor deliver their callbacks on one serial dispatch queue; a callback only records what it was given and wakes a task.
 
@@ -78,3 +78,70 @@ On the macOS job (`aarch64-apple-darwin`) and the iOS simulator job (`mise run t
 The comparison of flush, writes and reads: job `test (aarch64-apple-darwin)` of CI run 51978393903, at commit 3ff788f of pull request #168, which holds the measurement code; it was removed afterwards.
 
 Coverage gaps: loopback has almost no round-trip time, so the comparison shows the cost per byte and per frame, not a real network's throughput, and no physical Mac has repeated it (#169). The hosted runners have one wired network and no VPN, so VPN On Demand, a Wi-Fi to cellular handover and Multipath TCP are not exercised; the netlab device-lab result (#10) measures the handover.
+
+## Connections that wait
+
+### Problem
+
+Network.framework puts a connection it cannot make now in the `waiting` state, and tries again by itself when the path changes. The client failed the request at the first `waiting` (#138). Two of those waits end by themselves a moment later:
+
+- **The local network alert.** The first connection to an address on the local network makes the system ask the user. "It may deny the operation immediately, before the user has responded to the alert", and once the user allows it "the system automatically retries the connection" (TN3179, "Understanding local network privacy").
+- **A VPN On Demand**, which the connection itself brings up.
+
+### Constraints
+
+- A refused connection arrives as `waiting` too, with `ECONNREFUSED`, and so does being offline. Both fail promptly today, and must.
+- The connect timeout (10 seconds by default) bounds every attempt, and `ErrorKind::Timeout(TimeoutKind::Connect)` is what it reports.
+- A host pinned to several addresses is tried one address at a time, or a delay apart ([parity.md](../design/parity.md)). One that waits for the user must not keep the others from being tried.
+- No API says whether the user has been asked or has refused (TN3179, "Check for local network access"), and no hosted runner can show the alert: the simulator has no local network privacy, and macOS exempts command-line tools run from a terminal.
+
+### Alternatives
+
+1. Fail at every `waiting`, as before.
+2. Stay in every `waiting` until the connect timeout.
+3. Tell the waits apart by the error the state carries.
+4. Tell them apart by the connection's path.
+
+### Choice
+
+Option 4. A connection that enters `waiting` is held, and goes on, when its current path
+
+- has the unsatisfied reason `nw_path_unsatisfied_reason_local_network_denied`, or
+- has the status `nw_path_status_satisfiable`.
+
+Every other `waiting` fails at once. The path is read again each time the state is entered, so a held connection that then waits for something else, such as a server that refuses, fails there and then.
+
+A held attempt lets the next pinned address be tried at once, as a failed one does, and may still connect; the first address to connect is used, and the others are cancelled.
+
+A held route gives way to the next one ([proxy.md](../design/proxy.md), "Platform proxy") exactly as one that cannot connect does: once every address of the proxy is held or has failed, the attempts are cancelled and the next route is tried, be it a proxy or `DIRECT`. The last route has none to give way to and stays held, so a request never goes around a proxy whose settings name nothing else.
+
+When the connect timeout ends an attempt that is still held, the error is `Timeout(Connect)` with Network.framework's error as its source.
+
+An app that connects to hosts on the local network needs `NSLocalNetworkUsageDescription` in its `Info.plist`; the README says so.
+
+### Rationale
+
+What each wait costs, and what the client does with it:
+
+| Wait | Path | Error, where known | Staying would | Client |
+| --- | --- | --- | --- | --- |
+| Local network not allowed yet | Unsatisfied, `local_network_denied` | Not documented; developers report `ENETDOWN` | Succeed when the user allows it | Stays |
+| Local network refused | The same | The same | Take the whole connect timeout | Stays |
+| Satisfiable path | Satisfiable | Not documented | Succeed once the VPN is up | Stays |
+| Server refuses | Satisfied | `ECONNREFUSED` | Turn a refusal into a timeout | Fails |
+| Offline, or cellular or Wi-Fi turned off for the app | Unsatisfied | `ENETDOWN` or a DNS error | Hold every request of an offline app for 10 seconds | Fails |
+| A required VPN is not active | Unsatisfied, `vpn_inactive` | Not documented | Help only where something else starts the VPN | Fails |
+
+Option 2 pays the last three. Option 3 cannot work if the pending alert and being offline both give `ENETDOWN`, and TN3179 does not say which error the alert gives. It does give the path's reason as the way to tell, in the state handler, which is where the client reads it. The SDK header defines a satisfiable path as one that "does not currently have a usable route, but a connection attempt will trigger network attachment"; an unsatisfied one makes no such promise, so `vpn_inactive` alone does not hold a connection.
+
+The price is the second row: after a refusal, each request to a local address takes the connect timeout instead of failing at once, because a refusal and an unanswered alert look the same. A person can also take longer than the timeout to answer; that request fails, and the next one succeeds. The wait counts toward the total timeout.
+
+A route list is there for a proxy that cannot be reached, so waiting on the first entry would cost each new connection the whole connect timeout after a refusal, where it failed over at once before. The price of giving way is that a request sent while the alert for a proxy on the local network is open takes the next route, or fails if that cannot connect; once the user allows it, new connections use the proxy. Keeping the held proxy in the race with the next route would save that request, but needs two routes, each with its own pool entry, checked out at once.
+
+This table comes from Apple's documentation and the SDK's headers. **None of it has been observed**, save the refusal, which a test makes. In particular, that a VPN On Demand shows as a satisfiable path is an inference from the header.
+
+### Validated by
+
+`platform::apple::connection::tests::only_a_wait_the_system_can_end_holds_a_connection` (the paths of the table) and `a_held_connection_goes_on_until_it_is_ready_or_waits_for_something_else` (the sequence of states, as Network.framework would report them), on the macOS and iOS simulator jobs; `a_refused_connection_fails_as_connect` there makes a real `waiting` that must fail. `pool::tests::a_held_pinned_address_gives_way_and_may_still_connect`, `a_held_route_gives_way_only_to_another_and_once_every_address_is_held` and `a_connect_timeout_says_why_an_attempt_is_still_held` run on every platform, with attempts that stand in for Network.framework's.
+
+Coverage gaps: no test takes a held reason through Apple's `connect` to the pool, nor a held proxy through a route list to `DIRECT`; none shows the alert, a VPN On Demand or an offline device; #264 holds those checks, for an iPhone and a Mac.

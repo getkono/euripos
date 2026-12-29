@@ -20,7 +20,7 @@ use tokio::sync::watch;
 
 use super::path::endpoint_address;
 use super::{NwError, Owned, ffi, queue};
-use crate::platform::{ConnectionPath, PathState, RoundTrip};
+use crate::platform::{ConnectionPath, Held, PathState, RoundTrip};
 use crate::{Error, ErrorKind};
 
 /// The most one receive asks for.
@@ -34,15 +34,25 @@ const SEND_WINDOW: usize = 256 * 1024;
 /// Connect to `host` (a name or an IP address) on `port`, and wait until the
 /// connection is ready.
 ///
-/// A connection Network.framework cannot make now (it would wait for a
-/// better network, or failed) fails as [`ErrorKind::Connect`] with the
-/// reason it gave. Dropping the future cancels the connection.
-pub(crate) async fn connect(host: &str, port: u16) -> Result<Stream, Error> {
+/// A connection Network.framework cannot make now fails as
+/// [`ErrorKind::Connect`] with the reason it gave, except one that waits for
+/// what [`is_held`] names: that one goes on, and `held` is told the reason.
+/// Dropping the future cancels the connection.
+pub(crate) async fn connect(host: &str, port: u16, held: &Held) -> Result<Stream, Error> {
     let mut stream =
         Stream::open(host, port).map_err(|error| Error::with_source(ErrorKind::Connect, error))?;
-    poll_fn(|cx| stream.poll_ready(cx))
-        .await
-        .map_err(|error| Error::with_source(ErrorKind::Connect, error))?;
+    let mut told = None;
+    poll_fn(|cx| {
+        let ready = stream.poll_ready(cx);
+        let reason = stream.shared.lock().held;
+        if reason != told {
+            told = reason;
+            held.set(reason.map(NwError::to_io));
+        }
+        ready
+    })
+    .await
+    .map_err(|error| Error::with_source(ErrorKind::Connect, error))?;
     stream.transfers.report = stream.new_report();
     Ok(stream)
 }
@@ -187,7 +197,9 @@ struct Shared {
 struct State {
     /// `Some` once the connection is ready, or failed before it was.
     ready: Option<Result<(), NwError>>,
-    /// Woken when `ready` is set.
+    /// Why the connection waits, while it is held ([`is_held`]).
+    held: Option<NwError>,
+    /// Woken when `ready` or `held` is set.
     ready_waker: Option<Waker>,
 
     /// What the last receive brought, until a read takes it.
@@ -269,10 +281,21 @@ impl Stream {
         let shared = Arc::new(Shared::default());
         let handler = {
             let shared = shared.clone();
+            // SAFETY: the connection is live; the reference taken is the
+            // handler's, which gives it up at the connection's last state, so
+            // that the two do not keep each other.
+            let connection = Mutex::new(Owned::new(unsafe { ffi::nw_retain(connection.0) }));
             RcBlock::new(move |state: u32, error: ffi::nw_error_t| {
                 // SAFETY: the error is null or live for the call.
                 let error = unsafe { NwError::from_raw(error) };
-                on_state(&shared, state, error);
+                let mut own = connection.lock().unwrap_or_else(PoisonError::into_inner);
+                let held = state == ffi::NW_CONNECTION_STATE_WAITING
+                    && own.as_ref().is_some_and(waits_to_be_let);
+                let last = own.take_if(|_| state == ffi::NW_CONNECTION_STATE_CANCELLED);
+                drop(own);
+                on_state(&shared, state, error, held);
+                // After the lock, which goes with the connection.
+                drop(last);
             })
         };
         let on_viability = {
@@ -408,15 +431,53 @@ impl Stream {
     }
 }
 
-/// Record a state the connection entered.
-fn on_state(shared: &Shared, state: u32, error: Option<NwError>) {
+/// Whether a connection that waits is only held: the system is about to make
+/// its path usable, or asks the user to. `status` and `reason` are its path's.
+///
+/// - The user has not allowed the local network, and may be looking at the
+///   system's question. A refusal reads the same (Apple TN3179).
+/// - The path is satisfiable: the attempt itself brings it up, as it does a
+///   VPN On Demand.
+///
+/// Every other wait, as for a server that refuses or for any network at all,
+/// may last for good (docs/adr/0003-apple-network-framework.md, "Connections
+/// that wait").
+fn is_held(status: u32, reason: u32) -> bool {
+    status == ffi::NW_PATH_STATUS_SATISFIABLE
+        || status != ffi::NW_PATH_STATUS_SATISFIED
+            && reason == ffi::NW_PATH_UNSATISFIED_REASON_LOCAL_NETWORK_DENIED
+}
+
+/// Whether `connection`, which waits, [`is_held`].
+fn waits_to_be_let(connection: &Owned) -> bool {
+    // SAFETY: the connection is live, and the copied path is owned here and
+    // live for both calls.
+    unsafe {
+        Owned::new(ffi::nw_connection_copy_current_path(connection.0)).is_some_and(|path| {
+            is_held(
+                ffi::nw_path_get_status(path.0),
+                ffi::nw_path_get_unsatisfied_reason(path.0),
+            )
+        })
+    }
+}
+
+/// Record a state the connection entered; `held` when it waits and
+/// [`is_held`].
+fn on_state(shared: &Shared, state: u32, error: Option<NwError>, held: bool) {
     let mut guard = shared.lock();
+    guard.held = None;
     match state {
         ffi::NW_CONNECTION_STATE_READY => {
             guard.ready.get_or_insert(Ok(()));
         }
-        // Waiting means Network.framework would retry once the network
-        // changes; a request fails now instead, and the caller retries.
+        // Network.framework tries again by itself once the path changes.
+        ffi::NW_CONNECTION_STATE_WAITING if held => {
+            guard.held = Some(error.unwrap_or(NwError::posix(libc::ENETDOWN)));
+        }
+        ffi::NW_CONNECTION_STATE_PREPARING => {}
+        // It would here too, but nothing says that the path will change; a
+        // request fails now instead, and the caller retries.
         ffi::NW_CONNECTION_STATE_WAITING
         | ffi::NW_CONNECTION_STATE_FAILED
         | ffi::NW_CONNECTION_STATE_CANCELLED => {
@@ -733,8 +794,8 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        ConnectionPath, SEND_WINDOW, Shared, Stream, Transfer, Transfers, connect, connection_path,
-        ffi, on_better_path, on_state, on_viability, round_trip_time,
+        ConnectionPath, Held, NwError, SEND_WINDOW, Shared, Stream, Transfer, Transfers, connect,
+        connection_path, ffi, is_held, on_better_path, on_state, on_viability, round_trip_time,
     };
     use crate::ErrorKind;
 
@@ -745,7 +806,7 @@ mod tests {
     async fn connected() -> (Stream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let stream = tokio::time::timeout(BOUND, connect("127.0.0.1", port))
+        let stream = tokio::time::timeout(BOUND, connect("127.0.0.1", port, &Held::default()))
             .await
             .unwrap()
             .unwrap();
@@ -983,7 +1044,7 @@ mod tests {
     #[ignore = "needs a real network, and a person who compares it with ping"]
     async fn a_connection_over_a_real_network_has_a_round_trip_time() {
         const REQUEST: &[u8] = b"HEAD / HTTP/1.1\r\nhost: example.com\r\n\r\n";
-        let mut stream = connect("example.com", 80).await.unwrap();
+        let mut stream = connect("example.com", 80, &Held::default()).await.unwrap();
         println!("connected to {:?}", stream.peer().unwrap());
         for _ in 0..5 {
             stream.write_all(REQUEST).await.unwrap();
@@ -1016,7 +1077,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a person who changes the Mac's network while it runs"]
     async fn a_change_of_network_is_reported_on_a_connection() {
-        let stream = connect("example.com", 443).await.unwrap();
+        let stream = connect("example.com", 443, &Held::default()).await.unwrap();
         let path = connection_path(&stream).unwrap();
         let mut now = stream.shared.path.subscribe();
         let start = tokio::time::Instant::now();
@@ -1035,7 +1096,7 @@ mod tests {
     #[test]
     fn a_lost_or_a_better_path_is_reported_once_the_connection_is_ready() {
         let shared = Shared::default();
-        on_state(&shared, ffi::NW_CONNECTION_STATE_READY, None);
+        on_state(&shared, ffi::NW_CONNECTION_STATE_READY, None, false);
         on_viability(&shared, true);
         let path = ConnectionPath::new(shared.path.subscribe());
         on_better_path(&shared, false);
@@ -1056,7 +1117,7 @@ mod tests {
         let viable = || shared.path.borrow().viable;
         on_viability(&shared, false);
         assert!(viable());
-        on_state(&shared, ffi::NW_CONNECTION_STATE_READY, None);
+        on_state(&shared, ffi::NW_CONNECTION_STATE_READY, None, false);
         on_viability(&shared, false);
         assert!(!viable());
     }
@@ -1073,7 +1134,7 @@ mod tests {
             tcp.write_all(&request).await.unwrap();
             request
         });
-        let mut stream = tokio::time::timeout(BOUND, connect("localhost", port))
+        let mut stream = tokio::time::timeout(BOUND, connect("localhost", port, &Held::default()))
             .await
             .unwrap()
             .unwrap();
@@ -1095,7 +1156,7 @@ mod tests {
     async fn a_flush_is_ready_while_sends_are_outstanding() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let mut stream = tokio::time::timeout(BOUND, connect("127.0.0.1", port))
+        let mut stream = tokio::time::timeout(BOUND, connect("127.0.0.1", port, &Held::default()))
             .await
             .unwrap()
             .unwrap();
@@ -1127,7 +1188,7 @@ mod tests {
             tcp.read_to_end(&mut got).await.unwrap();
             got
         });
-        let mut stream = tokio::time::timeout(BOUND, connect("127.0.0.1", port))
+        let mut stream = tokio::time::timeout(BOUND, connect("127.0.0.1", port, &Held::default()))
             .await
             .unwrap()
             .unwrap();
@@ -1155,7 +1216,7 @@ mod tests {
             let (mut tcp, _) = listener.accept().await.unwrap();
             tcp.write_all(&sending).await.unwrap();
         });
-        let mut stream = tokio::time::timeout(BOUND, connect("127.0.0.1", port))
+        let mut stream = tokio::time::timeout(BOUND, connect("127.0.0.1", port, &Held::default()))
             .await
             .unwrap()
             .unwrap();
@@ -1192,7 +1253,7 @@ mod tests {
             tcp.read_exact(&mut byte).await.unwrap();
             drop(tcp);
         });
-        let mut stream = tokio::time::timeout(BOUND, connect("127.0.0.1", port))
+        let mut stream = tokio::time::timeout(BOUND, connect("127.0.0.1", port, &Held::default()))
             .await
             .unwrap()
             .unwrap();
@@ -1232,7 +1293,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        let error = tokio::time::timeout(BOUND, connect("127.0.0.1", port))
+        let error = tokio::time::timeout(BOUND, connect("127.0.0.1", port, &Held::default()))
             .await
             .unwrap()
             .err()
@@ -1240,9 +1301,58 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::Connect);
     }
 
+    // Neither the local network alert nor a VPN On Demand can be had on a
+    // hosted Mac or in the simulator, so the states and paths are given here
+    // as Apple documents them.
+    #[test]
+    fn only_a_wait_the_system_can_end_holds_a_connection() {
+        const NO_REASON: u32 = 0;
+        const LOCAL_NETWORK: u32 = ffi::NW_PATH_UNSATISFIED_REASON_LOCAL_NETWORK_DENIED;
+        const UNSATISFIED: u32 = 2;
+        assert!(is_held(UNSATISFIED, LOCAL_NETWORK));
+        assert!(is_held(ffi::NW_PATH_STATUS_SATISFIABLE, NO_REASON));
+        // Refused by the server.
+        assert!(!is_held(ffi::NW_PATH_STATUS_SATISFIED, NO_REASON));
+        // Offline, with cellular or Wi-Fi turned off for the app, or without
+        // a VPN that is required.
+        for reason in [NO_REASON, 1, 2, 4] {
+            assert!(!is_held(UNSATISFIED, reason), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_held_connection_goes_on_until_it_is_ready_or_waits_for_something_else() {
+        let denied = NwError::posix(libc::ENETDOWN);
+        let refused = NwError::posix(libc::ECONNREFUSED);
+        let held = |shared: &Shared| shared.lock().held;
+        for (state, error) in [
+            (ffi::NW_CONNECTION_STATE_READY, None),
+            (ffi::NW_CONNECTION_STATE_WAITING, Some(refused)),
+            (ffi::NW_CONNECTION_STATE_FAILED, Some(refused)),
+        ] {
+            let shared = Shared::default();
+            on_state(
+                &shared,
+                ffi::NW_CONNECTION_STATE_WAITING,
+                Some(denied),
+                true,
+            );
+            assert_eq!(shared.lock().ready, None);
+            assert_eq!(held(&shared), Some(denied));
+            on_state(&shared, ffi::NW_CONNECTION_STATE_PREPARING, None, false);
+            assert_eq!(shared.lock().ready, None);
+            assert_eq!(held(&shared), None);
+            on_state(&shared, state, error, false);
+            assert_eq!(shared.lock().ready, Some(error.map_or(Ok(()), Err)));
+        }
+    }
+
     #[tokio::test]
     async fn a_host_with_a_nul_fails_as_connect() {
-        let error = connect("local\0host", 80).await.err().unwrap();
+        let error = connect("local\0host", 80, &Held::default())
+            .await
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), ErrorKind::Connect);
     }
 }
