@@ -3,7 +3,6 @@ package org.getkono.euripos.verify
 import android.app.Activity
 import android.os.Build
 import android.os.Bundle
-import android.util.Log
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
@@ -18,9 +17,9 @@ import kotlin.concurrent.thread
  * Runs a scenario from the button, or at once from an intent with the extra
  * `scenario` and optionally `settings`, both as `Verify.run` takes them.
  *
- * Instructions and the end of the run go to the screen and to the log, where
- * the driver (apps/android/drive) reads them. The report goes to
- * `report.json` in the app's external files directory.
+ * Instructions and the end of the run go to the screen and, a line each, to
+ * `steps.txt` in the app's external files directory, where the driver
+ * (apps/android/drive) reads them. The report goes to `report.json` beside it.
  */
 class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -52,23 +51,23 @@ class MainActivity : Activity() {
     }
 
     private fun run(scenario: String, settings: String, output: TextView, done: () -> Unit) {
+        val files = getExternalFilesDir(null)
+        // Not the log: the system drops lines of it when it is busy.
+        val steps = File(files, "steps.txt")
         val show = { line: String ->
-            Log.i(TAG, line)
+            steps.appendText("$line\n")
             runOnUiThread { output.text = line }
         }
         thread {
+            steps.writeText("")
             val report = Verify.run(this, scenario, settings, Consumer { show("ACTION: $it") })
-            val file = File(getExternalFilesDir(null), "report.json")
+            val file = File(files, "report.json")
             file.writeText(report ?: "")
-            Log.i(TAG, "REPORT: $file")
+            steps.appendText("REPORT: $file\n")
             runOnUiThread {
                 output.text = report
                 done()
             }
         }
-    }
-
-    private companion object {
-        const val TAG = "euripos-verify"
     }
 }

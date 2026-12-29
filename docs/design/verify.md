@@ -230,7 +230,7 @@ On Android the callback, the JNI path, the platform verifier and the proxy exist
 ### Alternatives
 
 For who does what the suite asks of a person:
-1. A driver on the machine adb runs on, which reads each instruction from the app's log and answers it over adb.
+1. A driver on the machine adb runs on, which reads each instruction from the app and answers it over adb.
 2. UI Automator tests that go through the system's settings.
 
 For a server whose certificate the device trusts:
@@ -244,7 +244,7 @@ For the PAC script:
 
 ### Choice
 
-Option 1 in each. `apps/android` is one activity that passes a scenario and settings, from its fields or an intent, to `Verify.run`, writes instructions to the screen and the log, and writes the report to its external files directory. It contains rustls-platform-verifier's Kotlin component at the version in `Cargo.lock`, a device admin, and a receiver, open to adb alone, that sets the PAC script.
+Option 1 in each. `apps/android` is one activity that passes a scenario and settings, from its fields or an intent, to `Verify.run`, writes instructions to the screen and to a file, and writes the report beside that file in its external files directory. It contains rustls-platform-verifier's Kotlin component at the version in `Cargo.lock`, a device admin, and a receiver, open to adb alone, that sets the PAC script.
 
 `mise run verify:android` (`apps/android/drive`) builds the library for the device's ABI and the app, installs it, runs every scenario, answers each instruction, runs `late-context` in a new process, and leaves the reports in `target/verify-android`. It fails when a check failed or, on an emulator, was skipped although the driver provides for it, which leaves `https-records`, whose hosts the driver does not name, and, within `all`, `late-context` and the scenarios that are Windows's alone; this holds for a scenario run by name too. It puts back the settings it changed. `--release` builds the app minified. `--restricted` builds it without `ACCESS_NETWORK_STATE` and expects unknown facts, which fails until #135.
 
@@ -252,7 +252,7 @@ On an emulator, `verify-origin` serves the origin at `10.0.2.2`, which every net
 
 ### Rationale
 
-The instructions are the suite's, so the driver needs no second description of each scenario, and an instruction it does not know is shown to the person. Settings screens (option 2) differ by version and vendor.
+The instructions are the suite's, so the driver needs no second description of each scenario, and an instruction it does not know is shown to the person. Settings screens (option 2) differ by version and vendor. The driver reads the instructions from a file because Android's log loses lines when the system is busy, without an error to the writer or the reader: with 12 processes writing to it on the API 37.2 emulator, `adb logcat` showed 90 of another's 200 lines. A lost instruction is never followed, and its check fails.
 
 The verifier builds its trust manager from the system's store and never reads the anchors of the network security configuration (option 3). A public host (option 2) is an internet dependency.
 

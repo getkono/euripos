@@ -301,19 +301,21 @@ ended() {
 # but those of https-records, whose hosts nobody names, and, among the others,
 # late-context and those of another platform.
 run() {
-  local application="$1" report="$out/$4.json" line tries check status reported=""
+  local application="$1" report="$out/$4.json" line tries check alive steps seen=0 reported=""
+  local files="/sdcard/Android/data/$application/files"
   echo "== $4 (API $sdk, $type)" >&2
   rm -f "$report"
   wake
-  device rm -f "/sdcard/Android/data/$application/files/report.json"
   # Still set when the check failed before it asked for the script to go.
   [ -z "$pac" ] || end_pac >&2
-  # Ended before the next starts, or its log would be read again.
+  # Ended before the next starts, which needs a process of its own.
   device am force-stop "$application"
   for ((tries = 0; tries < 50; tries++)); do
     device pidof "$application" >/dev/null || break
     sleep 0.2
   done
+  # Once the old process is gone, which could still write them.
+  device rm -f "$files/report.json" "$files/steps.txt"
   # Quoted for the device's shell.
   device am start -W -n "$application/$app.MainActivity" \
     --es scenario "'$2'" --es settings "'${3//\'/}'" >/dev/null
@@ -321,13 +323,19 @@ run() {
     ended "$4"
     return
   }
-  # The log outlives a crash, so the process is looked for when it is silent.
-  exec 3< <(exec adb logcat -v raw --pid="$pid" -s euripos-verify </dev/null)
-  local logcat=$!
   while [ -z "$reported" ]; do
-    status=0
-    read -r -t 5 line <&3 || status=$?
-    if [ "$status" = 0 ]; then
+    # Before the steps are read, so that the last ones of an app that ended are.
+    alive="$(device "pidof $application; true")" || {
+      echo "error: $4: adb lost the device while the app was running" >&2
+      failed=1
+      return
+    }
+    mapfile steps < <(device "tail -n +$((seen + 1)) $files/steps.txt" 2>/dev/null)
+    for line in "${steps[@]}"; do
+      # Still being written.
+      [[ "$line" == *$'\n' ]] || break
+      line="${line%$'\n'}"
+      seen=$((seen + 1))
       case "$line" in
         "ACTION: "*)
           echo "$line" >&2
@@ -337,23 +345,14 @@ run() {
           ;;
         "REPORT: "*) reported="${line#REPORT: }" ;;
       esac
-    elif [ "$(device pidof "$application")" != "$pid" ]; then
-      break
-    elif [ "$status" -le 128 ]; then
-      # Not a timeout but the end of the log, and nothing more would be read.
-      # Another reader would start over, and repeat the steps already done.
-      echo "error: $4: adb logcat ended while the app was running" >&2
-      failed=1
-      exec 3<&-
+    done
+    [ -z "$reported" ] || break
+    if [ "$alive" != "$pid" ]; then
+      ended "$4"
       return
     fi
+    sleep 0.2
   done
-  kill "$logcat" 2>/dev/null || true
-  exec 3<&-
-  if [ -z "$reported" ]; then
-    ended "$4"
-    return
-  fi
   device cat "$reported" >"$report"
   jq -r '.error // empty, (.checks[] | "\(.outcome)\t\(.name): \(.detail) \(.timings_ms | if . == {} then "" else tostring end)")' "$report"
   jq -e '.outcome != "failed"' "$report" >/dev/null || failed=1
