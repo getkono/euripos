@@ -3,7 +3,8 @@
 //! Platform code lives in one module per platform behind `cfg(target_os)`;
 //! the rest of the crate branches on the capabilities reported here.
 
-use std::sync::Arc;
+use std::io;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 #[cfg(not(any(
     target_os = "linux",
     target_os = "android",
@@ -390,6 +391,64 @@ pub(crate) struct Race<'a> {
     pub(crate) records: bool,
 }
 
+/// Why the system holds back one connection attempt that it may still let go
+/// on, if it does: it asks the user to allow it, or brings up what carries it.
+/// Only Network.framework says so; elsewhere no attempt is held.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Held(Arc<Mutex<Option<io::Error>>>);
+
+impl Held {
+    /// Records that the attempt is held for `reason`, or no longer.
+    #[cfg_attr(
+        not(any(test, target_os = "macos", target_os = "ios")),
+        expect(dead_code, reason = "only Network.framework holds an attempt")
+    )]
+    pub(crate) fn set(&self, reason: Option<io::Error>) {
+        *lock(&self.0) = reason;
+    }
+
+    /// Whether the attempt is held now.
+    pub(crate) fn is_held(&self) -> bool {
+        lock(&self.0).is_some()
+    }
+}
+
+/// The attempts in progress to open one connection. One that is dropped, with
+/// its [`Held`], is no longer among them.
+#[derive(Debug, Default)]
+pub(crate) struct Attempts(Mutex<Vec<Weak<Mutex<Option<io::Error>>>>>);
+
+impl Attempts {
+    /// A new attempt, which is not held.
+    pub(crate) fn start(&self) -> Held {
+        let held = Held::default();
+        let mut attempts = lock(&self.0);
+        attempts.retain(|attempt| attempt.strong_count() > 0);
+        attempts.push(Arc::downgrade(&held.0));
+        held
+    }
+
+    /// Why an attempt is held, taken from it, where one is.
+    pub(crate) fn take_reason(&self) -> Option<io::Error> {
+        let attempts = lock(&self.0);
+        attempts
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find_map(|attempt| lock(&attempt).take())
+    }
+
+    /// Whether there are attempts, and every one is held.
+    pub(crate) fn all_held(&self) -> bool {
+        let attempts = lock(&self.0);
+        let mut live = attempts.iter().filter_map(Weak::upgrade).peekable();
+        live.peek().is_some() && live.all(|attempt| lock(&attempt).is_some())
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Open a TCP connection to `host` (a name or an IP address) on `port`.
 ///
 /// With sockets, the host is resolved by the system resolver and each
@@ -402,6 +461,7 @@ pub(crate) async fn connect(
     host: &str,
     port: u16,
     race: Option<Race<'_>>,
+    _held: &Held,
 ) -> Result<Stream, crate::Error> {
     let Some(race) = race else {
         return connect_in_order(host, port).await;
@@ -419,13 +479,15 @@ pub(crate) async fn connect(
 
 /// Open a TCP connection to `host` on `port` through Network.framework, which
 /// resolves the name and races its addresses itself, with or without `race`.
+/// `held` is told while the system holds the connection back.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) async fn connect(
     host: &str,
     port: u16,
     _race: Option<Race<'_>>,
+    held: &Held,
 ) -> Result<Stream, crate::Error> {
-    apple::connect(host, port).await
+    apple::connect(host, port, held).await
 }
 
 /// Connect to each address of `host` in turn.
