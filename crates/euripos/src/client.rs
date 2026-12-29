@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::{HeaderMap, HeaderValue, Request, Response, header};
+use http::{HeaderMap, HeaderValue, Request, Response, Uri, header};
 use hyper::body::Incoming;
 use tokio::time::Instant;
 
@@ -16,7 +16,7 @@ use crate::decompress;
 use crate::marker::NotUnwindSafe;
 use crate::monitor::{NetworkFactsWatcher, NetworkMonitor};
 use crate::platform::Racing;
-use crate::pool::{Dst, Lease, Pins, Pool, Sent};
+use crate::pool::{Dst, Lease, Pins, Pool, Sent, without_userinfo};
 use crate::retry::{Attempts, Policy};
 use crate::timeout::{Timeouts, deadline, until};
 use crate::tls::{self, Trust};
@@ -106,7 +106,8 @@ impl Client {
     /// has one. The headers of [`ClientBuilder::default_headers`] are added
     /// where the request has none of the same name. Redirects are followed as
     /// [`ClientBuilder::max_redirects`] describes, and the response is the
-    /// last one in the chain. A request that fails is sent again only as
+    /// last one in the chain; the [`ResponseInfo`] in its extensions names the
+    /// URL it is from. A request that fails is sent again only as
     /// [`ClientBuilder::max_retries`] describes. With the `gzip`, `brotli` or
     /// `zstd` feature on, a request without `Accept-Encoding` or `Range` asks for those
     /// codings, and a response in one of them is decoded as it is read, its
@@ -213,7 +214,8 @@ impl Client {
             let sent = until(total, TimeoutKind::Total, self.exchange(&dst, request)).await;
             // A response with no body gives its connection back here, so a
             // retry can use it.
-            let sent = sent.map(|(response, lease)| {
+            let sent = sent.map(|(mut response, lease)| {
+                ResponseInfo::add_to(&mut response, &uri, lease.remote_addr());
                 response.map(|incoming| Body::streaming(incoming, lease, read_stall, total))
             });
             if let Ok(response) = &sent
@@ -440,6 +442,60 @@ impl Client {
     /// ```
     pub fn seed_network_quality(&self, network: NetworkId, prior: &NetworkQuality) {
         self.pool.estimator().seed(network, prior);
+    }
+}
+
+/// Which URL a response is from, and which address answered.
+///
+/// [`Client::send`] adds it to the extensions of every response.
+///
+/// ```no_run
+/// use euripos::http::Request;
+/// use euripos::{Client, ResponseInfo};
+///
+/// # async fn run(client: Client) -> Result<(), Box<dyn std::error::Error>> {
+/// let request = Request::get("https://example.com/latest").body(())?;
+/// let response = client.send(request).await?;
+/// if let Some(info) = response.extensions().get::<ResponseInfo>() {
+///     println!("{} answered from {:?}", info.uri(), info.remote_addr());
+/// }
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ResponseInfo {
+    uri: Uri,
+    remote_addr: Option<SocketAddr>,
+}
+
+impl ResponseInfo {
+    /// Tells `response` that it is from `uri` and `remote_addr`.
+    fn add_to<B>(response: &mut Response<B>, uri: &Uri, remote_addr: Option<SocketAddr>) {
+        response.extensions_mut().insert(Self {
+            uri: without_userinfo(uri).unwrap_or_else(|| uri.clone()),
+            remote_addr,
+        });
+    }
+
+    /// The URL that answered: the one the last redirect the client followed
+    /// led to, or else the request's.
+    ///
+    /// It has no user information (`user:password@`), and no fragment. Its
+    /// query is as it was sent, and may hold a secret, which `Debug` prints
+    /// too.
+    #[must_use]
+    pub fn uri(&self) -> &Uri {
+        &self.uri
+    }
+
+    /// The address and port of the server the response came from.
+    ///
+    /// `None` where it is unknown: the response came through a proxy, which
+    /// alone knows the server's address, or the platform did not report it.
+    /// The zone of a link-local IPv6 address may be missing.
+    #[must_use]
+    pub fn remote_addr(&self) -> Option<SocketAddr> {
+        self.remote_addr
     }
 }
 

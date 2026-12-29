@@ -3,7 +3,7 @@
 
 use euripos::{Constraint, Metering, NetworkFacts};
 
-use crate::check::{Context, Verdict, facts, failed, passed, skipped};
+use crate::check::{Context, Verdict, facts, failed, passed, settled_facts, skipped};
 
 /// The metering is the expected one, or follows the device's setting.
 pub(crate) async fn metering(context: &Context<'_>) -> Verdict {
@@ -39,7 +39,7 @@ async fn follows(
     unknown: &str,
     read: fn(&NetworkFacts) -> String,
 ) -> Verdict {
-    let before = read(&facts());
+    let before = read(&settled_facts().await);
     if let Some(expected) = context.settings.expect.get(name) {
         return if *expected == before {
             Ok(passed(before))

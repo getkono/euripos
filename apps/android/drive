@@ -1,0 +1,386 @@
+#!/usr/bin/env bash
+# `mise run verify:android`: builds the app, runs the device verification
+# suite in it on the device adb sees, does over adb what the suite asks of a
+# person, and collects the reports (docs/design/verify.md, "Android app").
+set -euo pipefail
+
+usage="usage: mise run verify:android [SCENARIO] [OPTIONS]
+
+Runs SCENARIO on the one device adb sees (or \$ANDROID_SERIAL). Without one, runs
+every scenario, then late-context, which needs a process of its own. Exits with
+1 when a check failed or, on an emulator, was skipped although the driver
+provides for it.
+
+  --release             build the app as a release does, minified by R8
+  --restricted          check instead that the facts are unknown to an app
+                        without ACCESS_NETWORK_STATE
+  --origin URL          a server every network the device joins reaches; on an
+                        emulator, one on this machine unless given
+  --expect FACT=VALUE   a fact the device is known to have; may repeat
+  --step-timeout SECS   how long the suite waits for a step (120)
+  --break CHECK         fail CHECK although it passes, to test the report
+  --out DIR             where the reports go (target/verify-android)"
+
+die() {
+  echo "error: $*" >&2
+  exit "${status:-1}"
+}
+
+scenario=""
+type=debug
+origin=""
+out=target/verify-android
+settings='{}'
+set_json() { settings="$(jq -c "$@" <<<"$settings")"; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --help) echo "$usage" && exit 0 ;;
+    --release) type=release && shift && continue ;;
+    --restricted) type=restricted && shift && continue ;;
+    -*) [ $# -ge 2 ] || status=2 die "$1 needs a value" ;;
+    *)
+      [ -z "$scenario" ] || status=2 die "unexpected argument $1"
+      scenario="$1" && shift && continue
+      ;;
+  esac
+  case "$1" in
+    --origin) origin="$2" ;;
+    --expect) set_json --arg fact "${2%%=*}" --arg value "${2#*=}" '.expect[$fact] = $value' ;;
+    --step-timeout) set_json --argjson seconds "$2" '.step_timeout_secs = $seconds' ;;
+    --break) set_json --arg check "$2" '.break = $check' ;;
+    --out) out="$2" ;;
+    *) status=2 die "unexpected argument $1" ;;
+  esac
+  shift 2
+done
+
+mkdir -p "$out"
+out="$(cd "$out" && pwd)"
+cd "$(dirname "$0")/../.."
+target="${CARGO_TARGET_DIR:-$PWD/target}"
+work="$target/verify-android-app"
+mkdir -p "$work"
+export PATH="$PATH:${ANDROID_HOME:?set ANDROID_HOME to an Android SDK}/platform-tools"
+app=org.getkono.euripos.verify
+
+# `-n`: adb would otherwise read this script's stdin.
+device() { adb shell -n "$@"; }
+# Quotes a value for the device's shell, which parses what `device` passes on.
+quoted() { sed "s/'/'\\\\''/g; s/^/'/; s/\$/'/" <<<"$1"; }
+
+[ "$(adb get-state 2>/dev/null)" = device ] \
+  || die "adb sees no device, or more than one: connect one, or set ANDROID_SERIAL"
+sdk="$(device getprop ro.build.version.sdk)"
+abi="$(device getprop ro.product.cpu.abi)"
+emulator=""
+if [ "$(device getprop ro.boot.qemu)$(device getprop ro.kernel.qemu)" != "" ]; then emulator=1; fi
+
+# --- Build ------------------------------------------------------------------
+
+EURIPOS_VERIFY_REVISION="$(git describe --always --abbrev=40 --exclude '*' --dirty)"
+export EURIPOS_VERIFY_REVISION
+rm -rf "$work/jni"
+cargo ndk --platform "$EURIPOS_ANDROID_API" -t "$abi" -o "$work/jni" \
+  build --locked -p verify --lib $([ "$type" != release ] || echo --release)
+
+# build TYPE APPLICATION: installs the app in place of the one before. Its
+# device ownership, which an interrupted run left, would refuse that.
+build() {
+  gradle --quiet --console=plain --project-dir apps/android "-PjniLibs=$work/jni" "assemble${1^}"
+  device dpm remove-active-admin "$2/$app.Owner" >/dev/null 2>&1 || true
+  device pm uninstall "$2" >/dev/null 2>&1 || true
+  adb install -t -g "apps/android/build/outputs/apk/$1/euripos-verify-$1.apk" >/dev/null
+}
+
+# --- The device's settings, and what puts them back ---------------------------
+
+wifi_was="$(device settings get global wifi_on)"
+data_was="$(device settings get global mobile_data)"
+saver_was="$(device cmd netpolicy get restrict-background | grep -c enabled || true)"
+proxy_was="$(device settings get global http_proxy)"
+metered=""
+server=""
+pac=""
+
+data_saver() { device cmd netpolicy set restrict-background "$1"; }
+wifi() { device svc wifi "$1"; }
+# meter none|true|false: changes the setting of the network `metered` names.
+meter() { device cmd netpolicy set metered-network "$(quoted "${metered%;*}")" "$1"; }
+# `metered` is a line of `cmd netpolicy list wifi-networks`, `NAME;none|true|false`,
+# for the network whose setting was changed.
+unmeter() {
+  [ -z "$metered" ] || meter "${metered##*;}"
+  metered=""
+}
+wake() {
+  device input keyevent KEYCODE_WAKEUP
+  device wm dismiss-keyguard
+}
+
+restore() {
+  set +e
+  [ -z "$server" ] || kill "$server"
+  device dumpsys deviceidle unforce
+  device dumpsys battery reset
+  data_saver "$([ "$saver_was" = 0 ] && echo false || echo true)"
+  unmeter
+  [ "$data_was" = 0 ] || device svc data enable
+  case "$proxy_was" in null | "") proxy_was=:0 ;; esac
+  device settings put global http_proxy "$proxy_was"
+  [ "$wifi_was" = 0 ] && wifi disable || wifi enable
+  device dpm remove-active-admin "$app/.Owner"
+  [ -z "$emulator" ] || device rm -f "/data/misc/user/0/cacerts-added/$authority"
+} >/dev/null 2>&1
+authority=""
+trap restore EXIT
+trap 'exit 130' INT TERM
+
+# Prints what the system says of the Wi-Fi network apps use now; fails when they
+# use none.
+on_wifi() {
+  local connectivity network
+  connectivity="$(device dumpsys connectivity)"
+  network="$(sed -n 's/^Active default network: \([0-9]*\)$/\1/p' <<<"$connectivity")"
+  grep -E "NetworkAgentInfo.*network\{${network:-none}\}.*WIFI" <<<"$connectivity"
+}
+
+# Prints that network's line of `cmd netpolicy list wifi-networks`, which lists
+# every saved one; fails when it is not among them.
+connected_wifi() {
+  local agent line
+  agent="$(on_wifi)" || return
+  while IFS= read -r line; do
+    if [[ "$agent" == *"SSID: \"${line%;*}\""* ]]; then
+      printf '%s\n' "$line"
+      return
+    fi
+  done < <(device cmd netpolicy list wifi-networks)
+  return 1
+}
+
+# Waits until they do, which takes a booted emulator a while.
+join_wifi() {
+  local tries
+  for ((tries = 1; tries <= 90; tries++)); do
+    if on_wifi >/dev/null; then return; fi
+    # Turning it on scans at once; the next scan by itself may be minutes away.
+    if ((tries % 30 == 0)); then wifi disable && wifi enable; fi
+    sleep 1
+  done
+  die "the emulator did not join its Wi-Fi network"
+}
+
+# --- An emulator's surroundings -----------------------------------------------
+
+if [ -n "$emulator" ]; then
+  # Root, for what a person does in the settings: trusting an authority, and
+  # freezing the app.
+  adb root >/dev/null
+  adb wait-for-device
+  if [ -z "$origin" ]; then
+    # 10.0.2.2 is this machine's loopback, from every network the emulator has.
+    cargo build --locked -p verify --bin verify-origin
+    rm -f "$work/origin.url"
+    mkfifo "$work/origin.url"
+    "$target/debug/verify-origin" 10.0.2.2 "$work/authority.pem" >"$work/origin.url" &
+    server=$!
+    read -r origin <"$work/origin.url"
+    # The store the system settings keep the user's authorities in.
+    authority="$(openssl x509 -in "$work/authority.pem" -noout -subject_hash_old).0"
+    store=/data/misc/user/0/cacerts-added
+    device "mkdir -p $store && chown system:system $store && chmod 755 $store"
+    adb push "$work/authority.pem" "$store/$authority" >/dev/null
+    device "chown system:system $store/$authority && chmod 644 $store/$authority && restorecon -R $store"
+  fi
+  # Known settings to change: Data Saver off, and Wi-Fi that is not metered.
+  data_saver false
+  device cmd netpolicy set metered-network AndroidWifi undefined || true
+  wifi enable
+  join_wifi
+  # Doze is off in an emulator's image.
+  device dumpsys deviceidle enable >/dev/null
+  set_json '.expect = {interface: "Wifi", ipv4: "Available", proxy: "Direct"} + .expect'
+fi
+[ -z "$origin" ] || set_json --arg origin "$origin" '.origin = $origin'
+
+# --- What the suite asks of a person ------------------------------------------
+
+ask() { echo "ACTION: $1. Waiting..." >&2; }
+
+# Takes the PAC script out, and the device ownership that set it: the system does
+# not let a device owner be stopped.
+end_pac() {
+  device am broadcast -n "$app/.SetPacScript"
+  device dpm remove-active-admin "$app/.Owner"
+  pac=""
+}
+
+act() {
+  local instruction="$1" address
+  case "$instruction" in
+    "Change whether the current network is metered"*)
+      if metered="$(connected_wifi)"; then
+        # Mobile data would take over from a metered Wi-Fi.
+        device svc data disable
+        case "$metered" in
+          *";true") meter false ;;
+          *) meter true ;;
+        esac
+      else
+        ask "$instruction"
+      fi
+      ;;
+    "Turn the device's data saving on or off"*)
+      if device cmd netpolicy get restrict-background | grep -q enabled; then data_saver false; else data_saver true; fi
+      ;;
+    "Move the device to another network"*)
+      device svc data enable
+      unmeter || true
+      if on_wifi >/dev/null; then wifi disable; else wifi enable; fi
+      ;;
+    "Suspend the device"*)
+      if [ -n "$emulator" ]; then
+        # The signal is what freezes a process, and it takes no cached app.
+        device "kill -STOP $pid; sleep 8; kill -CONT $pid"
+      else
+        ask "$instruction"
+      fi
+      ;;
+    "Turn the screen off and force the device into Doze"*)
+      # Unplugged and with its screen off, an emulator suspends altogether, and
+      # adb and its Wi-Fi do not come back from that.
+      [ -z "$emulator" ] || device 'echo verify > /sys/power/wake_lock'
+      device dumpsys battery unplug
+      device input keyevent KEYCODE_SLEEP
+      device dumpsys deviceidle force-idle
+      ;;
+    "End the device's Doze"*)
+      device dumpsys deviceidle unforce
+      device dumpsys battery reset
+      wake
+      [ -z "$emulator" ] || device 'echo verify > /sys/power/wake_unlock'
+      ;;
+    "Set the device's HTTP proxy to "*)
+      address="${instruction#Set the device\'s HTTP proxy to }"
+      device settings put global http_proxy "${address/, port /:}"
+      ;;
+    "Set the device's proxy configuration URL (PAC) to "*)
+      # Android has no command for it; a device owner may, and only a device
+      # without accounts, as an emulator is, lets adb name one.
+      if device dpm set-device-owner "$app/.Owner"; then
+        device am broadcast -n "$app/.SetPacScript" -d "${instruction##* }"
+        pac=1
+      else
+        ask "$instruction"
+      fi
+      ;;
+    "Take the suite's proxy "*)
+      if [ -n "$pac" ]; then
+        end_pac
+      else
+        device settings put global http_proxy :0
+      fi
+      ;;
+    *) ask "$instruction" ;;
+  esac >&2
+}
+
+# --- Run ----------------------------------------------------------------------
+
+failed=0
+
+# ended NAME: the app is gone and left no report.
+ended() {
+  device logcat -d -b crash -t 40 >&2
+  echo "error: $1: the app ended without a report" >&2
+  failed=1
+}
+
+# run APPLICATION SCENARIO SETTINGS NAME: runs the scenario in a new process of
+# the app and collects its report as NAME.json. On an emulator every check runs
+# but those of https-records, whose hosts nobody names, and, among the others,
+# late-context and those of another platform.
+run() {
+  local application="$1" report="$out/$4.json" line tries check alive steps seen=0 reported=""
+  local files="/sdcard/Android/data/$application/files"
+  echo "== $4 (API $sdk, $type)" >&2
+  rm -f "$report"
+  wake
+  # Still set when the check failed before it asked for the script to go.
+  [ -z "$pac" ] || end_pac >&2
+  # Ended before the next starts, which needs a process of its own.
+  device am force-stop "$application"
+  for ((tries = 0; tries < 50; tries++)); do
+    device pidof "$application" >/dev/null || break
+    sleep 0.2
+  done
+  # Once the old process is gone, which could still write them.
+  device rm -f "$files/report.json" "$files/steps.txt"
+  # Quoted for the device's shell.
+  device am start -W -n "$application/$app.MainActivity" \
+    --es scenario "'$2'" --es settings "'${3//\'/}'" >/dev/null
+  # `-W` may have waited for the launcher, which the old app's end brings up,
+  # and the new process may be yet to come.
+  for ((tries = 0; tries < 50; tries++)); do
+    if pid="$(device pidof "$application")"; then break; fi
+    sleep 0.2
+  done
+  [ -n "$pid" ] || {
+    ended "$4"
+    return
+  }
+  while [ -z "$reported" ]; do
+    # Before the steps are read, so that the last ones of an app that ended are.
+    alive="$(device "pidof $application; true")" || {
+      echo "error: $4: adb lost the device while the app was running" >&2
+      failed=1
+      return
+    }
+    mapfile steps < <(device "tail -n +$((seen + 1)) $files/steps.txt" 2>/dev/null)
+    for line in "${steps[@]}"; do
+      # Still being written.
+      [[ "$line" == *$'\n' ]] || break
+      line="${line%$'\n'}"
+      seen=$((seen + 1))
+      case "$line" in
+        "ACTION: "*)
+          echo "$line" >&2
+          # Not fatal: some commands fail although they worked, and the suite
+          # judges by the effect.
+          act "${line#ACTION: }" || echo "warning: the last command of that step failed" >&2
+          ;;
+        "REPORT: "*) reported="${line#REPORT: }" ;;
+      esac
+    done
+    [ -z "$reported" ] || break
+    if [ "$alive" != "$pid" ]; then
+      ended "$4"
+      return
+    fi
+    sleep 0.2
+  done
+  device cat "$reported" >"$report"
+  jq -r '.error // empty, (.checks[] | "\(.outcome)\t\(.name): \(.detail) \(.timings_ms | if . == {} then "" else tostring end)")' "$report"
+  jq -e '.outcome != "failed"' "$report" >/dev/null || failed=1
+  [ -n "$emulator" ] || return 0
+  while IFS= read -r check; do
+    case "$2/$check" in
+      */https-records | */no-https-records | all/late-context) ;;
+      # Windows's alone.
+      all/wpad | all/metered-setting | all/proxy-setting) ;;
+      *) echo "error: $check was skipped" >&2 && failed=1 ;;
+    esac
+  done < <(jq -r '.checks[]? | select(.outcome == "skipped") | .name' "$report")
+}
+
+if [ "$type" = restricted ]; then
+  build restricted "$app.restricted"
+  unknown='{"expect":{"interface":"Unknown","metering":"Unknown","constraint":"Unknown","ipv4":"Unknown","ipv6":"Unknown","proxy":"Unknown"}}'
+  run "$app.restricted" facts "$unknown" restricted
+  exit "$failed"
+fi
+build "$type" "$app"
+run "$app" "${scenario:-all}" "$settings" "${scenario:-all}"
+[ -n "$scenario" ] || run "$app" late-context '{}' late-context
+echo "reports: $out" >&2
+exit "$failed"

@@ -196,6 +196,39 @@ Following is what reqwest, curl's `-L` and every browser do, so a caller replaci
 
 `redirect::tests` (every RFC 3986 §5.4 example an HTTP URI can meet, the characters encoded in a path and in a query, the method rule per status, unfollowed statuses and locations, credential, sensitive-value and body-header stripping); `tests/parity/redirect.rs`: `303` and `302`-to-`POST` arrive as a bodiless `GET`, `307` and `308` resend method and body, a `307` with a streaming body is returned, a `Location` with spaces is followed, `Authorization`, `Proxy-Authorization`, `Cookie` and a caller's `Host` do not reach another origin and do reach the same one, a chain past the limit fails as `ErrorKind::Redirect`, and `max_redirects(0)` returns the redirect.
 
+## Final URL and remote address
+
+### Problem
+
+After redirects a caller could not learn which URL answered, which it needs to resolve the relative links of a page, or to refuse an answer from another host. Nor could it see the address of the server, which a log of a failing service needs (#122). reqwest has `Response::url` and `Response::remote_addr`.
+
+### Constraints
+
+- The response is `http::Response` ([api.md](api.md), "Requests, responses and bodies"), so there is no type of euripos's to put methods on.
+- The address may be unknown: a proxy alone knows the server it reached, and Network.framework may name none.
+- A URL may hold a password, and a caller logs what it is given.
+
+### Alternatives
+
+1. One type in the response's extensions, `ResponseInfo`, with a getter for each.
+2. Two types in the extensions, one for the URL and one for the address.
+3. An extension trait on `http::Response`.
+4. Behind a proxy, report the proxy's address.
+
+### Choice
+
+1. `Client::send` puts a `ResponseInfo` in the extensions of every response. `uri()` is the URL of the last hop, without user information. `remote_addr()` is `Option<SocketAddr>`: the address and port the connection was made to, read once when it opens, and `None` through a proxy, forwarded or tunnelled, and where the platform reports none.
+
+### Rationale
+
+One type is one lookup, always present, and a later fact is one more getter. Two types (option 2) make an unknown address a missing extension, which looks the same as a response of another client. A trait (option 3) would be the API's first public one. The proxy's address (option 4) would be taken for the server's: the caller configured the proxy, and learns nothing from it. The user information is dropped because a password in a log is worse than one the caller has to add back; the query stays, since it is part of which URL answered. The address is a fact of the connection, so a response on a reused connection has it too, at no cost to the request. On Apple an IPv6 address comes without its zone, which matters only to a link-local one.
+
+### Validated by
+
+`crates/euripos/tests/response_info.rs`, on every platform's CI job that runs integration tests: the URL and address with no redirect, after one, for a redirect that is not followed, on a reused connection, and over HTTP/2; the user information is removed; and through a proxy, forwarded and tunnelled, the URL is the origin's and the address unknown. On Apple, a test in `platform/apple/connection.rs` compares the address and port with the peer's socket.
+
+Coverage gap: no test reaches a link-local IPv6 address.
+
 ## Default headers and User-Agent
 
 ### Problem

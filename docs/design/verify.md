@@ -42,9 +42,11 @@ A run takes a scenario name (or `all`), settings, and optionally a way to announ
 | `metering` | Metering and constraint are the expected ones, or follow the device's settings | `expect` or a person |
 | `stale-connection` | A request after the server closed or reset the idle connection succeeds on a new one; a reset in place of an answer and a stalled response fail as what they are | Nothing |
 | `tls` | A self-signed certificate is refused; the origin's is accepted | An `https` `origin` for the second |
+| `late-context` | On Android, facts stay `Unknown` and `https` stays refused as TLS where the app gives euripos its `Context` only after first use; plain `http` works | The app running it by name, in a new process |
 | `https-records` | The system returns the HTTPS records of a host that offers `h3`, and says within a second that another host has none ([https-svcb.md](https-svcb.md), "Device check") | `records_host`; `recordless_host` for the second |
 | `network-change` | The facts name the new network; a request to the origin the client was connected to succeeds, and how long it took | A person; `origin` for the second |
 | `suspend-resume` | A request on a connection from before a suspend succeeds after it, and how long it took | A person; `origin` for a connection that leaves the device, and always on iOS |
+| `doze` | On Android, the origin is unreachable in Doze, and a request on a connection from before it succeeds after it | A person, and `origin` |
 | `wpad` | On Windows, requests go through the proxy of the PAC script the network names (WPAD), and directly after a move to a network that names none | A person, `proxy_port`, and both networks |
 | `windows-settings` | On Windows, metering follows "Metered connection" and the `proxy` fact follows Settings through `Direct`, `Manual` and `Automatic`, each back to where it began, on one network | A person |
 | `proxy` | A proxy wanting credentials gets them; a request goes through the device's manual proxy, and through its PAC script | A person, or a device configured beforehand and `proxy_port`, which passes only the check of its own configuration |
@@ -60,6 +62,8 @@ Where the fact is reported, `pac-script` passes only when `/proxy.pac` was fetch
 `metering` and `proxy` take one change as proof, on any network. `windows-settings` also asks for the way back, and fails when the network changed meanwhile, because on Windows a setting and a network change reach the monitor by different signals. `wpad` needs the network to serve only the script's URL, by DHCP option 252: the script and its proxy are the fault server on `proxy_port`. It requires the `proxy` fact to be `Automatic` on both networks, so a script or a proxy left in the device's own settings, which the second network would not end, cannot pass for a discovered one. Direct means that the fault server saw a request in origin form and that no connection was made for a name under `.invalid`, which a proxy that loopback bypasses would have answered for.
 
 The origin has answered when its status is a success (2xx), so an error from something in front of it fails the check. A captive portal that answers 200 in place of an `http` origin passes; an `https` origin rules that out.
+
+`late-context` must be the first use of euripos in its process, as the `Context` is looked for once ([android.md](android.md), "Embedding"). `all` skips it, and an app runs it by name.
 
 The end of an idle connection can reach the client late: a macOS runner took over 500 ms to report a reset (#212). A request written before then fails, because the client does not repeat what it may have sent ([retry.md](retry.md)). So `closed-while-idle` and `reset-while-idle` repeat the whole exchange, on a new server and with a new client, when the request after the end fails and no new connection carried it, up to five times in all. A client that never leaves a dead connection fails every attempt, and any other failure is not repeated. The checks leave `max_retries` off, which would hide such a client, and a longer wait alone would only make the failure rarer. A pass that took more than one attempt says so in its detail, with each earlier error, so that a system which reports ends slowly stays visible.
 
@@ -85,11 +89,11 @@ A built-in host would put a dependency on someone's server in every run and send
 
 ### Validated by
 
-`crates/verify/tests/runner.rs`. On Linux it plays the person: it moves the default route of a network namespace (`a_network_change_is_followed_and_survived`), stops and continues the process for longer than counts as a suspend (`a_request_after_a_suspend_is_checked`, whose sleep is an exception to CONTRIBUTING.md, "Tests": the absence is the test's input; `a_suspend_right_after_the_instruction_is_seen`, a unit test, sleeps for the same reason), sets the environment's proxy (`requests_go_through_the_configured_proxy`) and the trusted roots (`a_certificate_the_device_trusts_is_accepted`). `scenarios::proxy::tests` stands in for a device that does not report its proxy; no Apple device configured beforehand has run the checks. `stale_connection::tests` holds a connection's end back from the client, keeps a client on a dead connection, resets the new connection under the request, and adds connections that carry no request; the first of these does not run on Apple platforms, where the system delivers the end on a queue of its own. `every_scenario_completes_unattended` and the other unit tests run on every platform's CI job.
+`crates/verify/tests/runner.rs`. On Linux it plays the person: it moves the default route of a network namespace (`a_network_change_is_followed_and_survived`), stops and continues the process for longer than counts as a suspend (`a_request_after_a_suspend_is_checked`, whose sleep is an exception to CONTRIBUTING.md, "Tests": the absence is the test's input; `a_suspend_right_after_the_instruction_is_seen`, a unit test, sleeps for the same reason), sets the environment's proxy (`requests_go_through_the_configured_proxy`) and the trusted roots (`a_certificate_the_device_trusts_is_accepted`). `scenarios::proxy::tests` stands in for a device that does not report its proxy; no Apple device configured beforehand has run the checks. `stale_connection::tests` holds a connection's end back from the client, keeps a client on a dead connection, resets the new connection under the request, and adds connections that carry no request; the first of these does not run on Apple platforms, where the system delivers the end on a queue of its own. `every_scenario_completes_unattended` and the other unit tests run on every platform's CI job. The Android checks run in the app ("Android app" below).
 
 The steps of `wpad` and `windows-settings` run against a scripted device in their unit tests (`scenarios::wpad::tests`, `scenarios::windows_settings::tests`); neither has run on a real one (#218).
 
-Coverage gaps, which need a device or an app: metering and constraint following a setting; a proxy set while the suite runs, and a PAC script; the detection of a real suspend, on any platform.
+Coverage gaps, which need a device or an app: outside Android, metering and constraint following a setting, and a proxy or a PAC script set while the suite runs; the detection of a real suspend, on any platform.
 
 ## Entry points
 
@@ -118,7 +122,7 @@ One call leaves the apps a background thread and a text view to write. A handle 
 
 ### Validated by
 
-`ffi::tests::a_scenario_runs_through_the_c_entry_point`. The JNI entry point is compiled by the `android` CI job and first runs in the app (#133).
+`ffi::tests::a_scenario_runs_through_the_c_entry_point`. The JNI entry point: the `verify-android` CI job.
 
 ## Apple app
 
@@ -209,6 +213,54 @@ Over SSH stdin is often no terminal although a person is there; guessing would s
 ### Validated by
 
 CI's `verify` job on Linux and Windows: `mise run verify --unattended` completes, `mise run verify:selftest` shows that a broken check fails the report, and the report is kept as an artifact.
+
+## Android app
+
+### Problem
+
+On Android the callback, the JNI path, the platform verifier and the proxy exist only inside an app, and most checks need someone to change the device's settings.
+
+### Constraints
+
+- The app holds no test logic (CONTRIBUTING.md, "Code layout").
+- One command, on whatever device adb sees; no internet dependency in CI.
+- The emulator covers API 29, the floor, and the newest stable level, with a build minified as a release is.
+- A shell on Android cannot set a PAC script, or trust an authority.
+
+### Alternatives
+
+For who does what the suite asks of a person:
+1. A driver on the machine adb runs on, which reads each instruction from the app and answers it over adb.
+2. UI Automator tests that go through the system's settings.
+
+For a server whose certificate the device trusts:
+1. An origin on the driver's machine, whose authority the driver adds to the emulator's user store as root.
+2. A public host.
+3. An authority in the app's network security configuration.
+
+For the PAC script:
+1. The app as the emulator's device owner, which may set a global proxy.
+2. The global settings, and a restart of the Android framework, which reads them only when it starts.
+
+### Choice
+
+Option 1 in each. `apps/android` is one activity that passes a scenario and settings, from its fields or an intent, to `Verify.run`, writes instructions to the screen and to a file, and writes the report beside that file in its external files directory. It contains rustls-platform-verifier's Kotlin component at the version in `Cargo.lock`, a device admin, and a receiver, open to adb alone, that sets the PAC script.
+
+`mise run verify:android` (`apps/android/drive`) builds the library for the device's ABI and the app, installs it, runs every scenario, answers each instruction, runs `late-context` in a new process, and leaves the reports in `target/verify-android`. It fails when a check failed or, on an emulator, was skipped although the driver provides for it, which leaves `https-records`, whose hosts the driver does not name, and, within `all`, `late-context` and the scenarios that are Windows's alone; this holds for a scenario run by name too. It puts back the settings it changed. `--release` builds the app minified. `--restricted` builds it without `ACCESS_NETWORK_STATE` and expects unknown facts, which fails until #135.
+
+On an emulator, `verify-origin` serves the origin at `10.0.2.2`, which every network of the emulator reaches. On a phone the driver takes `--origin`, and leaves to the person what needs root or a device owner: suspending the app, and the PAC script. The metering step changes the setting of the Wi-Fi network the device is connected to, and falls to the person when it is on none.
+
+### Rationale
+
+The instructions are the suite's, so the driver needs no second description of each scenario, and an instruction it does not know is shown to the person. Settings screens (option 2) differ by version and vendor. The driver reads the instructions from a file because Android's log loses lines when the system is busy, without an error to the writer or the reader: with 12 processes writing to it on the API 37.2 emulator, `adb logcat` showed 90 of another's 200 lines. A lost instruction is never followed, and its check fails.
+
+The verifier builds its trust manager from the system's store and never reads the anchors of the network security configuration (option 3). A public host (option 2) is an internet dependency.
+
+A device owner is set and removed over adb where the device has no accounts, and changes the proxy while the app runs, which is the case to check. A framework restart (option 2) ends the app.
+
+### Validated by
+
+CI's `verify-android` job, on API 29 and 37.2, each as a debug build and minified; it keeps the reports. The driver on a phone has not been run: #55.
 
 ## Windows session
 

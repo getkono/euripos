@@ -8,7 +8,7 @@
 use std::ffi::{CString, c_void};
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
-use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker, ready};
@@ -67,11 +67,11 @@ pub(crate) async fn connect(host: &str, port: u16, held: &Held) -> Result<Stream
 /// measured one or while it is below a millisecond, and for a peer on this
 /// host, such as a local proxy: the time to it says nothing about the network.
 pub(crate) fn round_trip_time(stream: &mut Stream) -> Poll<Option<RoundTrip>> {
-    if !stream.transfers.collecting
-        && stream
-            .peer()
-            .is_none_or(|peer| peer.to_canonical().is_loopback())
-    {
+    let measured = stream.transfers.collecting
+        || stream
+            .peer_addr()
+            .is_ok_and(|peer| !peer.ip().to_canonical().is_loopback());
+    if !measured {
         return Poll::Ready(None);
     }
     let transfer = ready!(stream.poll_transfer());
@@ -339,15 +339,21 @@ impl Stream {
         Poll::Pending
     }
 
-    /// The address the connection sends to. `None` once it is over.
-    fn peer(&self) -> Option<IpAddr> {
+    /// The address and port the connection sends to, by the name a socket's
+    /// has on the other platforms. It has no IPv6 zone. Fails once the
+    /// connection is over, or where Network.framework names no address.
+    pub(crate) fn peer_addr(&self) -> io::Result<SocketAddr> {
         // SAFETY: the connection is live, and each copied object is owned here
-        // and live for the call it is given to.
-        unsafe {
-            let path = Owned::new(ffi::nw_connection_copy_current_path(self.connection.0))?;
-            let peer = Owned::new(ffi::nw_path_copy_effective_remote_endpoint(path.0))?;
-            endpoint_address(peer.0)
-        }
+        // and live for the calls it is given to.
+        let peer = unsafe {
+            Owned::new(ffi::nw_connection_copy_current_path(self.connection.0))
+                .and_then(|path| Owned::new(ffi::nw_path_copy_effective_remote_endpoint(path.0)))
+                .and_then(|peer| {
+                    let address = endpoint_address(peer.0)?;
+                    Some(SocketAddr::new(address, ffi::nw_endpoint_get_port(peer.0)))
+                })
+        };
+        peer.ok_or_else(|| io::ErrorKind::NotConnected.into())
     }
 
     /// A report of what the connection transfers from now on.
@@ -1069,8 +1075,8 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn a_peer_on_this_host_has_no_round_trip_time() {
-        let (mut stream, _peer) = connected().await;
-        assert_eq!(stream.peer(), Some(std::net::Ipv4Addr::LOCALHOST.into()));
+        let (mut stream, peer) = connected().await;
+        assert_eq!(stream.peer_addr().unwrap(), peer.local_addr().unwrap());
         assert_eq!(round_trip_time(&mut stream), Poll::Ready(None));
         assert!(!stream.transfers.collecting);
     }
@@ -1083,9 +1089,9 @@ pub(super) mod tests {
         step("connect to an address");
         let (mut stream, _peer) = connected().await;
         step("read the peer's address");
-        assert!(stream.peer().is_some());
+        assert!(stream.peer_addr().is_ok());
         step("read the peer's address again");
-        assert!(stream.peer().is_some());
+        assert!(stream.peer_addr().is_ok());
         step("ask for the round-trip time");
         assert_eq!(round_trip_time(&mut stream), Poll::Ready(None));
         // What it goes on to do for a peer on another host.
@@ -1154,7 +1160,7 @@ pub(super) mod tests {
     async fn a_connection_over_a_real_network_has_a_round_trip_time() {
         const REQUEST: &[u8] = b"HEAD / HTTP/1.1\r\nhost: example.com\r\n\r\n";
         let mut stream = connect("example.com", 80, &Held::default()).await.unwrap();
-        println!("connected to {:?}", stream.peer().unwrap());
+        println!("connected to {:?}", stream.peer_addr().unwrap());
         for _ in 0..5 {
             stream.write_all(REQUEST).await.unwrap();
             let mut head = Vec::new();
@@ -1234,7 +1240,7 @@ pub(super) mod tests {
     #[tokio::test]
     pub(crate) async fn bytes_go_both_ways_and_each_end_sees_the_other_close() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut tcp, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -1243,10 +1249,15 @@ pub(super) mod tests {
             tcp.write_all(&request).await.unwrap();
             request
         });
-        let mut stream = tokio::time::timeout(BOUND, connect("localhost", port, &Held::default()))
-            .await
-            .unwrap()
-            .unwrap();
+        let mut stream = tokio::time::timeout(
+            BOUND,
+            connect("localhost", address.port(), &Held::default()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // The address the name resolved to, not the name.
+        assert_eq!(stream.peer_addr().unwrap(), address);
         // More than the send window, so a write waits for sends to complete.
         let sent: Vec<u8> = (0..1_000_000_u32).map(|i| (i % 251) as u8).collect();
         stream.write_all(&sent).await.unwrap();

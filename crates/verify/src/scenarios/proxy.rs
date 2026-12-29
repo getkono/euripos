@@ -337,6 +337,7 @@ mod tests {
             device.actual.set(set.unwrap_or(Direct));
         };
         let context = Context {
+            hand_over: None,
             settings: &settings,
             announce: asked.is_some().then_some(&follow as &dyn Fn(&str)),
         };

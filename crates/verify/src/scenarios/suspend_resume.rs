@@ -66,6 +66,39 @@ pub(crate) async fn request_after(context: &Context<'_>) -> Verdict {
         .timing("recovery", start.elapsed()))
 }
 
+/// How long a request may take while Android may be blocking it.
+const PROBE: Duration = Duration::from_secs(3);
+
+/// A request on a connection from before Android's Doze, which blocks the
+/// app's traffic while the app keeps running, succeeds after it.
+pub(crate) async fn request_after_doze(context: &Context<'_>) -> Verdict {
+    if std::env::consts::OS != "android" {
+        return skipped("only Android has Doze");
+    }
+    let origin = context.origin()?;
+    let announce = context.someone()?;
+    let client = context.app_client();
+    get_ok(&client, origin).await?;
+    // On a connection of its own each time, so that `client` keeps the one
+    // from before.
+    let answers = async || {
+        let probe = context.app_client_within(PROBE);
+        get_ok(&probe, origin).await.is_ok()
+    };
+    announce(
+        "Turn the screen off and force the device into Doze (`dumpsys deviceidle force-idle`)",
+    );
+    context
+        .wait_until("the end of the app's traffic", async || !answers().await)
+        .await?;
+    announce("End the device's Doze (`dumpsys deviceidle unforce`) and turn the screen on");
+    context.wait_until("a request after Doze", answers).await?;
+    let start = Instant::now();
+    let status = get_ok(&client, origin).await?;
+    Ok(passed(format!("blocked in Doze, then answered {status}"))
+        .timing("recovery", start.elapsed()))
+}
+
 /// How long the process was not running between two readings of the wall
 /// clock [`TICK`] apart, if it was long enough for a suspend. The monotonic
 /// clock does not tell: on some platforms it stops too.

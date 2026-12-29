@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use euripos::{IpAvailability, NetworkFacts};
 
-use crate::check::{Context, Verdict, facts, failed, passed, skipped};
+use crate::check::{Context, Verdict, failed, passed, settled_facts, skipped};
 
 /// How a fact's value is read, as its `Debug` form.
 type Read = fn(&NetworkFacts) -> String;
@@ -21,7 +21,7 @@ pub(crate) const FACTS: [(&str, Read); 6] = [
 
 /// Every fact as `name=value`, and whether the network has a name. The name
 /// itself means nothing outside the process.
-fn list(facts: &NetworkFacts) -> String {
+pub(crate) fn list(facts: &NetworkFacts) -> String {
     let mut text = format!("network named: {}", facts.network().is_some());
     for (name, read) in FACTS {
         let _ = write!(text, ", {name}={}", read(facts));
@@ -29,9 +29,14 @@ fn list(facts: &NetworkFacts) -> String {
     text
 }
 
+/// Whether nothing is known of the network.
+pub(crate) fn unknown(facts: &NetworkFacts) -> bool {
+    facts.network().is_none() && FACTS.iter().all(|(_, read)| read(facts) == "Unknown")
+}
+
 /// A network is named exactly when an IP version routes.
 pub(crate) async fn network_is_named(_: &Context<'_>) -> Verdict {
-    let facts = facts();
+    let facts = settled_facts().await;
     let list = list(&facts);
     let versions = [facts.ipv4(), facts.ipv6()];
     let named = facts.network().is_some();
@@ -56,7 +61,7 @@ pub(crate) async fn network_is_named(_: &Context<'_>) -> Verdict {
 
 /// The facts the settings expect are the ones reported.
 pub(crate) async fn expected_facts(context: &Context<'_>) -> Verdict {
-    let facts = facts();
+    let facts = settled_facts().await;
     let list = list(&facts);
     let expect = &context.settings.expect;
     if expect.is_empty() {
