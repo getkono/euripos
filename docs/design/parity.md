@@ -309,7 +309,7 @@ The first of each. The addresses become part of the pool key when the route of a
 
 | Case | What happens |
 |---|---|
-| Several addresses | Tried in the order given, each once the one before has failed. With `happy_eyeballs`, each 250 ms after the one before, or at once when that fails; the first to connect wins. `connect_timeout` bounds all of them |
+| Several addresses | Tried in the order given, each once the one before has failed. With `happy_eyeballs`, each 250 ms after the one before, or at once when that fails; the first to connect wins. On macOS and iOS, one the system holds back lets the next start at once too, and goes on ([ADR 0003](../adr/0003-apple-network-framework.md), "Connections that wait"). `connect_timeout` bounds all of them |
 | HTTPS records | Not asked for: a record would send the request elsewhere |
 | Android | No lookup, so none on a network; the socket is bound to the network as always |
 | macOS, iOS | The endpoint is the address, so Network.framework looks nothing up. It cannot race separate endpoints, so `happy_eyeballs` decides here too, its one effect on these platforms |
