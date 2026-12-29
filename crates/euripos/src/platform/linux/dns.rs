@@ -83,7 +83,10 @@ async fn query_with(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
     use std::net::{IpAddr, Ipv4Addr};
+    use std::process::Command;
+    use std::time::Duration;
 
     use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
     use tokio::net::UdpSocket;
@@ -142,10 +145,10 @@ mod tests {
         resource("example.com", TYPE_SOA, ttl, &rdata)
     }
 
-    /// A name server on loopback that answers one query with each of
-    /// `replies`, in order.
-    async fn server(replies: Vec<Reply>) -> (IpAddr, u16, tokio::task::JoinHandle<()>) {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    /// A name server on loopback, on `port` or any where that is 0, that
+    /// answers one query with each of `replies`, in order.
+    async fn server(port: u16, replies: Vec<Reply>) -> (IpAddr, u16, tokio::task::JoinHandle<()>) {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).await.unwrap();
         let address = socket.local_addr().unwrap();
         let task = tokio::spawn(async move {
             for reply in replies {
@@ -176,7 +179,7 @@ mod tests {
     /// The answer to a query for `example.com` that the name server answers
     /// with `replies`, all of which it sends.
     async fn answered(replies: Vec<Reply>) -> Option<Answer> {
-        let (ip, port, server) = server(replies).await;
+        let (ip, port, server) = server(0, replies).await;
         let mut options = ResolverOpts::default();
         options.attempts = 1;
         let answer = query_with(config(ip, port), options, "example.com").await;
@@ -294,18 +297,84 @@ mod tests {
         assert_eq!(answer, None);
     }
 
-    #[tokio::test]
-    async fn the_system_configuration_is_queried_without_panicking() {
-        // Hosted runners resolve through their own configuration; whatever
-        // it answers for a reserved name, the query completes.
-        let answer = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            super::query_https(None, "euripos.invalid"),
-        )
-        .await;
+    /// Set in the process that has a system configuration of the test's own.
+    const CONFIGURED: &str = "EURIPOS_TEST_RESOLV_CONF";
+
+    /// The system's configuration names a server by its address alone, on port
+    /// 53, so the test runs again in a process with a network and a
+    /// `/etc/resolv.conf` of its own, as root there, and asks a name server on
+    /// that network's loopback.
+    ///
+    /// Skips where unprivileged namespaces are not permitted, except in CI,
+    /// as the tests in `namespace_tests` do.
+    #[test]
+    fn the_system_configuration_is_queried_without_panicking() {
+        const NAME: &str =
+            "platform::linux::dns::tests::the_system_configuration_is_queried_without_panicking";
+        /// Gives the process its configuration, in a file system of its own.
+        const CONFIGURE: &str = "ip link set lo up && mount -t tmpfs tmpfs /mnt \
+            && echo nameserver 127.0.0.1 > /mnt/resolv.conf \
+            && mount --bind /mnt/resolv.conf /etc/resolv.conf";
+        if std::env::var_os(CONFIGURED).is_some() {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(asks_the_configured_server());
+            return;
+        }
+        let configured = |then: &str| {
+            let mut command = Command::new("unshare");
+            command
+                .args(["--user", "--map-root-user", "--net", "--mount", "--"])
+                .args(["sh", "-c", &format!("{CONFIGURE} && {then}"), "sh"]);
+            command
+        };
+        let probe = configured("true").output();
+        if !probe.as_ref().is_ok_and(|output| output.status.success()) {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "no namespaces in CI: {probe:?}"
+            );
+            // Not `eprintln!`, whose output the harness hides when a test
+            // passes.
+            let skipped = format!("{NAME}: skipped: no namespaces: {probe:?}\n");
+            std::io::stderr().write_all(skipped.as_bytes()).unwrap();
+            return;
+        }
+        let output = configured("exec \"$@\"")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(CONFIGURED, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            answer.is_ok(),
-            "the query is bounded by the resolver's own timeouts"
+            output.status.success() && stdout.contains("1 passed"),
+            "{output:?}"
         );
+    }
+
+    async fn asks_the_configured_server() {
+        let https = resource("example.com", TYPE_HTTPS, 300, RDATA);
+        let reply = Reply {
+            answers: vec![https],
+            ..Reply::default()
+        };
+        let (_, _, server) = server(53, vec![reply]).await;
+        let answer = tokio::time::timeout(
+            Duration::from_secs(30),
+            super::query_https(None, "example.com"),
+        )
+        .await
+        .expect("the query is bounded by the resolver's own timeouts");
+        assert_eq!(
+            answer,
+            Some(Answer::Records(vec![Record {
+                rdata: RDATA.to_vec(),
+                ttl: 300
+            }]))
+        );
+        server.await.unwrap();
     }
 }

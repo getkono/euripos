@@ -1,4 +1,4 @@
-# The task interface: every gate CI runs is a task here, and CI runs the task.
+# The task interface: CI runs these tasks, and the checks vibe-check.toml adds.
 # Rust itself comes from rust-toolchain.toml through rustup.
 
 [tools]
@@ -8,6 +8,7 @@ pkl = "0.32.1"
 cargo-deny = "0.20.2"
 "cargo:cargo-public-api" = "0.52.0"
 "cargo:cargo-ndk" = "4.1.2"
+"cargo:cargo-fuzz" = "0.13.2"
 "github:obi1kenobi/cargo-semver-checks" = "0.51.0"
 cargo-binstall = "1.23.0"
 # javac for `android:dex`; the exact build, since the dex is committed.
@@ -24,7 +25,8 @@ cargo.binstall = true
 # the stable development toolchain: rustdoc's JSON format changes between
 # nightlies, and a cargo-public-api release reads only the format versions it
 # knows, so a floating nightly would break the API gates until the tool caught
-# up. Move it together with the cargo-public-api pin in `[tools]`.
+# up. Move it together with the cargo-public-api pin in `[tools]`. `fuzz` builds
+# with it too: the sanitizers need a nightly, and any will do.
 EURIPOS_API_NIGHTLY = "nightly-2026-10-22"
 # The stable release `api:semver` builds rustdoc JSON with, for the same reason:
 # a cargo-semver-checks release rejects the format versions it does not know, so
@@ -34,6 +36,11 @@ EURIPOS_API_NIGHTLY = "nightly-2026-10-22"
 EURIPOS_SEMVER_TOOLCHAIN = "1.99.1"
 # The Android API floor builds target (issue #12).
 EURIPOS_ANDROID_API = "29"
+# The iOS and macOS floors of docs/scope.md, read by rustc, the C compiler and
+# the linker. The Xcode project and scripts/verify-apple name them again;
+# `apple:floor` fails when they differ.
+IPHONEOS_DEPLOYMENT_TARGET = "17.0"
+MACOSX_DEPLOYMENT_TARGET = "14.0"
 # The SDK packages `android:dex` compiles the monitor's Java with, pinned with
 # the JDK below so the committed dex is reproducible.
 EURIPOS_ANDROID_PLATFORM = "android-36"
@@ -79,6 +86,46 @@ run = [
   "cargo test --workspace --all-targets --locked --no-default-features",
   "cargo test --workspace --doc --locked",
 ]
+
+# Not a gate: `test` runs the same checks on the seeds and on generated inputs.
+# The fuzz crate has no lockfile of its own: it takes the workspace's, so what is
+# fuzzed is the versions the workspace builds, and cargo adds libFuzzer to it.
+# The target is named because a prebuilt cargo-fuzz is a musl binary and builds
+# for musl otherwise, which has no sanitizer.
+[tasks.fuzz]
+description = "Fuzz the parsers of untrusted input for a short while (Linux and macOS)"
+usage = '''
+arg "[target]" help="One target of crates/euripos/fuzz; every target when omitted"
+flag "--seconds <seconds>" help="How long each target runs" default="30"
+'''
+depends = ["api:toolchain"]
+shell = "bash -c"
+run = '''
+set -euo pipefail
+dir=crates/euripos/fuzz
+host="$(rustc -vV | sed -n 's/^host: //p')"
+fuzz() { cargo "+$EURIPOS_API_NIGHTLY" fuzz "$@"; }
+cp Cargo.lock "$dir/Cargo.lock"
+targets="${usage_target:-$(fuzz list --fuzz-dir "$dir")}"
+failed=""
+for target in $targets; do
+  mkdir -p "$dir/corpus/$target"
+  # New inputs go to the first directory; the seeds are only read.
+  fuzz run --fuzz-dir "$dir" --target "$host" "$target" "$dir/corpus/$target" "$dir/seeds/$target" -- \
+    -max_total_time="${usage_seconds?}" -timeout=10 -rss_limit_mb=2048 -print_final_stats=1 \
+    || failed="$failed $target"
+done
+if [ -n "$failed" ]; then
+  echo "error: failed:$failed; the inputs are in $dir/artifacts" >&2
+  exit 1
+fi
+'''
+
+# Not part of `test`: it changes the machine's proxy settings, and refuses to
+# run anywhere but on a GitHub-hosted runner.
+[tasks."test:system-proxy"]
+description = "Test the configured system proxy and bypass list (hosted macOS and Windows runners only)"
+run = "cargo test -p euripos --test system_proxy --locked -- --ignored"
 
 [tasks."docs:check"]
 description = "Rustdoc with warnings denied"
@@ -269,6 +316,16 @@ jq -e '[.checks[] | select(.outcome == "failed") | .name] == ["closed-while-idle
 description = "Build the verification app, run it on the device adb sees and collect its reports (docs/design/verify.md)"
 run = "apps/android/drive"
 
+# Arguments after the task name go to the script; `scripts/verify-apple --help`
+# lists them, while `--help` after the task name is mise's own.
+[tasks."verify:ios"]
+description = "Build the verification app and run it on the connected iPhone, or with --simulator on a simulator (docs/design/verify.md; macOS only)"
+run = "scripts/verify-apple ios"
+
+[tasks."verify:macos"]
+description = "Build the verification app and run it on this Mac (docs/design/verify.md)"
+run = "scripts/verify-apple macos"
+
 [tasks."test:ios-sim"]
 description = "Run the test binaries on a booted iOS simulator (macOS only)"
 shell = "bash -c"
@@ -280,6 +337,37 @@ xcrun simctl boot "$udid" || true
 xcrun simctl bootstatus "$udid" -b
 export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn $udid"
 cargo test --workspace --locked --target aarch64-apple-ios-sim
+'''
+
+[tasks."apple:floor"]
+description = "Check that a build for an Apple target names the OS floor of docs/scope.md (macOS only)"
+usage = 'arg "<target>" help="Apple target triple"'
+shell = "bash -c"
+run = '''
+set -euo pipefail
+target="${usage_target?}"
+case "$target" in
+  *-apple-darwin) floor="$MACOSX_DEPLOYMENT_TARGET" ;;
+  *-apple-ios | *-apple-ios-sim) floor="$IPHONEOS_DEPLOYMENT_TARGET" ;;
+  *) echo "error: $target is not a macOS or iOS target" >&2; exit 1 ;;
+esac
+floors="IPHONEOS_DEPLOYMENT_TARGET=$IPHONEOS_DEPLOYMENT_TARGET
+MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET"
+for file in apps/apple/EuriposVerify.xcodeproj/project.pbxproj scripts/verify-apple; do
+  named="$(grep -oE '(IPHONEOS|MACOSX)_DEPLOYMENT_TARGET ?= ?[0-9.]+' "$file" | tr -d ' ' | sort -u)"
+  if [ "$named" != "$floors" ]; then
+    echo "error: $file names other deployment targets than mise.toml:" $named >&2
+    exit 1
+  fi
+done
+cargo build --locked -p euripos --example minimal --target "$target"
+bin="${CARGO_TARGET_DIR:-target}/$target/debug/examples/minimal"
+minos="$(xcrun vtool -show-build "$bin" | awk '$1 == "minos" { print $2 }')"
+if [ "$minos" != "$floor" ]; then
+  echo "error: $bin needs OS version ${minos:-unknown}, not the floor $floor" >&2
+  exit 1
+fi
+echo "$target: runs from OS version $minos"
 '''
 
 [tasks."android:dex"]
@@ -308,15 +396,16 @@ shell = "bash -c"
 run = '''
 set -euo pipefail
 target="${usage_target?}"
-cargo ndk --platform "$EURIPOS_ANDROID_API" -t "$target" test --workspace --locked --no-run --message-format=json \
-  | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true) | .executable // empty' \
-  > target/android-tests.txt
-# The list is read on fd 3 and adb gets no stdin: `adb shell` otherwise reads
-# the rest of the list and every binary after the first is skipped.
-while read -r exe <&3; do
-  remote="/data/local/tmp/$(basename "$exe")"
-  adb push "$exe" "$remote" >/dev/null </dev/null
-  adb shell -n "chmod 755 $remote && $remote; echo exit=\$?" | tee target/android-test.log
-  grep -q '^exit=0' target/android-test.log
-done 3< target/android-tests.txt
+log="${CARGO_TARGET_DIR:-target}/android-test.log"
+mkdir -p "$(dirname "$log")"
+# cargo-ndk makes itself cargo's runner: it pushes each test binary to the
+# device, runs it there and passes its exit status on. `--all-targets` leaves
+# the doc tests out, so every result below is a test binary's.
+cargo ndk --platform "$EURIPOS_ANDROID_API" -t "$target" test --workspace --all-targets --locked --no-fail-fast | tee "$log"
+# A run that reaches no test exits 0 as well.
+awk '/^test result: / { binaries++; passed += $4 }
+  END {
+    printf "%d test runs, %d tests passed on the device\n", binaries, passed
+    exit passed == 0
+  }' "$log" || { echo "no test ran on the device" >&2; exit 1; }
 '''

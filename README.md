@@ -14,6 +14,10 @@ reqwest is the right default for a server or a CLI on a stable network. It was n
 
 Every optimization over a plain hyper client must show a measured win over that baseline, and over reqwest, on real network paths recorded with [PathTrace](https://github.com/justin13888/PathTrace) and replayed in emulation. An optimization without that evidence stays off. Correctness fixes, such as not using a connection whose network is gone, need a deterministic test instead ([docs/scope.md](docs/scope.md#principles), Principle 3).
 
+## Hosts on the local network, on iOS and macOS
+
+iOS, and macOS 15 and later, ask the user before an app may connect to a host on the local network. Add [`NSLocalNetworkUsageDescription`](https://developer.apple.com/documentation/bundleresources/information-property-list/nslocalnetworkusagedescription) to the app's `Info.plist` to say why it does. The first such request waits for the answer until the connect timeout, 10 seconds by default, and so does every request after the user refused: the system does not tell the two apart. It then fails with `ErrorKind::Timeout(TimeoutKind::Connect)` ([ADR 0003](docs/adr/0003-apple-network-framework.md), "Connections that wait").
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.

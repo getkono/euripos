@@ -10,7 +10,9 @@
 
 ## Tasks
 
-mise is the task interface. CI runs these same tasks, so a green `mise run check` locally is the same gate CI applies on the host.
+mise is the task interface. CI runs these same tasks, so a green `mise run check` locally is the same gate CI's `check` job applies on the host.
+
+The `vibe-check` job adds what no task covers. [vibe-check.toml](vibe-check.toml) lists its checks: rustdoc, the doctests and the MSRV build of the libraries and binaries with all features, and the branch's commit messages, which `mise run commits:check` checks locally. A check that another job makes stays off there, with that job named beside it.
 
 | Task | What it runs |
 |---|---|
@@ -18,6 +20,7 @@ mise is the task interface. CI runs these same tasks, so a green `mise run check
 | `mise run fix` | `cargo fmt` and `cargo clippy --fix` |
 | `mise run lint` | `cargo fmt --check`, clippy pedantic with warnings denied (default features, then all features), `cargo deny check` over all features |
 | `mise run test` | Host unit, integration and doc tests, with default features and with all features |
+| `mise run fuzz [target] [--seconds N]` | Fuzzes each parser of untrusted input, or one, for 30 seconds or N (see "Fuzzing"); not a gate |
 | `mise run docs:check` | rustdoc with warnings denied |
 | `mise run api` | `api:check` and `api:cfg` |
 | `mise run api:check` | The facade crate's public API through `cargo public-api` (pinned nightly), diffed against `crates/euripos/tests/public-api/euripos.txt` |
@@ -31,12 +34,24 @@ mise is the task interface. CI runs these same tasks, so a green `mise run check
 | `mise run netlab [options]` | Compares two revisions, `v0.1.0` and `HEAD` by default, over emulated paths on a quiet Linux machine, and writes the results file an `evidence-gated` issue cites ([docs/design/netlab.md](docs/design/netlab.md), "Running a batch") |
 | `mise run verify [scenario] [options]` | The device verification suite on this Linux or Windows machine ([docs/design/verify.md](docs/design/verify.md)) |
 | `mise run verify:android [scenario] [options]` | The same suite in the app of `apps/android`, on the phone or emulator adb sees; the driver does over adb what the suite asks of a person |
+| `mise run verify:ios [scenario] [options]` | The same suite in the app of `apps/apple`, on the connected iPhone, or with `--simulator` on a simulator |
+| `mise run verify:macos [scenario] [options]` | The same app on this Mac |
 | `mise run verify:selftest` | Proves that a broken check fails the verification report |
 | `mise run netlab:smoke` | A short netlab batch on any Linux machine, to test the harness; its result is not citable |
 
 `test:ios-sim` and `test:android` run the test binaries on a simulator or an emulator; CI uses them, and they work locally with Xcode or with an Android NDK and a device on adb.
 
 `verify:android` needs `ANDROID_HOME` with the platform and build-tools that `mise.toml` pins and `platform-tools`, an NDK, and `rustup target add` for the device's ABI (`aarch64-linux-android` for a phone). Its options are in `apps/android/drive --help`.
+
+`test:system-proxy` runs the test of a proxy and bypass list configured on the machine (`crates/euripos/tests/system_proxy.rs`). It changes the system's proxy settings and puts them back, so the test is ignored by default, which keeps it out of `mise run test`, and it refuses to run anywhere but on a GitHub-hosted macOS or Windows runner. CI's macOS and Windows `test` jobs run it.
+
+`apple:floor TARGET` builds the minimal client for an Apple target triple, such as `aarch64-apple-ios`, and fails when the binary names another OS version than the floor `mise.toml` sets, or when the Xcode project or `scripts/verify-apple` names other floors ([docs/scope.md](docs/scope.md) states them). It needs a Mac with Xcode and `rustup target add` for that target; CI's `ios` and `verify-apple` jobs run it.
+
+`verify:ios` and `verify:macos` need a Mac with Xcode 16 or later, `jq`, and `rustup target add` for `aarch64-apple-ios` or, with `--simulator`, `aarch64-apple-ios-sim`; `scripts/verify-apple --help` lists the options. Both are meant to run over SSH too, `verify:macos` while the same user is logged in at the Mac; neither has yet (#139). An iPhone needs:
+
+- Developer Mode on, and the iPhone paired with the Mac (Xcode does both on first connection).
+- `EURIPOS_APPLE_TEAM`, the identifier of the team that signs the app, in the environment or in an uncommitted `mise.local.toml`, and that team's account in Xcode's settings.
+- Over SSH, `security unlock-keychain` first, or signing fails.
 
 `android:dex` compiles the Android monitor's Java (`crates/euripos/src/platform/android/NetworkMonitor.java`) into the `monitor.dex` beside it, which the library embeds. It needs `ANDROID_HOME` with the platform and build-tools that `mise.toml` pins, and the JDK it pins. Commit the dex with the Java that produced it; CI's `android` job rebuilds it and fails when they differ.
 
@@ -52,7 +67,7 @@ mise is the task interface. CI runs these same tasks, so a green `mise run check
 
 ## MSRV
 
-Edition 2024. The minimum supported Rust version is `rust-version` in the root `Cargo.toml`: the stable release two minor versions behind the current stable when it was last set (1.97 while 1.99 is stable). The `msrv` CI job checks it.
+Edition 2024. The minimum supported Rust version is `rust-version` in the root `Cargo.toml`: the stable release two minor versions behind the current stable when it was last set (1.97 while 1.99 is stable). The `msrv` CI job checks it with default features, and the `vibe-check` job checks the libraries and binaries with all features.
 
 Raising it is a minor change, not a breaking one: use `build(msrv): ...`, never `feat!`, and the changelog records it. The development toolchain in `rust-toolchain.toml` is separate: it floats on the latest stable release, and what a new release breaks is fixed in a pull request of its own.
 
@@ -90,6 +105,16 @@ Design precedes code. A change that adds or alters a behaviour lands a design se
 - Platform tests live in the platform module and run in that platform's CI job: native runners for Linux, macOS and Windows, the simulator for iOS, the emulator for Android. Device-only behaviour is named as a coverage gap and tracked in an issue.
 - A timeout or timing test bounds its own runtime and never sleeps for the full duration it asserts.
 
+### Fuzzing
+
+A parser of bytes that a server or the network controls has a function `check`, which panics where what must hold for any input does not: it never panics itself, reads no more than its input, and gives back what was written. Three things run it:
+
+- Property tests beside the parser, with [proptest](https://docs.rs/proptest), on arbitrary and on nearly valid inputs. Their seed is fixed, so every run tries the same cases.
+- `mise run test`, on the committed seeds in `crates/euripos/fuzz/seeds`.
+- The fuzz target of the same name in `crates/euripos/fuzz`, through `mise run fuzz`, on Linux or macOS. It is a workspace of its own, so its nightly toolchain and its dependencies are outside every other gate.
+
+A new parser adds its `check` to `__fuzz` in `lib.rs`, which exists only in tests and under `cfg(fuzzing)`, with a fuzz target and seeds. An input a run finds is in `crates/euripos/fuzz/artifacts`: file it, and add it as a seed or a unit test with the fix. A parser of a format only one platform has lives outside that platform's module where it needs nothing of the platform, as `platform/proxy_list.rs` does, so that it is tested on every one.
+
 ## API style
 
 The [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/checklist.html) apply, checked by clippy pedantic, `cargo public-api` and `cargo-semver-checks`. [docs/design/api.md](docs/design/api.md) holds the public API's design, the checklist and the gates.
@@ -111,8 +136,18 @@ The [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/checklist.h
 
 `cargo deny check` runs in `mise run lint`. It allows permissive licenses compatible with MIT OR Apache-2.0, crates.io as the only source, and no banned crate. A new dependency states in its pull request why it is needed.
 
-The `size-budget` workflow fails when the stripped minimal client on any target exceeds its budget, the size first measured plus 10%. Raising a budget needs a commit whose message says what grew, by how much and why; see [ADR 0001](docs/adr/0001-crypto-provider.md).
+The `size-budget` workflow fails when the stripped minimal client on any target exceeds its budget, the size measured when the budget was set plus 10%. Raising a budget needs a commit whose message says what grew, by how much and why; see [ADR 0001](docs/adr/0001-crypto-provider.md).
 
 ## Releases
 
-release-plz opens a release pull request on every push to `main`, with the version bump, the changelog entry built from the Conventional Commits since the last tag, and a `cargo-semver-checks` report. A maintainer merges it; the release job then tags `vX.Y.Z` and creates the GitHub release. Nothing is published to crates.io until a maintainer enables it in `release-plz.toml`.
+release-plz opens or updates a release pull request on every push to `main`, once the release app below is set up, with the version bump, the changelog entry built from the Conventional Commits since the last tag, and a `cargo-semver-checks` report. A maintainer merges it; the release job then tags `vX.Y.Z` and creates the GitHub release. Nothing is published to crates.io until a maintainer enables it in `release-plz.toml`.
+
+The release pull request is opened by a GitHub App, because one opened with `GITHUB_TOKEN` would not start CI. A maintainer sets it up once:
+
+1. Create a GitHub App with the repository permissions "Contents: read and write" and "Pull requests: read and write", and install it on this repository only.
+2. Set the Actions variable `RELEASE_APP_CLIENT_ID` to the app's client ID.
+3. Set the Actions secret `RELEASE_APP_PRIVATE_KEY` to a private key generated for the app.
+
+While `RELEASE_APP_CLIENT_ID` is unset, the `release-pr` job is skipped without a message and no release pull request is opened or updated. Tags and GitHub releases use `GITHUB_TOKEN` and need no app.
+
+A new unpublished crate gets an entry in `release-plz.toml` with `release = false` and its own `git_tag_name`, as `verify` has. Without them release-plz releases it too, or fails because the last `vX.Y.Z` tag does not hold it.

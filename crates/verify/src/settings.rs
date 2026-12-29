@@ -1,6 +1,7 @@
 //! What a run is told about the device and its surroundings.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use euripos::http::Uri;
@@ -22,6 +23,11 @@ pub struct Settings {
     /// configured to use it; any free port when absent. The checks that use
     /// `origin` then go direct, as that proxy serves only its own checks.
     pub proxy_port: Option<u16>,
+    /// A host that publishes HTTPS records offering `h3`, and serves `https`
+    /// on port 443 with a certificate the device trusts.
+    pub records_host: Option<String>,
+    /// A host that publishes no HTTPS records, and serves `https` likewise.
+    pub recordless_host: Option<String>,
     /// The facts the device is known to have, by
     /// `NetworkFacts` method name, as the value's `Debug` form.
     pub expect: BTreeMap<String, String>,
@@ -43,6 +49,8 @@ impl Default for Settings {
         Self {
             origin: None,
             proxy_port: None,
+            records_host: None,
+            recordless_host: None,
             expect: BTreeMap::new(),
             step_timeout_secs: 120,
             break_check: None,
@@ -66,6 +74,16 @@ impl Settings {
                 return Err(format!("origin `{origin}` is not an http or https URL"));
             }
         }
+        for (setting, host) in [
+            ("records_host", &self.records_host),
+            ("recordless_host", &self.recordless_host),
+        ] {
+            if let Some(host) = host
+                && !is_host_name(host)
+            {
+                return Err(format!("{setting} `{host}` is not a host name"));
+            }
+        }
         for name in self.expect.keys() {
             if !FACTS.iter().any(|(fact, _)| fact == name) {
                 return Err(format!("unknown fact `{name}` to expect"));
@@ -73,4 +91,14 @@ impl Settings {
         }
         Ok(())
     }
+}
+
+/// Whether `host` is a name alone: not a URL, no port, and not an address,
+/// which has no records.
+fn is_host_name(host: &str) -> bool {
+    host.parse::<IpAddr>().is_err()
+        && !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }

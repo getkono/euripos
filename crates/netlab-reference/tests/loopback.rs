@@ -174,8 +174,10 @@ async fn reports_failures<C: Reference>(client: C) {
     );
     assert!(broken["head_ms"]["p50"].is_f64(), "{broken}");
 
-    // The listener is gone, so nothing answers there.
-    let refused = printed(&measure(client, format!("download http://{address}/")).await);
+    // Nothing listens on port 1. The port just freed would not do: the system
+    // may give it to a test that runs beside this one, or to the client's own
+    // end of the connection, which then opens.
+    let refused = printed(&measure(client, "download http://127.0.0.1:1/".to_owned()).await);
     assert_holds(
         &refused,
         &json!({

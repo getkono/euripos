@@ -51,6 +51,11 @@ mod flag {
     pub(super) const DATA_SAVER_KNOWN: u32 = 1 << 7;
     /// Data Saver is on, and this app is not exempt from it.
     pub(super) const DATA_SAVER: u32 = 1 << 8;
+    /// The release gives every network that is not bandwidth-constrained
+    /// [`NOT_BANDWIDTH_CONSTRAINED`], so one without it is.
+    pub(super) const BANDWIDTH_KNOWN: u32 = 1 << 9;
+    /// `NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED`.
+    pub(super) const NOT_BANDWIDTH_CONSTRAINED: u32 = 1 << 10;
 }
 
 /// `NetworkCapabilities.TRANSPORT_*`, as bit positions in a report's
@@ -60,6 +65,8 @@ mod transport {
     pub(super) const WIFI: u32 = 1;
     pub(super) const ETHERNET: u32 = 3;
     pub(super) const VPN: u32 = 4;
+    /// From API 35.
+    pub(super) const SATELLITE: u32 = 10;
 }
 
 /// What the monitor's Java last reported about the default network.
@@ -184,6 +191,7 @@ fn facts(report: &Report) -> NetworkFacts {
     };
     // Data Saver limits background traffic on metered networks only.
     let constraint = match (metering, has(flag::DATA_SAVER_KNOWN)) {
+        _ if bandwidth_constrained(report) => Constraint::UltraConstrained,
         (Metering::Unknown, _) | (_, false) => Constraint::Unknown,
         (Metering::Metered, true) if has(flag::DATA_SAVER) => Constraint::Constrained,
         _ => Constraint::Unconstrained,
@@ -206,6 +214,17 @@ fn facts(report: &Report) -> NetworkFacts {
         ipv6: route(flag::IPV6),
         proxy: report.proxy.config(),
     }
+}
+
+/// Whether the network cannot carry high-bandwidth transfers: the platform
+/// says so, or it is a satellite one and the release has no way to say that it
+/// can.
+fn bandwidth_constrained(report: &Report) -> bool {
+    let has = |bit| report.flags & bit != 0;
+    let satellite = report.transports & (1 << transport::SATELLITE) != 0;
+    has(flag::CAPABILITIES)
+        && !has(flag::NOT_BANDWIDTH_CONSTRAINED)
+        && (has(flag::BANDWIDTH_KNOWN) || satellite)
 }
 
 /// The kind of a network with these transports. A VPN is other, as a tunnel
@@ -434,6 +453,45 @@ mod tests {
             Constraint::Unconstrained
         );
         assert_eq!(constraint(0), Constraint::Unknown);
+    }
+
+    #[test]
+    fn a_satellite_or_bandwidth_constrained_network_is_ultra_constrained() {
+        let constraint =
+            |transport: u32, flags| facts(&on(7, 1 << transport, KNOWN | flags)).constraint;
+        let known = flag::BANDWIDTH_KNOWN;
+        let not = flag::NOT_BANDWIDTH_CONSTRAINED;
+        // API 36 and later: the capability decides, whatever the transport.
+        for transport in [transport::CELLULAR, transport::SATELLITE] {
+            assert_eq!(constraint(transport, known), Constraint::UltraConstrained);
+            assert_eq!(
+                constraint(transport, known | not),
+                Constraint::Unconstrained
+            );
+        }
+        // Before it: only a satellite network is known to be, unless the
+        // capability came with an update of the connectivity module.
+        assert_eq!(
+            constraint(transport::SATELLITE, 0),
+            Constraint::UltraConstrained
+        );
+        assert_eq!(
+            constraint(transport::SATELLITE, not),
+            Constraint::Unconstrained
+        );
+        assert_eq!(
+            constraint(transport::CELLULAR, 0),
+            Constraint::Unconstrained
+        );
+        // It is the stricter of the two, on a network of any metering.
+        let saver = flag::DATA_SAVER | known | flag::NOT_METERED;
+        assert_eq!(
+            constraint(transport::CELLULAR, saver),
+            Constraint::UltraConstrained
+        );
+        // Nothing is said before the capabilities are reported.
+        let unreported = on(7, 1 << transport::SATELLITE, known);
+        assert_eq!(facts(&unreported).constraint, Constraint::Unknown);
     }
 
     #[test]

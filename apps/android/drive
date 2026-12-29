@@ -293,13 +293,16 @@ ended() {
 
 # run APPLICATION SCENARIO SETTINGS NAME: runs the scenario in a new process of
 # the app and collects its report as NAME.json. On an emulator every check runs
-# but https-records, which nothing can, and late-context among the others.
+# but those of https-records, whose hosts nobody names, and, among the others,
+# late-context and those of another platform.
 run() {
   local application="$1" report="$out/$4.json" line tries check status reported=""
   echo "== $4 (API $sdk, $type)" >&2
   rm -f "$report"
   wake
   device rm -f "/sdcard/Android/data/$application/files/report.json"
+  # Still set when the check failed before it asked for the script to go.
+  [ -z "$pac" ] || end_pac >&2
   # Ended before the next starts, or its log would be read again.
   device am force-stop "$application"
   for ((tries = 0; tries < 50; tries++)); do
@@ -352,7 +355,9 @@ run() {
   [ -n "$emulator" ] || return 0
   while IFS= read -r check; do
     case "$2/$check" in
-      */https-records | all/late-context) ;;
+      */https-records | */no-https-records | all/late-context) ;;
+      # Windows's alone.
+      all/wpad | all/metered-setting | all/proxy-setting) ;;
       *) echo "error: $check was skipped" >&2 && failed=1 ;;
     esac
   done < <(jq -r '.checks[]? | select(.outcome == "skipped") | .name' "$report")

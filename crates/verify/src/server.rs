@@ -8,15 +8,16 @@
 //! - `/then-reset` answers `ok` and resets the connection once it is idle.
 //! - `/reset` resets the connection in place of an answer.
 //! - `/stall` sends half of a response and no more.
-//! - `/proxy.pac` answers a PAC script that names this server as the proxy.
+//! - `/proxy.pac` answers a PAC script that names this server as the proxy
+//!   for every host but [`SCRIPT_DIRECT`].
 //!
 //! In absolute form it is a proxy that answers [`VIA_PROXY`] itself, once
 //! the request carries the credentials it was started with, if any.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rustls::ServerConfig;
@@ -29,6 +30,10 @@ use tokio_rustls::TlsAcceptor;
 
 /// What the proxy answers.
 pub(crate) const VIA_PROXY: &str = "via proxy";
+
+/// The one host the PAC script sends direct, which tells the script from a
+/// fixed proxy. No resolver knows it (RFC 6761 §6.4).
+pub(crate) const SCRIPT_DIRECT: &str = "direct.euripos-verify.invalid";
 
 /// How long a connection stays open after an answer it closes behind, so
 /// that the client has put it back in its pool.
@@ -44,10 +49,21 @@ pub(crate) struct FaultServer {
     accepting: AbortHandle,
 }
 
+/// A request the server has read.
+#[derive(Clone)]
+pub(crate) struct Carried {
+    /// The connection it came on, counted from 1 in the order of acceptance.
+    pub(crate) connection: usize,
+    pub(crate) target: String,
+}
+
 /// What has happened to the server's connections.
 #[derive(Default)]
 struct Events {
     connections: AtomicUsize,
+    requests: Mutex<Vec<Carried>>,
+    /// The PAC script was asked for.
+    script_fetched: AtomicBool,
     /// A connection was closed or reset on purpose.
     ended: Notify,
 }
@@ -73,8 +89,8 @@ impl FaultServer {
     /// Starts a server on `port`, any free one for 0, whose proxy wants the
     /// `Proxy-Authorization` value `credentials`.
     pub(crate) async fn start_on(port: u16, credentials: Option<&'static str>) -> io::Result<Self> {
-        Self::accept(port, move |address, mut tcp, events| async move {
-            if let Ok(end) = serve(&mut tcp, address, credentials).await {
+        Self::accept(port, move |address, number, mut tcp, events| async move {
+            if let Ok(end) = serve(&mut tcp, address, number, credentials, &events).await {
                 if matches!(end, End::Reset) {
                     let _ = tcp.set_zero_linger();
                 }
@@ -109,11 +125,11 @@ impl FaultServer {
             )
             .map_err(io::Error::other)?;
         let acceptor = TlsAcceptor::from(Arc::new(config));
-        Self::accept(0, move |address, tcp, _| {
+        Self::accept(0, move |address, number, tcp, events| {
             let acceptor = acceptor.clone();
             async move {
                 if let Ok(mut tls) = acceptor.accept(tcp).await {
-                    let _ = serve(&mut tls, address, None).await;
+                    let _ = serve(&mut tls, address, number, None, &events).await;
                 }
             }
         })
@@ -122,7 +138,7 @@ impl FaultServer {
 
     async fn accept<F, Fut>(port: u16, connection: F) -> io::Result<Self>
     where
-        F: Fn(SocketAddr, TcpStream, Arc<Events>) -> Fut + Send + 'static,
+        F: Fn(SocketAddr, usize, TcpStream, Arc<Events>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
@@ -131,8 +147,8 @@ impl FaultServer {
         let counted = events.clone();
         let accepting = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
-                counted.connections.fetch_add(1, Ordering::Relaxed);
-                tokio::spawn(connection(address, tcp, counted.clone()));
+                let number = counted.connections.fetch_add(1, Ordering::Relaxed) + 1;
+                tokio::spawn(connection(address, number, tcp, counted.clone()));
             }
         })
         .abort_handle();
@@ -148,9 +164,39 @@ impl FaultServer {
         format!("http://{}{path}", self.address)
     }
 
-    /// How many connections the server has accepted.
-    pub(crate) fn connections(&self) -> usize {
-        self.events.connections.load(Ordering::Relaxed)
+    /// The requests the server has read, in order.
+    pub(crate) fn requests(&self) -> Vec<Carried> {
+        self.events
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// How many connections the server has accepted, and what each carried.
+    pub(crate) fn describe_connections(&self) -> String {
+        let requests = self.requests();
+        let accepted = self.events.connections.load(Ordering::Relaxed);
+        let each: Vec<String> = (1..=accepted)
+            .map(|number| {
+                let targets: Vec<&str> = requests
+                    .iter()
+                    .filter(|request| request.connection == number)
+                    .map(|request| request.target.as_str())
+                    .collect();
+                if targets.is_empty() {
+                    format!("{number}: no request")
+                } else {
+                    format!("{number}: {}", targets.join(" "))
+                }
+            })
+            .collect();
+        format!("connections accepted: {accepted} ({})", each.join(", "))
+    }
+
+    /// Whether anything has asked the server for its PAC script.
+    pub(crate) fn script_fetched(&self) -> bool {
+        self.events.script_fetched.load(Ordering::Relaxed)
     }
 
     /// Waits until the server has closed or reset a connection; `false`
@@ -196,13 +242,24 @@ async fn read_head(
 async fn serve(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     address: SocketAddr,
+    number: usize,
     credentials: Option<&str>,
+    events: &Events,
 ) -> io::Result<End> {
     let mut stream = BufReader::new(stream);
     loop {
         let Some((target, presented)) = read_head(&mut stream).await? else {
             return Err(io::ErrorKind::UnexpectedEof.into());
         };
+        // Before the answer, so that whoever has the answer finds it here.
+        events
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Carried {
+                connection: number,
+                target: target.clone(),
+            });
         let (status, body) = match target.as_str() {
             "/ok" | "/then-close" | "/then-reset" => ("200 OK", "ok".into()),
             "/reset" => return Ok(End::Reset),
@@ -215,10 +272,18 @@ async fn serve(
                 stream.read_u8().await?;
                 continue;
             }
-            "/proxy.pac" => (
-                "200 OK",
-                format!("function FindProxyForURL(url, host) {{ return \"PROXY {address}\"; }}"),
-            ),
+            "/proxy.pac" => {
+                // Before the answer, so that no request the script routes
+                // comes first.
+                events.script_fetched.store(true, Ordering::Relaxed);
+                (
+                    "200 OK",
+                    format!(
+                        "function FindProxyForURL(url, host) \
+                         {{ return host == \"{SCRIPT_DIRECT}\" ? \"DIRECT\" : \"PROXY {address}\"; }}"
+                    ),
+                )
+            }
             target if target.starts_with("http://") => {
                 if credentials.is_some() && presented.as_deref() != credentials {
                     ("407 Proxy Authentication Required", String::new())

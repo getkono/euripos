@@ -18,6 +18,7 @@ import android.net.Proxy;
 import android.net.ProxyInfo;
 import android.net.RouteInfo;
 import android.net.Uri;
+import android.os.Build;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
@@ -39,10 +40,18 @@ final class NetworkMonitor extends ConnectivityManager.NetworkCallback {
     static final int BLOCKED = 1 << 6;
     static final int DATA_SAVER_KNOWN = 1 << 7;
     static final int DATA_SAVER = 1 << 8;
+    static final int BANDWIDTH_KNOWN = 1 << 9;
+    static final int NOT_BANDWIDTH_CONSTRAINED = 1 << 10;
 
     // NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED, from API 30;
     // below that no network has it.
     private static final int TEMPORARILY_NOT_METERED_CAPABILITY = 25;
+
+    // NetworkCapabilities.NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED. From API 36
+    // a network without it is constrained; below that it may be missing because
+    // the release does not know it.
+    private static final int NOT_BANDWIDTH_CONSTRAINED_CAPABILITY = 37;
+    private static final int NOT_BANDWIDTH_CONSTRAINED_SINCE = 36;
 
     private final ConnectivityManager connectivity;
     private Network network;
@@ -151,6 +160,12 @@ final class NetworkMonitor extends ConnectivityManager.NetworkCallback {
                 }
                 if (capabilities.hasCapability(TEMPORARILY_NOT_METERED_CAPABILITY)) {
                     flags |= TEMPORARILY_NOT_METERED;
+                }
+                if (Build.VERSION.SDK_INT >= NOT_BANDWIDTH_CONSTRAINED_SINCE) {
+                    flags |= BANDWIDTH_KNOWN;
+                }
+                if (capabilities.hasCapability(NOT_BANDWIDTH_CONSTRAINED_CAPABILITY)) {
+                    flags |= NOT_BANDWIDTH_CONSTRAINED;
                 }
             }
             if (link != null) {

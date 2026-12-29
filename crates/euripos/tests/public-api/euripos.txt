@@ -23,6 +23,29 @@ impl core::marker::Unpin for euripos::Constraint
 impl core::marker::UnsafeUnpin for euripos::Constraint
 impl core::panic::unwind_safe::RefUnwindSafe for euripos::Constraint
 impl core::panic::unwind_safe::UnwindSafe for euripos::Constraint
+#[non_exhaustive] pub enum euripos::CostClass
+pub euripos::CostClass::Constrained
+pub euripos::CostClass::Metered
+pub euripos::CostClass::Unknown
+pub euripos::CostClass::Unmetered
+impl core::clone::Clone for euripos::CostClass
+pub fn euripos::CostClass::clone(&self) -> Self
+impl core::cmp::Eq for euripos::CostClass
+impl core::cmp::PartialEq for euripos::CostClass
+pub fn euripos::CostClass::eq(&self, &Self) -> bool
+impl core::fmt::Debug for euripos::CostClass
+pub fn euripos::CostClass::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for euripos::CostClass
+pub fn euripos::CostClass::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for euripos::CostClass
+impl core::marker::StructuralPartialEq for euripos::CostClass
+impl core::marker::Freeze for euripos::CostClass
+impl core::marker::Send for euripos::CostClass
+impl core::marker::Sync for euripos::CostClass
+impl core::marker::Unpin for euripos::CostClass
+impl core::marker::UnsafeUnpin for euripos::CostClass
+impl core::panic::unwind_safe::RefUnwindSafe for euripos::CostClass
+impl core::panic::unwind_safe::UnwindSafe for euripos::CostClass
 #[non_exhaustive] pub enum euripos::ErrorKind
 pub euripos::ErrorKind::Body
 pub euripos::ErrorKind::Cancelled
@@ -179,6 +202,8 @@ pub fn euripos::Body::empty() -> Self
 pub async fn euripos::Body::text(self) -> core::result::Result<alloc::string::String, euripos::Error>
 pub fn euripos::Body::wrap<B>(B) -> Self where B: http_body::Body<Data = bytes::bytes::Bytes> + core::marker::Send + core::marker::Sync + 'static, <B as http_body::Body>::Error: core::convert::Into<alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>>
 impl euripos::Body
+pub fn euripos::Body::from_form<T: serde_core::ser::Serialize + ?core::marker::Sized>(&T) -> core::result::Result<Self, euripos::Error>
+impl euripos::Body
 pub fn euripos::Body::from_json<T: serde_core::ser::Serialize + ?core::marker::Sized>(&T) -> core::result::Result<Self, euripos::Error>
 pub async fn euripos::Body::json<T: serde_core::de::DeserializeOwned>(self) -> core::result::Result<T, euripos::Error>
 impl core::convert::From<&'static [u8]> for euripos::Body
@@ -231,8 +256,13 @@ pub struct euripos::Client
 impl euripos::Client
 pub fn euripos::Client::builder() -> euripos::ClientBuilder
 pub fn euripos::Client::network_facts(&self) -> euripos::NetworkFacts
+pub fn euripos::Client::network_quality(&self, euripos::NetworkId) -> euripos::NetworkQuality
 pub fn euripos::Client::new() -> Self
+pub fn euripos::Client::resume(&self)
+pub fn euripos::Client::seed_network_quality(&self, euripos::NetworkId, &euripos::NetworkQuality)
 pub fn euripos::Client::send<B>(&self, http::request::Request<B>) -> impl core::future::future::Future<Output = core::result::Result<http::response::Response<euripos::Body>, euripos::Error>> + core::marker::Send + 'static where B: core::convert::Into<euripos::Body>
+pub fn euripos::Client::suspend(&self)
+pub fn euripos::Client::watch_network_facts(&self) -> euripos::NetworkFactsWatcher
 impl core::clone::Clone for euripos::Client
 pub fn euripos::Client::clone(&self) -> Self
 impl core::default::Default for euripos::Client
@@ -251,16 +281,21 @@ impl euripos::ClientBuilder
 pub fn euripos::ClientBuilder::build(self) -> euripos::Client
 pub fn euripos::ClientBuilder::connect_timeout(self, core::time::Duration) -> Self
 pub fn euripos::ClientBuilder::cookie_store(self, bool) -> Self
+pub fn euripos::ClientBuilder::default_headers(self, http::header::map::HeaderMap) -> Self
 pub fn euripos::ClientBuilder::extra_root_certificates(self, impl core::iter::traits::collect::IntoIterator<Item = euripos::Certificate>) -> Self
+pub fn euripos::ClientBuilder::happy_eyeballs(self, bool) -> Self
 pub fn euripos::ClientBuilder::identity(self, euripos::Identity) -> Self
 pub fn euripos::ClientBuilder::max_redirects(self, u32) -> Self
+pub fn euripos::ClientBuilder::max_retries(self, u32) -> Self
 pub fn euripos::ClientBuilder::new() -> Self
 pub fn euripos::ClientBuilder::no_proxy(self) -> Self
 pub fn euripos::ClientBuilder::only_root_certificates(self, impl core::iter::traits::collect::IntoIterator<Item = euripos::Certificate>) -> Self
 pub fn euripos::ClientBuilder::proxy(self, euripos::Proxy) -> Self
 pub fn euripos::ClientBuilder::read_stall_timeout(self, core::time::Duration) -> Self
+pub fn euripos::ClientBuilder::resolve(self, &str, impl core::iter::traits::collect::IntoIterator<Item = core::net::socket_addr::SocketAddr>) -> Self
 pub fn euripos::ClientBuilder::tls_timeout(self, core::time::Duration) -> Self
 pub fn euripos::ClientBuilder::total_timeout(self, core::time::Duration) -> Self
+pub fn euripos::ClientBuilder::user_agent(self, http::header::value::HeaderValue) -> Self
 impl core::default::Default for euripos::ClientBuilder
 pub fn euripos::ClientBuilder::default() -> Self
 impl core::fmt::Debug for euripos::ClientBuilder
@@ -307,6 +342,25 @@ impl core::marker::Unpin for euripos::Form
 impl core::marker::UnsafeUnpin for euripos::Form
 impl !core::panic::unwind_safe::RefUnwindSafe for euripos::Form
 impl !core::panic::unwind_safe::UnwindSafe for euripos::Form
+pub struct euripos::Idempotent
+impl core::clone::Clone for euripos::Idempotent
+pub fn euripos::Idempotent::clone(&self) -> Self
+impl core::cmp::Eq for euripos::Idempotent
+impl core::cmp::PartialEq for euripos::Idempotent
+pub fn euripos::Idempotent::eq(&self, &Self) -> bool
+impl core::fmt::Debug for euripos::Idempotent
+pub fn euripos::Idempotent::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for euripos::Idempotent
+pub fn euripos::Idempotent::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for euripos::Idempotent
+impl core::marker::StructuralPartialEq for euripos::Idempotent
+impl core::marker::Freeze for euripos::Idempotent
+impl core::marker::Send for euripos::Idempotent
+impl core::marker::Sync for euripos::Idempotent
+impl core::marker::Unpin for euripos::Idempotent
+impl core::marker::UnsafeUnpin for euripos::Idempotent
+impl core::panic::unwind_safe::RefUnwindSafe for euripos::Idempotent
+impl core::panic::unwind_safe::UnwindSafe for euripos::Idempotent
 pub struct euripos::Identity
 impl euripos::Identity
 pub fn euripos::Identity::from_pem(&[u8], &[u8]) -> core::result::Result<Self, euripos::Error>
@@ -324,6 +378,7 @@ impl core::panic::unwind_safe::UnwindSafe for euripos::Identity
 pub struct euripos::NetworkFacts
 impl euripos::NetworkFacts
 pub fn euripos::NetworkFacts::constraint(&self) -> euripos::Constraint
+pub fn euripos::NetworkFacts::cost_class(&self) -> euripos::CostClass
 pub fn euripos::NetworkFacts::interface(&self) -> euripos::InterfaceKind
 pub fn euripos::NetworkFacts::ipv4(&self) -> euripos::IpAvailability
 pub fn euripos::NetworkFacts::ipv6(&self) -> euripos::IpAvailability
@@ -347,6 +402,18 @@ impl core::marker::Unpin for euripos::NetworkFacts
 impl core::marker::UnsafeUnpin for euripos::NetworkFacts
 impl core::panic::unwind_safe::RefUnwindSafe for euripos::NetworkFacts
 impl core::panic::unwind_safe::UnwindSafe for euripos::NetworkFacts
+pub struct euripos::NetworkFactsWatcher
+impl euripos::NetworkFactsWatcher
+pub async fn euripos::NetworkFactsWatcher::next(&mut self) -> core::option::Option<euripos::NetworkFacts>
+impl core::fmt::Debug for euripos::NetworkFactsWatcher
+pub fn euripos::NetworkFactsWatcher::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for euripos::NetworkFactsWatcher
+impl core::marker::Send for euripos::NetworkFactsWatcher
+impl core::marker::Sync for euripos::NetworkFactsWatcher
+impl core::marker::Unpin for euripos::NetworkFactsWatcher
+impl core::marker::UnsafeUnpin for euripos::NetworkFactsWatcher
+impl !core::panic::unwind_safe::RefUnwindSafe for euripos::NetworkFactsWatcher
+impl !core::panic::unwind_safe::UnwindSafe for euripos::NetworkFactsWatcher
 pub struct euripos::NetworkId(_)
 impl core::clone::Clone for euripos::NetworkId
 pub fn euripos::NetworkId::clone(&self) -> Self
@@ -366,6 +433,32 @@ impl core::marker::Unpin for euripos::NetworkId
 impl core::marker::UnsafeUnpin for euripos::NetworkId
 impl core::panic::unwind_safe::RefUnwindSafe for euripos::NetworkId
 impl core::panic::unwind_safe::UnwindSafe for euripos::NetworkId
+pub struct euripos::NetworkQuality
+impl euripos::NetworkQuality
+pub fn euripos::NetworkQuality::new() -> Self
+pub fn euripos::NetworkQuality::rtt(&self) -> core::option::Option<core::time::Duration>
+pub fn euripos::NetworkQuality::throughput(&self) -> core::option::Option<u64>
+pub fn euripos::NetworkQuality::with_rtt(self, core::time::Duration) -> Self
+pub fn euripos::NetworkQuality::with_throughput(self, u64) -> Self
+impl core::clone::Clone for euripos::NetworkQuality
+pub fn euripos::NetworkQuality::clone(&self) -> Self
+impl core::cmp::Eq for euripos::NetworkQuality
+impl core::cmp::PartialEq for euripos::NetworkQuality
+pub fn euripos::NetworkQuality::eq(&self, &Self) -> bool
+impl core::default::Default for euripos::NetworkQuality
+pub fn euripos::NetworkQuality::default() -> Self
+impl core::fmt::Debug for euripos::NetworkQuality
+pub fn euripos::NetworkQuality::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for euripos::NetworkQuality
+pub fn euripos::NetworkQuality::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for euripos::NetworkQuality
+impl core::marker::Freeze for euripos::NetworkQuality
+impl core::marker::Send for euripos::NetworkQuality
+impl core::marker::Sync for euripos::NetworkQuality
+impl core::marker::Unpin for euripos::NetworkQuality
+impl core::marker::UnsafeUnpin for euripos::NetworkQuality
+impl core::panic::unwind_safe::RefUnwindSafe for euripos::NetworkQuality
+impl core::panic::unwind_safe::UnwindSafe for euripos::NetworkQuality
 pub struct euripos::Part
 impl euripos::Part
 pub fn euripos::Part::content_type(self, http::header::value::HeaderValue) -> Self

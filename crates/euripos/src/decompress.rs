@@ -72,6 +72,8 @@ pub(crate) struct Decoder {
     coding: Coding,
     /// Encoded bytes received and not yet decoded.
     pending: BytesMut,
+    /// Set once the encoded body has had a byte.
+    started: bool,
 }
 
 /// The decoding state of one content coding.
@@ -133,6 +135,7 @@ impl Decoder {
         Self {
             coding,
             pending: BytesMut::new(),
+            started: false,
         }
     }
 
@@ -141,6 +144,7 @@ impl Decoder {
     /// the encoded bytes held stay those of one unfinished unit of the
     /// coding.
     pub(crate) fn feed(&mut self, input: &[u8]) {
+        self.started |= !input.is_empty();
         self.pending.extend_from_slice(input);
     }
 
@@ -161,8 +165,12 @@ impl Decoder {
 
     /// Once the encoded body has ended: the next step of the output left,
     /// `None` once it is all handed out, or an error when the body ended
-    /// before its coding's end.
+    /// before its coding's end. An encoded body of no bytes is an empty
+    /// body, not a stream cut short.
     pub(crate) fn finish(&mut self) -> io::Result<Option<Bytes>> {
+        if !self.started {
+            return Ok(None);
+        }
         if let Some(output) = self.next()? {
             return Ok(Some(output));
         }
@@ -323,6 +331,9 @@ mod zstd {
         decoder: FrameDecoder,
         /// Inside a frame: what is known of it.
         frame: Option<Frame>,
+        /// Inside a skippable frame: how many bytes of it are still to be
+        /// dropped.
+        skip: u32,
     }
 
     #[derive(Clone, Copy)]
@@ -340,6 +351,7 @@ mod zstd {
             Self {
                 decoder,
                 frame: None,
+                skip: 0,
             }
         }
     }
@@ -357,6 +369,16 @@ mod zstd {
                     return Ok((used, output.into()));
                 }
                 let rest = &input[used..];
+                if self.skip > 0 {
+                    // Dropped as it arrives: the frame may be up to 4 GiB.
+                    let dropped = u32::try_from(rest.len()).unwrap_or(u32::MAX).min(self.skip);
+                    if dropped == 0 {
+                        return Ok((used, Bytes::new()));
+                    }
+                    self.skip -= dropped;
+                    used += dropped as usize;
+                    continue;
+                }
                 let Some(frame) = self.frame else {
                     let header = self.start_frame(rest)?;
                     if header == 0 {
@@ -406,9 +428,9 @@ mod zstd {
             }
         }
 
-        /// Starts the next frame, or skips a skippable one, once its header
-        /// is at the start of `input`, and returns how many bytes it used:
-        /// none while the header has not all arrived.
+        /// Starts the next frame, skippable or not, once its header is at
+        /// the start of `input`, and returns how many bytes the header is:
+        /// none while it has not all arrived.
         fn start_frame(&mut self, input: &[u8]) -> io::Result<usize> {
             let Some(magic) = input.get(..4) else {
                 return Ok(0);
@@ -419,8 +441,8 @@ mod zstd {
                 let Some(size) = input.get(4..8) else {
                     return Ok(0);
                 };
-                let whole = 8 + u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
-                return Ok(if input.len() < whole { 0 } else { whole });
+                self.skip = u32::from_le_bytes([size[0], size[1], size[2], size[3]]);
+                return Ok(8);
             }
             if magic != MAGIC {
                 return Err(invalid("not a zstd frame"));
@@ -451,7 +473,7 @@ mod zstd {
         }
 
         pub(crate) fn finish(&self) -> io::Result<()> {
-            if self.frame.is_some() {
+            if self.frame.is_some() || self.skip > 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "the zstd stream ended inside a frame",
@@ -462,13 +484,69 @@ mod zstd {
     }
 }
 
+/// Checks what must hold for any `encoded` body under `coding`, where this
+/// build decodes it: it is decoded without a panic, a bounded step at a time,
+/// and to the same result whatever pieces it arrives in.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check(coding: &str, encoded: &[u8]) {
+    /// Where to stop: a few bytes may expand to any amount.
+    const ENOUGH: usize = 1 << 20;
+    // The output, and whether it is all of it: `None` where it was enough.
+    let decode = |piece: usize| {
+        let mut decoder = Decoder::for_coding(coding)?;
+        let mut output = Vec::new();
+        let mut pieces = encoded.chunks(piece);
+        let whole = loop {
+            let next = pieces.next();
+            if let Some(input) = next {
+                decoder.feed(input);
+            }
+            let end = loop {
+                let step = if next.is_some() {
+                    decoder.next()
+                } else {
+                    decoder.finish()
+                };
+                match step {
+                    Ok(Some(step)) => {
+                        assert!(!step.is_empty() && step.len() <= 64 << 10, "unbounded");
+                        output.extend_from_slice(&step);
+                        if output.len() > ENOUGH {
+                            break Some(None);
+                        }
+                    }
+                    Ok(None) => break next.is_none().then_some(Some(true)),
+                    Err(_) => break Some(Some(false)),
+                }
+            };
+            if let Some(end) = end {
+                break end;
+            }
+        };
+        Some((output, whole))
+    };
+    let (Some((at_once, whole)), Some((in_pieces, piecewise))) =
+        (decode(encoded.len().max(1)), decode(7))
+    else {
+        return;
+    };
+    let common = at_once.len().min(in_pieces.len());
+    assert!(at_once[..common] == in_pieces[..common], "other output");
+    if let (Some(whole), Some(piecewise)) = (whole, piecewise) {
+        assert_eq!(whole, piecewise, "valid in one of the two only");
+        assert!(!whole || at_once.len() == in_pieces.len(), "other length");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(any(feature = "gzip", feature = "brotli", feature = "zstd"))]
     use super::Decoder;
-    use super::{accept_encoding, decode};
+    use super::{accept_encoding, check, decode};
     use crate::Body;
+    use crate::property::{bytes, config};
     use http::{Method, Response, header};
+    use proptest::prelude::proptest;
 
     /// `hello, world\n` repeated 64 times, the plain text every fixture
     /// encodes (made with the `gzip`, `brotli` and `zstd` tools).
@@ -509,6 +587,48 @@ mod tests {
                     .count(),
                 codings.len()
             );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn any_body_decodes_alike_in_any_pieces(
+            gzip in bytes(include_bytes!("../tests/parity/fixtures/hello.gz")),
+            brotli in bytes(include_bytes!("../tests/parity/fixtures/hello.br")),
+            zstd in bytes(include_bytes!("../tests/parity/fixtures/hello.zst")),
+        ) {
+            check("gzip", &gzip);
+            check("br", &brotli);
+            check("zstd", &zstd);
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn zstd_frames_decode_to_what_was_encoded(
+            // `None` is a skippable frame.
+            frames in proptest::collection::vec(
+                proptest::option::of(proptest::collection::vec(0_u8..4, 0..2000)),
+                0..5,
+            ),
+            step in 1_usize..5000,
+        ) {
+            use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+            let encoded: Vec<u8> = frames
+                .iter()
+                .flat_map(|frame| match frame {
+                    Some(plain) => compress_to_vec(&plain[..], CompressionLevel::Fastest),
+                    None => skippable(300),
+                })
+                .collect();
+            let decoded = decode_in_steps("zstd", &encoded, step).expect("decodes");
+            let plain: Vec<u8> = frames.into_iter().flatten().flatten().collect();
+            proptest::prop_assert_eq!(decoded, plain);
         }
     }
 
@@ -567,6 +687,48 @@ mod tests {
         assert!(Decoder::for_coding("X-GZIP").is_some());
     }
 
+    /// RFC 1952 §2.2: a gzip stream is one member after another, as `cat a.gz
+    /// b.gz` makes it, and the members decode to one body.
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn gzip_decodes_member_after_member_and_rejects_a_truncated_one() {
+        let member = include_bytes!("../tests/parity/fixtures/hello.gz");
+        let encoded = [&member[..], member, member].concat();
+        for step in [1, 7, member.len(), encoded.len()] {
+            let decoded = decode_in_steps("gzip", &encoded, step).expect("decodes");
+            assert_eq!(decoded, plain().repeat(3).into_bytes(), "{step}");
+        }
+        // Cut inside the last member's trailer, then inside its header.
+        for cut in [3, member.len() - 5] {
+            let truncated = &encoded[..encoded.len() - cut];
+            assert!(decode_in_steps("gzip", truncated, 7).is_err(), "{cut}");
+        }
+    }
+
+    /// What follows the end of the encoded stream and starts no other is
+    /// not dropped in silence: the body is not what its coding says.
+    #[cfg(any(feature = "gzip", feature = "brotli", feature = "zstd"))]
+    #[test]
+    fn data_after_the_end_of_a_coding_is_refused() {
+        let fixtures: [(&str, &[u8]); 3] = [
+            ("gzip", include_bytes!("../tests/parity/fixtures/hello.gz")),
+            ("br", include_bytes!("../tests/parity/fixtures/hello.br")),
+            ("zstd", include_bytes!("../tests/parity/fixtures/hello.zst")),
+        ];
+        for (coding, encoded) in fixtures {
+            if Decoder::for_coding(coding).is_none() {
+                continue;
+            }
+            for trailing in [&b"trailing data"[..], b"x", b"\0"] {
+                let encoded = [encoded, trailing].concat();
+                for step in [1, 7, encoded.len()] {
+                    let decoded = decode_in_steps(coding, &encoded, step);
+                    assert!(decoded.is_err(), "{coding}: {trailing:?} by {step}");
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "brotli")]
     #[test]
     fn brotli_decodes_in_any_pieces_and_rejects_truncation() {
@@ -585,6 +747,70 @@ mod tests {
             include_bytes!("../tests/parity/fixtures/hello.zst"),
             true,
         );
+    }
+
+    /// A body of no bytes under a content coding holds no encoded stream to
+    /// be cut short: it decodes to an empty body.
+    #[cfg(any(feature = "gzip", feature = "brotli", feature = "zstd"))]
+    #[test]
+    fn an_empty_encoded_body_decodes_to_an_empty_body() {
+        for (coding, enabled) in super::CODINGS {
+            if !enabled {
+                continue;
+            }
+            let output = decode_in_steps(coding, b"", 1).expect(coding);
+            assert!(output.is_empty(), "{coding}");
+            let mut decoder = Decoder::for_coding(coding).expect("a decoder in this build");
+            decoder.feed(b"");
+            assert!(decoder.finish().expect(coding).is_none(), "{coding}");
+        }
+    }
+
+    /// A skippable frame of `content` zeros (RFC 8878 §3.1.2).
+    #[cfg(feature = "zstd")]
+    fn skippable(content: u16) -> Vec<u8> {
+        let mut frame = 0x184D_2A53_u32.to_le_bytes().to_vec();
+        frame.extend_from_slice(&u32::from(content).to_le_bytes());
+        frame.resize(frame.len() + usize::from(content), 0);
+        frame
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_skips_skippable_frames_in_any_pieces_and_rejects_truncation() {
+        let mut encoded = skippable(0);
+        encoded.extend_from_slice(&skippable(5000));
+        encoded.extend_from_slice(include_bytes!("../tests/parity/fixtures/hello.zst"));
+        encoded.extend_from_slice(&skippable(9));
+        for step in [1, 7, 4096, encoded.len()] {
+            let decoded = decode_in_steps("zstd", &encoded, step).expect("decodes");
+            assert_eq!(decoded, plain().into_bytes(), "{step}");
+        }
+        // Cut inside the last frame's content, after its header, then
+        // inside its header.
+        for cut in [1, 9, 10] {
+            let truncated = &encoded[..encoded.len() - cut];
+            let error = decode_in_steps("zstd", truncated, 7).expect_err("truncated");
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{cut}");
+        }
+    }
+
+    /// A skippable frame may declare 4 GiB, so its content is dropped as it
+    /// arrives rather than held until the frame is whole.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_does_not_hold_a_skippable_frame() {
+        let mut decoder = Decoder::for_coding("zstd").expect("a decoder in this build");
+        let mut header = skippable(0);
+        header[4..].copy_from_slice(&u32::MAX.to_le_bytes());
+        decoder.feed(&header);
+        for _ in 0..64 {
+            decoder.feed(&[0; 16 << 10]);
+            assert!(decoder.next().expect("skips").is_none());
+            assert!(decoder.pending.is_empty(), "held");
+        }
+        assert!(decoder.pending.capacity() <= 64 << 10, "grew");
+        assert!(decoder.finish().is_err(), "the frame never ended");
     }
 
     /// Reads `encoded`, arriving as one piece, through a decoded body for

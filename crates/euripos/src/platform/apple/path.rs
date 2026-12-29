@@ -3,7 +3,8 @@
 //! expensive and constrained flags.
 
 use std::cell::{Cell, RefCell};
-use std::ffi::c_void;
+use std::ffi::{CStr, c_char, c_void};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -48,13 +49,19 @@ pub(crate) async fn network_source() -> Option<AppleSource> {
         ffi::nw_path_monitor_start(monitor.0);
     }
     let _ = tokio::time::timeout(PATH_STARTUP, shared.notify.notified()).await;
-    Some(AppleSource { monitor, shared })
+    Some(AppleSource {
+        monitor,
+        shared,
+        addresses: Vec::new(),
+    })
 }
 
 /// The Apple network source.
 pub(crate) struct AppleSource {
     monitor: Owned,
     shared: Arc<Shared>,
+    /// The addresses of the path's interface, as last read.
+    addresses: Vec<IpAddr>,
 }
 
 /// What the monitor's handler hands to the source.
@@ -67,12 +74,25 @@ struct Shared {
 
 impl Source for AppleSource {
     fn observe(&mut self) -> NetworkFacts {
-        self.shared
+        let reading = self
+            .shared
             .reading
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map_or(NetworkFacts::UNKNOWN, Reading::facts)
+            .clone();
+        let Some(reading) = reading else {
+            return NetworkFacts::UNKNOWN;
+        };
+        // Read here rather than in the monitor's handler, so the reading
+        // that confirms a new network sees the address it has by then. A
+        // read that fails says nothing about the network: keep the last.
+        let addresses = reading.interface.map_or(Some(Vec::new()), |interface| {
+            interface_addresses(interface.index)
+        });
+        if let Some(addresses) = addresses {
+            self.addresses = addresses;
+        }
+        reading.facts(&self.addresses)
     }
 
     async fn changed(&mut self) {
@@ -138,7 +158,7 @@ impl Reading {
         let enumerate_gateways = StackBlock::new(|gateway: ffi::nw_endpoint_t| {
             // SAFETY: the endpoint is live for the call; an address
             // endpoint's address is valid while the endpoint is.
-            if let Some(address) = unsafe { gateway_address(gateway) } {
+            if let Some(address) = unsafe { endpoint_address(gateway) } {
                 gateways.borrow_mut().push(address);
             }
             1
@@ -161,8 +181,8 @@ impl Reading {
         }
     }
 
-    /// The facts this reading reports.
-    fn facts(&self) -> NetworkFacts {
+    /// The facts this reading reports, where its interface has `addresses`.
+    fn facts(&self, addresses: &[IpAddr]) -> NetworkFacts {
         // A satisfied path routes traffic, so one reporting neither version
         // (the iOS simulator's) has not said which routes.
         let silent = self.status == ffi::NW_PATH_STATUS_SATISFIED && !self.ipv4 && !self.ipv6;
@@ -189,7 +209,7 @@ impl Reading {
         if self.status != ffi::NW_PATH_STATUS_SATISFIED {
             return facts;
         }
-        facts.network = Some(NetworkId::from_key(&self.key()));
+        facts.network = Some(NetworkId::from_key(&self.key(addresses)));
         facts.interface = self
             .interface
             .map_or(InterfaceKind::Unknown, |interface| kind(interface.kind));
@@ -208,14 +228,105 @@ impl Reading {
         facts
     }
 
-    /// What identifies the network: the interface traffic leaves through
-    /// and its gateways, in an order of their own.
-    fn key(&self) -> (Option<u32>, Vec<IpAddr>) {
-        let mut gateways = self.gateways.clone();
-        gateways.sort_unstable();
-        gateways.dedup();
-        (self.interface.map(|interface| interface.index), gateways)
+    /// What identifies the network: the interface traffic leaves through,
+    /// and those of its gateways and its `addresses` that name a network,
+    /// each in an order of their own.
+    fn key(&self, addresses: &[IpAddr]) -> (Option<u32>, Vec<IpAddr>, Vec<IpAddr>) {
+        (
+            self.interface.map(|interface| interface.index),
+            naming_gateways(&self.gateways),
+            naming_addresses(addresses),
+        )
     }
+}
+
+/// The part of a path's `gateways` that tells its network from another: the
+/// IPv4 ones, or the IPv6 ones where there is no IPv4 one. Sorted, without
+/// duplicates.
+///
+/// An IPv6 router may appear or go beside IPv4, all on one network
+/// (docs/design/network-context.md, "Network identity"). A link-local
+/// gateway counts, as IPv6 routers have no other address on the link; one
+/// for 464XLAT, alike on every IPv6-only network, does not.
+fn naming_gateways(gateways: &[IpAddr]) -> Vec<IpAddr> {
+    let (mut v4, v6): (Vec<_>, Vec<_>) = gateways.iter().partition(|gateway| gateway.is_ipv4());
+    v4.retain(|gateway| !matches!(gateway, IpAddr::V4(address) if is_clat(*address)));
+    let mut naming = if v4.is_empty() { v6 } else { v4 };
+    naming.sort_unstable();
+    naming.dedup();
+    naming
+}
+
+/// The part of an interface's `addresses` that tells its network from
+/// another: its IPv4 addresses, or the /64 prefixes of its IPv6 ones where it
+/// has no IPv4 one. Sorted, without duplicates.
+///
+/// Temporary IPv6 addresses rotate within a prefix, and IPv6 may arrive, go
+/// or be renumbered beside IPv4, all on one network
+/// (docs/design/network-context.md, "Network identity"). Addresses that are
+/// the same on every network, or made up by the host, name none.
+fn naming_addresses(addresses: &[IpAddr]) -> Vec<IpAddr> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for address in addresses {
+        match address {
+            IpAddr::V4(address) if !address.is_link_local() && !is_clat(*address) => {
+                v4.push(IpAddr::V4(*address));
+            }
+            IpAddr::V6(address) if !address.is_unicast_link_local() => {
+                let prefix = u128::from(*address) & !u128::from(u64::MAX);
+                v6.push(IpAddr::V6(Ipv6Addr::from(prefix)));
+            }
+            _ => {}
+        }
+    }
+    let mut naming = if v4.is_empty() { v6 } else { v4 };
+    naming.sort_unstable();
+    naming.dedup();
+    naming
+}
+
+/// Whether `address` is in 192.0.0.0/29 (RFC 7335), from which the system
+/// gives an interface on an IPv6-only network an address for 464XLAT.
+fn is_clat(address: Ipv4Addr) -> bool {
+    matches!(address.octets(), [192, 0, 0, 0..=7])
+}
+
+/// The IP addresses the interface with `index` has now, empty where there is
+/// no such interface. `None` where the system does not say.
+fn interface_addresses(index: u32) -> Option<Vec<IpAddr>> {
+    let mut name: [c_char; libc::IF_NAMESIZE] = [0; libc::IF_NAMESIZE];
+    // SAFETY: `name` has the `IF_NAMESIZE` bytes the call may write.
+    if unsafe { libc::if_indextoname(index, name.as_mut_ptr()) }.is_null() {
+        return addresses_without_a_name(&io::Error::last_os_error());
+    }
+    let mut list = std::ptr::null_mut();
+    // SAFETY: `list` is where the call stores the list it allocates.
+    if unsafe { libc::getifaddrs(&raw mut list) } != 0 {
+        return None;
+    }
+    let mut addresses = Vec::new();
+    let mut next = list;
+    // SAFETY: each entry, its name and its address are live until the list is
+    // freed, below; both names are NUL-terminated, and an address is null or
+    // as long as its family says.
+    unsafe {
+        while let Some(entry) = next.as_ref() {
+            if CStr::from_ptr(entry.ifa_name) == CStr::from_ptr(name.as_ptr()) {
+                addresses.extend(ip_address(entry.ifa_addr));
+            }
+            next = entry.ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    Some(addresses)
+}
+
+/// The addresses of an interface whose name `if_indextoname` failed to find
+/// with `error`: none where there is no such interface. Apple's looks the name
+/// up with `getifaddrs`, so any other error is a failed read, `None`.
+fn addresses_without_a_name(error: &io::Error) -> Option<Vec<IpAddr>> {
+    (error.raw_os_error() == Some(libc::ENXIO)).then(Vec::new)
 }
 
 /// The kind of interface `nw_interface_type_t` `kind` names.
@@ -234,7 +345,7 @@ fn kind(kind: u32) -> InterfaceKind {
 /// # Safety
 ///
 /// `endpoint` is a live `nw_endpoint_t`.
-unsafe fn gateway_address(endpoint: ffi::nw_endpoint_t) -> Option<IpAddr> {
+pub(super) unsafe fn endpoint_address(endpoint: ffi::nw_endpoint_t) -> Option<IpAddr> {
     // SAFETY: `endpoint` is live, per the contract.
     unsafe {
         if ffi::nw_endpoint_get_type(endpoint) != ffi::NW_ENDPOINT_TYPE_ADDRESS {
@@ -294,9 +405,13 @@ fn is_ultra_constrained() -> Option<unsafe extern "C" fn(ffi::nw_path_t) -> bool
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::net::IpAddr;
 
-    use super::{Interface, Reading, ffi, ip_address, network_source};
+    use super::{
+        Interface, Reading, addresses_without_a_name, ffi, interface_addresses, ip_address,
+        network_source,
+    };
     use crate::monitor::Source;
     use crate::{Constraint, InterfaceKind, IpAvailability, Metering, ProxyConfig};
 
@@ -317,9 +432,21 @@ mod tests {
         }
     }
 
+    /// The addresses of that interface.
+    fn home_addresses() -> Vec<IpAddr> {
+        ips(&["fe80::7", "192.0.2.7"])
+    }
+
+    fn ips(addresses: &[&str]) -> Vec<IpAddr> {
+        addresses
+            .iter()
+            .map(|address| address.parse().unwrap())
+            .collect()
+    }
+
     #[test]
     fn a_satisfied_path_reports_its_interface_flags_and_ip_versions() {
-        let facts = wifi().facts();
+        let facts = wifi().facts(&home_addresses());
         assert!(facts.network.is_some());
         assert_eq!(facts.interface, InterfaceKind::Wifi);
         assert_eq!(facts.metering, Metering::Unmetered);
@@ -337,7 +464,7 @@ mod tests {
             constrained: true,
             ..wifi()
         }
-        .facts();
+        .facts(&home_addresses());
         assert_eq!(cellular.interface, InterfaceKind::Cellular);
         assert_eq!(cellular.metering, Metering::Metered);
         assert_eq!(cellular.constraint, Constraint::Constrained);
@@ -349,12 +476,18 @@ mod tests {
             }),
             ..wifi()
         };
-        assert_eq!(wired.facts().interface, InterfaceKind::Ethernet);
+        assert_eq!(
+            wired.facts(&home_addresses()).interface,
+            InterfaceKind::Ethernet
+        );
         let tunnel = Reading {
             interface: Some(Interface { index: 12, kind: 0 }),
             ..wifi()
         };
-        assert_eq!(tunnel.facts().interface, InterfaceKind::Other);
+        assert_eq!(
+            tunnel.facts(&home_addresses()).interface,
+            InterfaceKind::Other
+        );
     }
 
     #[test]
@@ -364,13 +497,19 @@ mod tests {
             ultra_constrained: Some(true),
             ..wifi()
         };
-        assert_eq!(ultra.facts().constraint, Constraint::UltraConstrained);
+        assert_eq!(
+            ultra.facts(&home_addresses()).constraint,
+            Constraint::UltraConstrained
+        );
         let constrained = Reading {
             constrained: true,
             ultra_constrained: Some(false),
             ..wifi()
         };
-        assert_eq!(constrained.facts().constraint, Constraint::Constrained);
+        assert_eq!(
+            constrained.facts(&home_addresses()).constraint,
+            Constraint::Constrained
+        );
     }
 
     // The iOS simulator's path is satisfied and reports neither version:
@@ -382,7 +521,7 @@ mod tests {
             ipv6: false,
             ..wifi()
         }
-        .facts();
+        .facts(&home_addresses());
         assert!(facts.network.is_some());
         assert_eq!(facts.ipv4, IpAvailability::Unknown);
         assert_eq!(facts.ipv6, IpAvailability::Unknown);
@@ -392,7 +531,7 @@ mod tests {
             ipv6: true,
             ..wifi()
         }
-        .facts();
+        .facts(&home_addresses());
         assert_eq!(v6_only.ipv4, IpAvailability::Unavailable);
         assert_eq!(v6_only.ipv6, IpAvailability::Available);
     }
@@ -408,7 +547,7 @@ mod tests {
                 ipv4: false,
                 ..wifi()
             }
-            .facts();
+            .facts(&home_addresses());
             assert_eq!(facts.network, None);
             assert_eq!(facts.interface, InterfaceKind::Unknown);
             assert_eq!(facts.metering, Metering::Unknown);
@@ -419,27 +558,26 @@ mod tests {
 
     #[test]
     fn the_network_is_the_interface_and_its_gateways() {
-        let home = wifi().facts().network;
+        let home = wifi().facts(&home_addresses()).network;
         // The same gateways, reported in another order or twice.
         let reordered = Reading {
-            gateways: vec![
-                "fe80::1".parse().unwrap(),
-                "192.0.2.1".parse().unwrap(),
-                "fe80::1".parse().unwrap(),
-            ],
+            gateways: ips(&["192.0.2.2", "192.0.2.1", "192.0.2.2"]),
             ..wifi()
         };
-        let with_v6 = Reading {
-            gateways: vec!["192.0.2.1".parse().unwrap(), "fe80::1".parse().unwrap()],
+        let two_gateways = Reading {
+            gateways: ips(&["192.0.2.1", "192.0.2.2"]),
             ..wifi()
         };
-        assert_eq!(reordered.facts().network, with_v6.facts().network);
+        assert_eq!(
+            reordered.facts(&home_addresses()).network,
+            two_gateways.facts(&home_addresses()).network
+        );
         // Another Wi-Fi network on the same interface, or another interface.
         let other_wifi = Reading {
             gateways: vec!["198.51.100.1".parse().unwrap()],
             ..wifi()
         };
-        assert_ne!(other_wifi.facts().network, home);
+        assert_ne!(other_wifi.facts(&home_addresses()).network, home);
         let other_interface = Reading {
             interface: Some(Interface {
                 index: 5,
@@ -447,13 +585,117 @@ mod tests {
             }),
             ..wifi()
         };
-        assert_ne!(other_interface.facts().network, home);
+        assert_ne!(other_interface.facts(&home_addresses()).network, home);
         // A flag changing is not a new network.
         let expensive = Reading {
             expensive: true,
             ..wifi()
         };
-        assert_eq!(expensive.facts().network, home);
+        assert_eq!(expensive.facts(&home_addresses()).network, home);
+    }
+
+    #[test]
+    fn an_ipv6_gateway_beside_an_ipv4_one_does_not_change_the_network() {
+        let network = |gateways: &[&str]| {
+            let path = Reading {
+                gateways: ips(gateways),
+                ..wifi()
+            };
+            path.facts(&home_addresses()).network
+        };
+        let home = network(&["192.0.2.1"]);
+        assert_eq!(network(&["192.0.2.1", "fe80::1"]), home);
+        assert_eq!(network(&["fe80::2", "192.0.2.1"]), home);
+        // Another IPv4 gateway is another network, whatever IPv6 does.
+        assert_ne!(network(&["198.51.100.1", "fe80::1"]), home);
+    }
+
+    #[test]
+    fn ipv6_gateways_name_the_network_where_there_is_no_ipv4_one() {
+        let network = |gateways: &[&str]| {
+            let path = Reading {
+                gateways: ips(gateways),
+                ipv4: false,
+                ipv6: true,
+                ..wifi()
+            };
+            path.facts(&ips(&["fe80::7", "2001:db8:1::7"])).network
+        };
+        let home = network(&["fe80::1"]);
+        assert_ne!(network(&["fe80::2"]), home);
+        assert_ne!(network(&[]), home);
+        assert_eq!(
+            network(&["fe80::2", "fe80::1", "fe80::2"]),
+            network(&["fe80::1", "fe80::2"])
+        );
+        // A 464XLAT gateway, alike on every IPv6-only network, does not
+        // stand for an IPv4 one.
+        assert_eq!(network(&["192.0.0.1", "fe80::1"]), home);
+        assert_ne!(network(&["192.0.0.1", "fe80::2"]), home);
+    }
+
+    // Home and a café, both with the gateway 192.0.2.1 on the same interface.
+    #[test]
+    fn a_new_ipv4_address_behind_the_same_gateway_is_a_new_network() {
+        let network = |addresses: &[&str]| wifi().facts(&ips(addresses)).network;
+        let home = network(&["fe80::7", "192.0.2.7"]);
+        assert_ne!(network(&["fe80::7", "192.0.2.8"]), home);
+        // The same addresses, reported in another order or twice.
+        assert_eq!(network(&["192.0.2.7", "fe80::7", "192.0.2.7"]), home);
+    }
+
+    #[test]
+    fn ipv6_beside_an_ipv4_address_does_not_change_the_network() {
+        let network = |addresses: &[&str]| wifi().facts(&ips(addresses)).network;
+        let home = network(&["192.0.2.7"]);
+        assert_eq!(network(&["192.0.2.7", "2001:db8:1::7"]), home);
+        assert_eq!(network(&["192.0.2.7", "2001:db8:2::7"]), home);
+    }
+
+    #[test]
+    fn ipv6_names_the_network_by_prefix_where_there_is_no_ipv4_address() {
+        let path = Reading {
+            gateways: ips(&["fe80::1"]),
+            ipv4: false,
+            ipv6: true,
+            ..wifi()
+        };
+        let network = |addresses: &[&str]| path.facts(&ips(addresses)).network;
+        let home = network(&["fe80::7", "2001:db8:1::7"]);
+        // A temporary address rotates, or joins the stable one.
+        assert_eq!(network(&["fe80::7", "2001:db8:1::a1b2"]), home);
+        assert_eq!(
+            network(&["fe80::7", "2001:db8:1::7", "2001:db8:1::a1b2"]),
+            home
+        );
+        assert_ne!(network(&["fe80::7", "2001:db8:2::7"]), home);
+        // Neither the host's own link-local addresses nor the 464XLAT one,
+        // which every IPv6-only network has, stands for an IPv4 network.
+        assert_eq!(
+            network(&["fe80::9", "169.254.3.4", "192.0.0.2", "2001:db8:1::7"]),
+            home
+        );
+        assert_ne!(network(&["192.0.0.2", "2001:db8:2::7"]), home);
+    }
+
+    #[test]
+    fn an_interface_reports_its_own_addresses() {
+        // SAFETY: the name is NUL-terminated.
+        let loopback = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+        let addresses = interface_addresses(loopback).unwrap();
+        assert!(
+            addresses.contains(&"127.0.0.1".parse().unwrap()),
+            "{addresses:?}"
+        );
+        assert_eq!(interface_addresses(u32::MAX), Some(Vec::new()));
+    }
+
+    #[test]
+    fn only_a_missing_interface_has_no_addresses() {
+        let addresses = |errno| addresses_without_a_name(&io::Error::from_raw_os_error(errno));
+        assert_eq!(addresses(libc::ENXIO), Some(Vec::new()));
+        // The list of interfaces could not be read.
+        assert_eq!(addresses(libc::ENOMEM), None);
     }
 
     #[test]
@@ -492,6 +734,9 @@ mod tests {
                     assert_eq!(facts.ipv4, IpAvailability::Available, "{facts:?}");
                 }
                 assert_ne!(facts.interface, InterfaceKind::Unknown);
+                if !cfg!(target_abi = "sim") {
+                    assert_ne!(source.addresses, Vec::<IpAddr>::new());
+                }
                 assert_ne!(facts.metering, Metering::Unknown);
                 assert_ne!(facts.constraint, Constraint::Unknown);
                 // Two reads of an unchanged network name it the same.

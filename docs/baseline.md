@@ -1,6 +1,6 @@
 # Baseline client
 
-The plain client every euripos optimization is measured against (`docs/scope.md`, Principle 3, and "Development is driven by measured paths"). It implements the public API in [docs/design/api.md](design/api.md) on hyper 1.x and hyper-util, with no adaptive behaviour: nothing in it reacts to the network, the path or the server beyond what HTTP and ALPN require. netlab runs it beside an unmodified hyper-util client and reqwest. A later optimization names its metric and shows its win over this revision; Principle 3 says what correctness fixes and parity settings need instead.
+The plain client every euripos optimization is measured against (`docs/scope.md`, Principle 3, and "Development is driven by measured paths"). It implements the public API in [docs/design/api.md](design/api.md) on hyper 1.x and hyper-util, with no adaptive behaviour: nothing in it reacts to the path or the server beyond what HTTP and ALPN require, and to the network only by not using a connection whose network is gone ([network-context.md](design/network-context.md), "Connections across a network change") or that was idle while the platform blocked the app's traffic ([android.md](design/android.md), "Resume after Doze"). netlab runs it beside an unmodified hyper-util client and reqwest. A later optimization names its metric and shows its win over this revision; Principle 3 says what correctness fixes and parity settings need instead.
 
 ## Transport
 
@@ -23,7 +23,7 @@ The plain client every euripos optimization is measured against (`docs/scope.md`
 
 ### Choice
 
-1. `crates/euripos/src/pool.rs` builds the pool from hyper-util's `negotiate` and `cache`, its own `Shared` layer for HTTP/2 and its own map of origins (see "Connection pool" and "Idle connections") over a connector that resolves the host with `tokio::net::lookup_host`, connects to each returned address in order until one accepts, and runs TLS for `https`. On macOS and iOS the platform opens the TCP connection through Network.framework instead, by name ([ADR 0003](adr/0003-apple-network-framework.md)); TLS and everything above it are the same. Sockets keep the operating system's options: no `TCP_NODELAY`, no keepalive, no happy-eyeballs race. `http` requests use HTTP/1.1 only; there is no HTTP/2 without TLS. HTTP/1.1 requests are sent in origin form with a `Host` header unless the caller set one; HTTP/2 requests keep their absolute URI. A URI that is not absolute `http` or `https` fails with `ErrorKind::Connect`, since there is nothing to connect to.
+1. `crates/euripos/src/pool.rs` builds the pool from hyper-util's `negotiate` and `cache`, its own `Shared` layer for HTTP/2 and its own map of origins (see "Connection pool" and "Idle connections") over a connector that resolves the host with `tokio::net::lookup_host`, connects to each returned address in order until one accepts, and runs TLS for `https`. On macOS and iOS the platform opens the TCP connection through Network.framework instead, by name ([ADR 0003](adr/0003-apple-network-framework.md)); TLS and everything above it are the same. Sockets keep the operating system's options: no `TCP_NODELAY`, no keepalive, no happy-eyeballs race unless `ClientBuilder::happy_eyeballs` turns one on ([happy-eyeballs.md](design/happy-eyeballs.md), which also says where that default is worse than reqwest's). `http` requests use HTTP/1.1 only; there is no HTTP/2 without TLS. HTTP/1.1 requests are sent in origin form with a `Host` header unless the caller set one; HTTP/2 requests keep their absolute URI. A URI that is not absolute `http` or `https` fails with `ErrorKind::Connect`, since there is nothing to connect to.
 
 ### Rationale
 
@@ -54,15 +54,15 @@ Requests to one origin should share connections: HTTP/2 multiplexes every reques
 
 ### Choice
 
-1, with `Shared` (b) on the HTTP/2 side. The key is the origin: scheme, lower-cased host and port, with the scheme's default port filled in. An HTTP/1.1 connection is leased to one request until its response body ends, then returns to the cache. A response with no body (a `204`, a `304`, the answer to a `HEAD`, `Content-Length: 0`) has ended when its head arrives, so its connection returns at once, read or not (#113). A response can also end before its request's body does, as an early `413` or `303` does: hyper goes on sending that body, and the next request on the connection would wait for it. Such a connection is marked unusable instead of returning; the upload counts as sent once hyper has taken the whole body and then flushed the connection. A flush says that the system accepted every byte, so up to a send buffer of them may still be unsent. On Windows a non-blocking send accepts a buffer of any size whole, so there each write to an HTTP/1.1 connection is at most 64 KiB (`platform::WRITE_LIMIT`). A body dropped or failed before its end, or a request abandoned before its head arrived, marks the connection unusable, so it is closed instead of being handed to the next request mid-exchange. Closed connections are pruned from the cache before each checkout, and `Shared` replaces a closed HTTP/2 connection at checkout under its lock, so a request holding the lock never shields a closed connection from the prune (#39); a connection that reports itself closed before anything was sent on it is replaced, up to three times. A request the connection did not process is sent again, up to three times and whatever its method (#112): one hyper gives back because the connection closed before any of it was written, and, over HTTP/2, one the server refused (`REFUSED_STREAM`, or a `GOAWAY` without an error that excludes its stream; RFC 9113 §8.7) whose body is held in memory. A request that may have reached the server is not sent again. A connection idle for 90 seconds is closed, and an origin left without one leaves the pool ("Idle connections").
+1, with `Shared` (b) on the HTTP/2 side. The key is the origin (scheme, lower-cased host and port, with the scheme's default port filled in), the proxy, the stay on a network the connection was made in ([network-context.md](design/network-context.md), "Connections across a network change"), and whether another route is left to try after this one (`gives_way`; [proxy.md](design/proxy.md), "Proxy path"). A connection is therefore not reused once its route becomes, or stops being, the last one. An HTTP/1.1 connection is leased to one request until its response body ends, then returns to the cache. A response with no body (a `204`, a `304`, the answer to a `HEAD`, `Content-Length: 0`) has ended when its head arrives, so its connection returns at once, read or not (#113). A response can also end before its request's body does, as an early `413` or `303` does: hyper goes on sending that body, and the next request on the connection would wait for it. Such a connection is marked unusable instead of returning; the upload counts as sent once hyper has taken the whole body and then flushed the connection. A flush says that the system accepted every byte, so up to a send buffer of them may still be unsent; on Apple platforms, where Network.framework buffers what it is given, that is just under 512 KiB ([ADR 0003](adr/0003-apple-network-framework.md)). On Windows a non-blocking send accepts a buffer of any size whole, so there each write to an HTTP/1.1 connection is at most 64 KiB (`platform::WRITE_LIMIT`). A body dropped or failed before its end, or a request abandoned before its head arrived, marks the connection unusable, so it is closed instead of being handed to the next request mid-exchange. Closed connections are pruned from the cache before each checkout, and `Shared` replaces a closed HTTP/2 connection at checkout under its lock, so a request holding the lock never shields a closed connection from the prune (#39); a reused connection that reports itself closed before anything was sent on it is replaced, up to three times. A request the connection did not process is sent again, up to three times and whatever its method (#112): one hyper gives back because a reused connection closed before any of it was written, and, over HTTP/2, one the server refused (`REFUSED_STREAM`, or a `GOAWAY` without an error that excludes its stream; RFC 9113 §8.7) whose body is held in memory. A connection made for the request that closes before the request is sent is not stale: the server closed it on purpose, as one that refuses the client's certificate over TLS 1.3 does, and would close the next one too, so the request fails, as it does in hyper-util's legacy client and so in reqwest. A request that may have reached the server is not sent again, unless the caller turned on the retry policy ([retry.md](design/retry.md)). An HTTP/2 connection on which a request reached the read-stall timeout takes no more requests, since it may be dead with nothing to say so; those already on it go on. With the default timeouts the total one ends a request first, and it does not retire the connection (#197). A connection idle for 90 seconds is closed, and an origin left without one leaves the pool ("Idle connections").
 
 ### Rationale
 
-Option 1 is how the hyper-util pool layers are meant to compose for ALPN, and it is the plain behaviour of a browser or of hyper-util's legacy client: one HTTP/2 connection per origin, HTTP/1.1 connections reused. Option 2 gives up HTTP/2, which the scope requires; option 3 opens an HTTP/1.1 connection per request. `singleton` (a) breaks the no-panic constraint, and 0.1.21 is the newest hyper-util release. `Shared` (b) keeps its behaviour, one HTTP/2 connection per origin that concurrent requests wait for and share, without participant numbers: a request dropped while making the connection only releases the lock, and the next request makes it again. It is not a second pool implementation; it replaces one layer of the one pool. Leasing an HTTP/1.1 connection until its body ends keeps a concurrent request from queueing behind a body still being read. The retry is safe because no byte of the request was sent, or the server said it did not process it; it is not a retry policy, which is #7, and hyper-util's legacy client, which reqwest uses, does the first too. What it cannot cover is a request written to a connection whose close had not yet been seen, or an HTTP/2 connection that ends without a `GOAWAY`: hyper cannot say the server never read the request, so repeating it depends on the method and belongs to #7.
+Option 1 is how the hyper-util pool layers are meant to compose for ALPN, and it is the plain behaviour of a browser or of hyper-util's legacy client: one HTTP/2 connection per origin, HTTP/1.1 connections reused. Option 2 gives up HTTP/2, which the scope requires; option 3 opens an HTTP/1.1 connection per request. `singleton` (a) breaks the no-panic constraint, and 0.1.21 is the newest hyper-util release. `Shared` (b) keeps its behaviour, one HTTP/2 connection per origin that concurrent requests wait for and share, without participant numbers: a request dropped while making the connection only releases the lock, and the next request makes it again. It is not a second pool implementation; it replaces one layer of the one pool. Leasing an HTTP/1.1 connection until its body ends keeps a concurrent request from queueing behind a body still being read. The retry is safe because no byte of the request was sent, or the server said it did not process it; it is not a retry policy, which is off by default ([retry.md](design/retry.md)), and hyper-util's legacy client, which reqwest uses, does the first too. What it cannot cover is a request written to a connection whose close had not yet been seen, or an HTTP/2 connection that ends without a `GOAWAY`: hyper cannot say the server never read the request, so repeating it depends on the method and belongs to that policy.
 
 ### Validated by
 
-`client::tests::tls::alpn_h2_shares_one_connection_between_requests` (three sequential and four concurrent requests over one accepted connection), `concurrent_first_requests_to_an_h2_origin_all_succeed`, `pool::tests::a_finished_wait_for_the_h2_connection_dropped_late_spares_the_next` (the #37 sequence, which panics under `singleton`), `pool::tests::a_closed_h2_connection_is_replaced_even_when_the_lock_was_held` (#39), `without_alpn_h2_the_client_falls_back_to_http1_and_reuses_it`, and in `crates/euripos/tests/timeouts.rs` `a_request_within_every_timeout_completes_and_reuses_its_connection`, `a_connection_whose_request_timed_out_before_its_head_is_not_reused` and `a_connection_whose_body_stalled_is_not_reused`. hyper also closes an HTTP/1.1 connection whose exchange was abandoned, so those two tests pass without the unusable mark; the mark closes the window before hyper's connection task has noticed, in which the next request could be handed the connection. `crates/euripos/tests/empty_body.rs` covers a response with no body, and a response that ends before its request's body is sent; `pool::tests::a_write_takes_no_more_than_the_limit` covers the limit on a write. `crates/euripos/tests/stale.rs` covers a request given back unsent and one that was sent, over HTTP/1.1, and `client::tests::tls::a_request_that_finds_its_h2_connection_closed_moves_to_a_new_one`, `a_refused_h2_request_is_sent_again`, `an_h2_request_refused_every_time_fails` and `a_refused_h2_request_with_a_streaming_body_is_not_sent_again` cover HTTP/2. No test reaches the `STALE_RETRIES` path: a connection handed out at checkout whose `poll_ready` then fails, before anything was sent on it, so the request moves to another connection.
+`client::tests::tls::alpn_h2_shares_one_connection_between_requests` (three sequential and four concurrent requests over one accepted connection), `concurrent_first_requests_to_an_h2_origin_all_succeed`, `pool::tests::a_finished_wait_for_the_h2_connection_dropped_late_spares_the_next` (the #37 sequence, which panics under `singleton`), `pool::tests::a_closed_h2_connection_is_replaced_even_when_the_lock_was_held` (#39), `without_alpn_h2_the_client_falls_back_to_http1_and_reuses_it`, and in `crates/euripos/tests/timeouts.rs` `a_request_within_every_timeout_completes_and_reuses_its_connection`, `a_connection_whose_request_timed_out_before_its_head_is_not_reused` and `a_connection_whose_body_stalled_is_not_reused`. hyper also closes an HTTP/1.1 connection whose exchange was abandoned, so those two tests pass without the unusable mark; the mark closes the window before hyper's connection task has noticed, in which the next request could be handed the connection. `crates/euripos/tests/empty_body.rs` covers a response with no body, and a response that ends before its request's body is sent; `pool::tests::a_write_takes_no_more_than_the_limit` covers the limit on a write. `client::tests::a_request_that_finds_its_reused_connection_closed_moves_to_a_new_one` covers a request given back unsent and `crates/euripos/tests/stale.rs` one that was sent, over HTTP/1.1, and `client::tests::tls::a_request_that_finds_its_h2_connection_closed_moves_to_a_new_one`, `a_refused_h2_request_is_sent_again`, `an_h2_request_refused_every_time_fails`, `an_h2_connection_a_request_stalled_on_is_not_reused` and `a_refused_h2_request_with_a_streaming_body_is_not_sent_again` cover HTTP/2. `client::tests::tls::a_connection_that_closes_between_the_cache_and_its_request_is_replaced` covers the `STALE_RETRIES` path: a connection handed out at checkout whose `poll_ready` then fails, before anything was sent on it, so the request moves to another connection. `an_h2_request_reset_before_its_head_fails_and_is_not_sent_again` and `an_h2_stream_reset_in_its_body_fails_it_and_no_other` there cover the resets that do not say the request was left unprocessed.
 
 ## Idle connections
 
@@ -89,7 +89,7 @@ A pool that never closes a connection keeps an idle socket open until the server
 
 1, with a timeout of 90 seconds, `POOL_IDLE` in `crates/euripos/src/timeout.rs`, which is reqwest's default. There is no setting for it. An HTTP/1.1 connection is idle from the end of its last exchange, and an HTTP/2 one from the end of the last request to its origin; a new request to either restarts its time. Closing means dropping the pool's handle, so hyper shuts the connection down in its own way, and an upload that outlived its response is still sent. hyper 1.12 does not always see the dropped handle at the end of such an upload (#150), so the connection's byte stream wakes hyper's task once when any upload's last byte is flushed, and the connection then closes.
 
-When a request ends, the connections to its origin that closed or were abandoned are dropped, and the origin leaves the pool if none is left and no other request to it is in flight. An idle connection that the server closes is noticed at the next request to the origin or when the task next wakes, so its origin stays for at most the timeout. The same check runs before each checkout, so a connection whose timer is late is not handed out.
+When a request ends, the connections to its origin that closed or were abandoned are dropped, and the origin leaves the pool if none is left and no other request to it is in flight. An idle connection that the server closes is noticed at the next request to the origin or when the task next wakes, so its origin stays for at most the timeout. The same check runs before each checkout, so a connection whose timer is late is not handed out. The task also wakes when the network is left, and closes the connections made on it, and, on Apple, when a connection's own path is ([docs/design/network-context.md](design/network-context.md), "Connections whose own path changes"). On Android it wakes when Doze stops blocking the app's traffic too, and closes them all ([docs/design/android.md](design/android.md), "Resume after Doze"). A client that is suspended keeps no idle connection and has no such task ([docs/design/api.md](design/api.md), "Lifecycle").
 
 The task runs on the runtime of the request that left the connection idle, and closes every idle connection of the pool, whichever runtime left it. A client used on one runtime has one task. A connection left idle on a runtime that is then not driven stays open until that runtime is driven again or a task on another one wakes.
 
@@ -131,6 +131,46 @@ Option 1 is what the scope and ADR 0001 fix. Option 2 was the state before #32, 
 
 `tls::tests::alpn_offers_h2_before_http1`, `tls::tests::an_unavailable_platform_verifier_fails_as_tls`, `platform::android::tests::platform_verifier_is_unavailable_until_initialised` (the `android` CI job, on the emulator), `client::tests::tls::*`, `tls_timeout_fires_while_the_server_never_answers_the_client_hello` in `crates/euripos/tests/timeouts.rs` (its handshake starts with no provider installed for the process, so `crypto-ring` supplied one), and `mise run api:cfg` (the public API is the same on every target and feature set). That the platform verifier accepts a public server's certificate is checked by hand, not in CI, which has no internet dependency in tests (CONTRIBUTING.md, "Tests").
 
+## Certificate verification
+
+### Problem
+
+rustls calls the certificate verifier synchronously, inside the poll that reads the server's certificate, and a platform's verifier may fetch revocation data over the network before it returns. Run inline, that call holds the runtime's thread: on a `current_thread` runtime no other request progresses, and the TLS timeout, a timer of the same runtime, cannot fire (#119). Building the configuration, on a client's first `https` request, held it too: on Linux that reads the system's root certificates from disk (#207).
+
+### Constraints
+
+- rustls-platform-verifier 0.7.1, read at the version `Cargo.lock` holds, can block. On Windows it calls `CertGetCertificateChain` with a revocation check of the server's certificate and a URL retrieval timeout of 10 s. On macOS and iOS it calls `SecTrustEvaluateWithError` and does not limit what that fetches. On Android it calls the trust manager through JNI, and its README says revocation data may be fetched there too. On Linux it is WebPKI over roots in memory, and does no I/O to verify; constructing it reads and parses those roots with `rustls_native_certs::load_native_certs`.
+- rustls has no asynchronous certificate verification, and tokio-rustls builds its stream only from a handshake it ran itself.
+- No client certificate and no request data are sent to a server before its certificate is verified, and no session is kept from one that was not. The `ClientHello`, with the server's name and the ALPN protocols, always goes first.
+- The runtime may be `current_thread`, where `tokio::task::block_in_place` panics.
+
+### Alternatives
+
+1. Poll the handshake on tokio's blocking pool, one `spawn_blocking` per poll, and wait for the network on the runtime.
+2. Run the whole handshake in one `spawn_blocking`, with `Handle::block_on`.
+3. Accept the certificate during the handshake and verify it on the blocking pool afterwards, before the first request.
+4. Offload on Windows, macOS and iOS only.
+
+### Choice
+
+1. `Trust::handshake` in `crates/euripos/src/tls.rs` does it through `poll_blocking`, for every verifier on every platform. The first of those polls also builds the client's configuration, or waits for another request's build of it, so neither holds the runtime. A handshake that times out or is dropped while the verifier blocks ends at once for its caller; the verifier's thread cannot be interrupted, and closes the connection when it returns. A build that outlives its request is likewise finished, and kept for the next one.
+
+### Rationale
+
+Option 2 holds a thread through the network's round trips as well, so a server that never answers costs one until the timeout, and it needs a cancellation of its own to end then. Option 3 finishes the handshake with a server nobody has verified: it presents the client's certificate to it, reports no alert when the verdict is a refusal, and lets rustls cache a session whose resumption skips verification. Option 4 needs a fact from each platform about how its verifier behaves inside, to spare Linux a thread hop on each new connection.
+
+That hop is the cost: one per poll of the handshake, which is polled when it starts and when the server's bytes arrive, and none once the connection is open. It has not been measured. This is correctness, not an optimization (scope, Principle 3): a timeout that cannot fire is not a timeout.
+
+The hop back also gives the server time to act on the end of the handshake before the first request is written. One that refuses the client's certificate over TLS 1.3 may have closed the connection by then, and hyper gives the request back unsent. The pool does not send it again on another new connection ("Connection pool"), which would be refused alike.
+
+The build shares the first poll's thread, so it adds no hop. How long it takes has not been measured. Requests that arrive during a build each hold a thread of the blocking pool until it ends.
+
+One limit remains. Dropping a runtime waits for the blocking calls it has started, so it may wait for a verifier or a build.
+
+### Validated by
+
+`client::tests::tls::a_verifier_that_blocks_does_not_stall_other_requests` and `client::tests::tls::the_tls_timeout_fires_while_the_verifier_blocks`, on a `current_thread` runtime with a verifier that blocks until the test releases it; both fail with the handshake inline. `a_refused_client_certificate_fails_the_request` in `crates/euripos/tests/tls.rs` checks that a refusal costs one connection. `tls::tests::polls_run_off_the_runtime_until_the_future_is_ready` and `tls::tests::a_panic_off_the_runtime_resumes_in_the_caller` cover the polling. `tls::tests::a_build_that_blocks_does_not_stall_the_runtime` covers the build: on a `current_thread` runtime, a timeout ends the request whose build blocks and one waiting for that build, and the configuration is built once. They run on every platform CI tests. No test makes a platform's own verifier fetch revocation data: that it blocks was read in its source.
+
 ## Default timeouts
 
 ### Problem
@@ -158,17 +198,74 @@ reqwest has no timeout by default and no stall timeout ([discussion #1776](https
 | connect | 10 s | name resolution and the TCP connection, for each new connection | `TimeoutKind::Connect` |
 | TLS | 10 s | the TLS handshake, for each new `https` connection | `TimeoutKind::Tls` |
 | total | 30 s | the whole request, from `send` to the end of the response body | `TimeoutKind::Total` |
-| read stall | 30 s | the wait for the response head once a connection is ready (writing the request body included), and for each later body frame | `TimeoutKind::ReadStall` |
+| read stall | 30 s | a wait for the response with no progress: for its head once a connection is ready, and for each later body frame. Request body bytes the connection takes restart it; it does not run between the caller's reads | `TimeoutKind::ReadStall` |
+
+The read stall measures lack of progress, in both directions (`timeout::Stall`):
+
+- The clock starts when something waits: the request, for the head, or the caller, for a body frame that has not arrived. The time a caller spends on the frame before is its own.
+- Each piece of the request body the connection takes restarts it, before the head and after it. Over HTTP/1.1 that is a write to the connection, which carries one request at a time; over HTTP/2 it is the request's own bytes leaving h2, which the stream's flow control paces.
+- An upload whose source yields nothing makes no progress and fails as a stall, like one whose server stops reading.
+- Bytes the system's send buffer takes count as sent, so the clock for the response starts while the last of them may still be on their way.
+- A change of network, or of the connection's own path, does not restart it. A second clock of 3 s runs beside it while the connection's network is gone or the connection is not viable ([network-context.md](design/network-context.md), "Connections across a network change" and "Connections whose own path changes"), and the first of the two to end fails the request.
 
 The total deadline also bounds connecting: when it falls before the connect or TLS timeout would, the request fails as `Total`. A duration too large to add to the clock is treated as about thirty years.
 
 ### Rationale
 
-These are the defaults #3 asks for. Ten seconds is far beyond a healthy connect or handshake on any path in scope, including satellite, so it fires only on a dead or blocked path; thirty seconds of total time and of silence bound a hung request without cutting off ordinary pages and API calls. Option 2 is the gap the scope names. Option 3 is an optimization, so it waits for netlab evidence; a caller with a long transfer raises `total_timeout`. The read stall is measured between body frames, not socket reads, so another stream's bytes on a shared HTTP/2 connection do not keep a stalled request alive.
+These are the defaults #3 asks for. A healthy connect or handshake is a few round trips, and ten seconds leaves far more than those need, so it should fire only on a dead or blocked path. That is reasoned from latency, not measured, and satellite is among the networks nobody has measured ([verification.md](design/verification.md#unmeasured-questions), "Unmeasured questions"). Thirty seconds of total time and of silence bound a hung request without cutting off ordinary pages and API calls. Option 2 is the gap the scope names. Option 3 is an optimization, so it waits for netlab evidence; a caller with a long transfer raises `total_timeout`. The read stall is measured on the request's own body bytes and frames, not on the socket, so another stream's bytes on a shared HTTP/2 connection do not keep a stalled request alive.
+
+The first version counted sending the body as waiting for the head, and started the clock at each frame's arrival. An upload that took longer than the timeout then failed while its bytes flowed, and raising the timeout for it gave up stall detection for every request of the client; a caller slow to come back for the next frame got a stall the server never had (#114). A source that yields nothing still counts, because the client cannot tell a slow source from one that waits for a server that is gone.
 
 ### Validated by
 
-`timeout::tests::defaults_are_the_documented_values`, and `crates/euripos/tests/timeouts.rs`: one loopback test per timeout at the point it bounds (connect against a listener whose accept queue is full, TLS against a server that never answers the ClientHello, read stall before the head and mid-body, total before the head and on a body that trickles without end), each with a 300 ms timeout and a 10 s bound on its own runtime.
+`timeout::tests::defaults_are_the_documented_values`, and `crates/euripos/tests/timeouts.rs`: one loopback test per timeout at the point it bounds (connect against a listener whose accept queue is full, TLS against a server that never answers the ClientHello, read stall before the head, mid-body and on an upload the server stops reading, total before the head and on a body that trickles without end), each with a 300 ms timeout and a 10 s bound on its own runtime. Over HTTP/2: `client::tests::tls::the_total_timeout_bounds_an_h2_request`, `the_read_stall_timeout_bounds_an_h2_body` and, for the wait for the head, `an_h2_connection_a_request_stalled_on_is_not_reused`. That progress is not a stall: `an_upload_that_progresses_outlives_the_read_stall_timeout`, `an_upload_that_progresses_keeps_the_wait_for_the_body_alive` and `a_caller_that_pauses_past_the_read_stall_timeout_gets_the_next_bytes` there, `client::tests::tls::an_h2_upload_stalls_only_when_its_own_stream_stops`, and `timeout::tests::*` for the clock itself. That a path which comes and goes does not restart it: `pool::tests::an_exchange_fails_a_grace_period_after_its_connection_stops_being_viable`.
+
+## Work done for each request
+
+### Problem
+
+A request pays for some work whether or not it uses it: a copy of its URI and headers, kept in case a redirect or a retry needs them, and a reading of the platform's proxy settings, made even when the connection it will use is pooled.
+
+### Constraints
+
+- A redirect or a retry sends the request again after hyper has consumed it. Redirects are followed by default; retries are off by default.
+- A change of the system proxy applies from the next request ([proxy.md](design/proxy.md)).
+- An optimization needs evidence of a win (scope, Principle 3).
+
+### Alternatives
+
+For the URI and headers:
+1. Copy them for each request sent.
+2. Copy them only while a redirect or a retry could still need them.
+
+For the proxy settings:
+1. Read them for each request.
+2. Keep them until the platform says they changed.
+
+### Choice
+
+Option 1 in each.
+
+### Rationale
+
+A copy of a `HeaderMap` and a `Uri` is two allocations however many headers there are, because names and values share their bytes, and none for a request with no headers. In a loop on a shared virtual machine it took about 0.1 µs with 5 headers and 0.3 µs with 20. That is an order of magnitude, not a benchmark, and it is enough: the smallest exchange with a server costs many times that in system calls. Option 2 would spare it only for a client with both redirects and retries off.
+
+The proxy is part of what a pooled connection is keyed by, so a request has to know it before it can look for one. On Linux it is a few `getenv` calls and on Android a value the callback keeps. On Windows and Apple it is a system call on a blocking thread, whose time the CI jobs print:
+
+| CI job | Runner | Mean time a request waits for the settings |
+|---|---|---|
+| `test (aarch64-apple-darwin)` | `macos-15` | 23 to 95 µs |
+| `ios` (simulator) | `macos-15` | 102 to 368 µs |
+| `test (x86_64-pc-windows-msvc)` | `windows-2025` | 0.54 to 0.90 ms |
+| `test (aarch64-pc-windows-msvc)` | `windows-11-arm` | 0.91 to 1.24 ms |
+
+Each is the range of the means, each of 200 readings, that the [first](https://github.com/getkono/euripos/actions/runs/52404857049), [second](https://github.com/getkono/euripos/actions/runs/52421434889) and [third](https://github.com/getkono/euripos/actions/runs/52442146792) CI runs with the test printed: three means a run, and one a run on the simulator. The runners are shared, and one job's means differ up to fourfold, so these too are orders of magnitude. None is from a phone or a machine with a proxy.
+
+On Apple the settings are read each time. The path monitor does not say when they change, so a copy could go stale, and tens of microseconds on macOS leave little to win. On Windows a request pays between half a millisecond and just over one, on a pooled connection too, where reqwest pays nothing because it reads the settings once. That is worth trying to remove, and the registry watch can say when the user's settings change. It is still not evidence of a win, and a copy that drops a change made just before a request would break the constraint above, so the settings are read each time there as well until #267 has measured a copy that keeps it.
+
+### Validated by
+
+`crates/euripos/tests/system_proxy.rs`, for a change that applies from the next request. `platform::windows::tests::the_time_to_ask_for_the_proxy_is_printed` and its namesake in `platform::apple::tests` print the time to the CI log and assert nothing of it.
 
 ## Baseline program
 

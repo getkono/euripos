@@ -2,9 +2,10 @@ name: size-budget
 
 # The stripped size of the minimal client on every supported target, against
 # a budget per target (docs/adr/0001-crypto-provider.md, "Binary-size budget").
-# Each budget is the size first measured plus 10%, rounded up. Raising one
-# needs a commit whose message says what grew, by how much and why; the new
-# budget is the new measured size plus 10%, and `measured` moves with it.
+# Each budget is the size measured when it was set plus 10%, rounded up.
+# Raising one needs a commit whose message says what grew, by how much and
+# why; the new budget is the new measured size plus 10%, and `measured` moves
+# with it.
 
 on:
   pull_request:
@@ -37,15 +38,15 @@ jobs:
       matrix:
         # measured: stripped bytes when the budget was set; budget: the limit.
         include:
-          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, measured: 331960, budget: 365157 }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, measured: 332640, budget: 365905 }
-          - { os: macos-15, target: aarch64-apple-darwin, measured: 342096, budget: 376306 }
-          - { os: macos-15, target: aarch64-apple-ios, measured: 322432, budget: 354676 }
-          - { os: macos-15, target: aarch64-apple-ios-sim, measured: 325088, budget: 357597 }
-          - { os: windows-2025, target: x86_64-pc-windows-msvc, measured: 123904, budget: 136295 }
-          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, measured: 123904, budget: 136295 }
-          - { os: ubuntu-24.04, target: aarch64-linux-android, measured: 314800, budget: 346280 }
-          - { os: ubuntu-24.04, target: x86_64-linux-android, measured: 340424, budget: 374467 }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, measured: 5771752, budget: 6348928 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, measured: 5648328, budget: 6213161 }
+          - { os: macos-15, target: aarch64-apple-darwin, measured: 3557520, budget: 3913272 }
+          - { os: macos-15, target: aarch64-apple-ios, measured: 3512288, budget: 3863517 }
+          - { os: macos-15, target: aarch64-apple-ios-sim, measured: 3506528, budget: 3857181 }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc, measured: 4240896, budget: 4664986 }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, measured: 3657728, budget: 4023501 }
+          - { os: ubuntu-24.04, target: aarch64-linux-android, measured: 3897920, budget: 4287712 }
+          - { os: ubuntu-24.04, target: x86_64-linux-android, measured: 4277792, budget: 4705572 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

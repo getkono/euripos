@@ -4,7 +4,7 @@
 //! docs/design/https-svcb.md, "macOS and iOS".
 //!
 //! Whether dnssd returns HTTPS records to an app on every supported iOS
-//! version is unverified on devices (#58). Where it returns none, the
+//! version is unverified on devices (#233). Where it returns none, the
 //! answer is that there are none, and the origin's records are `Unknown`.
 
 #![allow(
@@ -258,7 +258,7 @@ unsafe extern "C" {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::time::Duration;
 
     use super::{
@@ -389,7 +389,7 @@ mod tests {
     // What a public name's records are is not asserted: tests have no
     // internet dependency.
     #[tokio::test]
-    async fn a_query_completes() {
+    pub(crate) async fn a_query_completes() {
         let answer = tokio::time::timeout(
             Duration::from_secs(30),
             query_https(None, "euripos.invalid"),

@@ -1,5 +1,5 @@
-//! The parts of Network.framework's, libdispatch's, Core Foundation's and
-//! `CFNetwork`'s C API the Apple platform calls, declared by hand
+//! The parts of Network.framework's, libdispatch's, Core Foundation's,
+//! `CFNetwork`'s and libobjc's C API the Apple platform calls, declared by hand
 //! (docs/adr/0003-apple-network-framework.md, "Bindings").
 //!
 //! Every Network.framework object is an opaque reference-counted pointer,
@@ -27,6 +27,7 @@ pub(crate) type nw_protocol_options_t = nw_object_t;
 pub(crate) type nw_connection_t = nw_object_t;
 pub(crate) type nw_content_context_t = nw_object_t;
 pub(crate) type nw_error_t = nw_object_t;
+pub(crate) type nw_data_transfer_report_t = nw_object_t;
 pub(crate) type nw_path_monitor_t = nw_object_t;
 pub(crate) type nw_path_t = nw_object_t;
 pub(crate) type nw_interface_t = nw_object_t;
@@ -43,6 +44,7 @@ pub(crate) type ConfigureProtocol = Block<dyn Fn(nw_protocol_options_t)>;
 
 /// `nw_connection_state_t`.
 pub(crate) const NW_CONNECTION_STATE_WAITING: u32 = 1;
+pub(crate) const NW_CONNECTION_STATE_PREPARING: u32 = 2;
 pub(crate) const NW_CONNECTION_STATE_READY: u32 = 3;
 pub(crate) const NW_CONNECTION_STATE_FAILED: u32 = 4;
 pub(crate) const NW_CONNECTION_STATE_CANCELLED: u32 = 5;
@@ -53,6 +55,10 @@ pub(crate) const NW_ERROR_DOMAIN_DNS: u32 = 2;
 
 /// `nw_path_status_t`.
 pub(crate) const NW_PATH_STATUS_SATISFIED: u32 = 1;
+pub(crate) const NW_PATH_STATUS_SATISFIABLE: u32 = 3;
+
+/// `nw_path_unsatisfied_reason_t`.
+pub(crate) const NW_PATH_UNSATISFIED_REASON_LOCAL_NETWORK_DENIED: u32 = 3;
 
 /// `nw_interface_type_t`.
 pub(crate) const NW_INTERFACE_TYPE_WIFI: u32 = 1;
@@ -64,6 +70,7 @@ pub(crate) const NW_ENDPOINT_TYPE_ADDRESS: u32 = 1;
 
 #[link(name = "Network", kind = "framework")]
 unsafe extern "C" {
+    pub(crate) fn nw_retain(object: nw_object_t) -> nw_object_t;
     pub(crate) fn nw_release(object: nw_object_t);
 
     pub(crate) fn nw_endpoint_create_host(
@@ -93,6 +100,14 @@ unsafe extern "C" {
         connection: nw_connection_t,
         handler: &Block<dyn Fn(u32, nw_error_t)>,
     );
+    pub(crate) fn nw_connection_set_viability_changed_handler(
+        connection: nw_connection_t,
+        handler: &Block<dyn Fn(CBool)>,
+    );
+    pub(crate) fn nw_connection_set_better_path_available_handler(
+        connection: nw_connection_t,
+        handler: &Block<dyn Fn(CBool)>,
+    );
     pub(crate) fn nw_connection_start(connection: nw_connection_t);
     pub(crate) fn nw_connection_cancel(connection: nw_connection_t);
     pub(crate) fn nw_connection_receive(
@@ -108,6 +123,25 @@ unsafe extern "C" {
         is_complete: bool,
         completion: &Block<dyn Fn(nw_error_t)>,
     );
+
+    pub(crate) fn nw_connection_copy_current_path(connection: nw_connection_t) -> nw_path_t;
+    pub(crate) fn nw_connection_create_new_data_transfer_report(
+        connection: nw_connection_t,
+    ) -> nw_data_transfer_report_t;
+    pub(crate) fn nw_data_transfer_report_collect(
+        report: nw_data_transfer_report_t,
+        queue: dispatch_queue_t,
+        collect_block: &Block<dyn Fn(nw_data_transfer_report_t)>,
+    );
+    pub(crate) fn nw_data_transfer_report_get_path_count(report: nw_data_transfer_report_t) -> u32;
+    pub(crate) fn nw_data_transfer_report_get_sent_transport_byte_count(
+        report: nw_data_transfer_report_t,
+        path_index: u32,
+    ) -> u64;
+    pub(crate) fn nw_data_transfer_report_get_transport_smoothed_rtt_milliseconds(
+        report: nw_data_transfer_report_t,
+        path_index: u32,
+    ) -> u64;
 
     /// `NW_CONNECTION_DEFAULT_STREAM_CONTEXT`.
     pub(crate) static _nw_content_context_default_stream: nw_content_context_t;
@@ -126,7 +160,9 @@ unsafe extern "C" {
     pub(crate) fn nw_path_monitor_start(monitor: nw_path_monitor_t);
     pub(crate) fn nw_path_monitor_cancel(monitor: nw_path_monitor_t);
 
+    pub(crate) fn nw_path_copy_effective_remote_endpoint(path: nw_path_t) -> nw_endpoint_t;
     pub(crate) fn nw_path_get_status(path: nw_path_t) -> u32;
+    pub(crate) fn nw_path_get_unsatisfied_reason(path: nw_path_t) -> u32;
     pub(crate) fn nw_path_is_expensive(path: nw_path_t) -> bool;
     pub(crate) fn nw_path_is_constrained(path: nw_path_t) -> bool;
     pub(crate) fn nw_path_has_ipv4(path: nw_path_t) -> bool;
@@ -285,15 +321,25 @@ unsafe extern "C" {
     pub(crate) static kCFProxyTypeAutoConfigurationJavaScript: CFStringRef;
 }
 
+// Exported by libobjc for compilers, which call these for `@autoreleasepool`
+// (Clang's "Objective-C Automatic Reference Counting", "Runtime support").
+#[link(name = "objc")]
+unsafe extern "C" {
+    pub(crate) fn objc_autoreleasePoolPush() -> *mut c_void;
+    pub(crate) fn objc_autoreleasePoolPop(pool: *mut c_void);
+}
+
 // libdispatch is part of libSystem, which every binary links.
 unsafe extern "C" {
     pub(crate) fn dispatch_queue_create(
         label: *const c_char,
         attributes: *mut c_void,
     ) -> dispatch_queue_t;
+    pub(crate) fn dispatch_retain(object: *mut c_void);
     pub(crate) fn dispatch_release(object: *mut c_void);
-    /// With a null `destructor` (`DISPATCH_DATA_DESTRUCTOR_DEFAULT`) the
-    /// bytes are copied before it returns.
+    /// `DISPATCH_DATA_DESTRUCTOR_FREE`: the object owns the `malloc`ed
+    /// buffer it is created from, and frees it.
+    pub(crate) static _dispatch_data_destructor_free: *const c_void;
     pub(crate) fn dispatch_data_create(
         buffer: *const c_void,
         size: usize,

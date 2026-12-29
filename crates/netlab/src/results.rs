@@ -10,19 +10,30 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Result;
-use crate::profile::Profile;
-use crate::revision::Side;
+use crate::profile::{Profile, Protocol};
+use crate::revision::Source;
 use crate::stats::{Difference, Kind, Verdict, compare};
 
 /// The version of the file's format; a file of another version is refused.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 3;
 
-/// The side every other is compared with.
+/// The side the control and the candidate are compared with.
 pub(crate) const BASELINE: &str = "a";
 /// The baseline's revision measured a second time: the A/A check.
 pub(crate) const CONTROL: &str = "control";
-/// The revision under test.
+/// The revision under test. Each reference client has a side of its own name,
+/// which this one is compared with.
 pub(crate) const CANDIDATE: &str = "b";
+
+/// The client one side runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Side {
+    /// The client as its program names it, for example `reqwest`.
+    pub(crate) client: String,
+    pub(crate) version: String,
+    #[serde(flatten)]
+    pub(crate) source: Source,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Results {
@@ -38,14 +49,16 @@ pub(crate) struct Results {
     pub(crate) environment: BTreeMap<String, Value>,
     pub(crate) sides: BTreeMap<String, Side>,
     pub(crate) cells: Vec<Cell>,
-    /// Each other side against [`BASELINE`].
+    /// [`CONTROL`] and [`CANDIDATE`] against [`BASELINE`], and [`CANDIDATE`]
+    /// against each reference client.
     pub(crate) comparisons: Vec<Comparison>,
 }
 
-/// One path and workload, and its runs on every side.
+/// One path, protocol and workload, and its runs on every side.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Cell {
     pub(crate) profile: Profile,
+    pub(crate) protocol: Protocol,
     pub(crate) workload: String,
     /// The client's arguments.
     pub(crate) args: Vec<String>,
@@ -62,6 +75,8 @@ pub(crate) struct Run {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Comparison {
+    /// The side compared with.
+    pub(crate) baseline: String,
     pub(crate) candidate: String,
     pub(crate) metrics: Vec<MetricDifference>,
 }
@@ -69,6 +84,7 @@ pub(crate) struct Comparison {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct MetricDifference {
     pub(crate) profile: String,
+    pub(crate) protocol: Protocol,
     pub(crate) workload: String,
     pub(crate) metric: String,
     /// Absent when a run of either side did not measure the metric, as when
@@ -121,18 +137,26 @@ impl Results {
         }
     }
 
-    /// Compares every other side with the baseline and settles whether the
-    /// batch is citable. A control that differs from the baseline is the
+    /// Compares the control and the candidate with the baseline, and the
+    /// candidate with every reference, and settles whether the batch is citable. A control that differs from the baseline is the
     /// same client measured twice, so the batch cannot tell a change from
     /// noise.
     pub(crate) fn finish(&mut self) -> Result<()> {
         for side in self.sides.keys().filter(|side| *side != BASELINE) {
-            let comparison = compare_sides((self, BASELINE), (self, side))?;
+            let (baseline, candidate) = if [CONTROL, CANDIDATE].contains(&side.as_str()) {
+                (BASELINE, side.as_str())
+            } else {
+                (side.as_str(), CANDIDATE)
+            };
+            let comparison = compare_sides((self, baseline), (self, candidate))?;
             if side == CONTROL {
                 for metric in comparison.metrics.iter().filter(|metric| metric.differs()) {
                     self.not_citable_because.push(format!(
-                        "A/A: {} differs on {} {}",
-                        metric.metric, metric.profile, metric.workload
+                        "A/A: {} differs on {} {} {}",
+                        metric.metric,
+                        metric.profile,
+                        metric.protocol.name(),
+                        metric.workload
                     ));
                 }
             }
@@ -152,7 +176,10 @@ impl Results {
             let _ = write!(
                 text,
                 "\n{}",
-                comparison.report(&self.sides[BASELINE], &self.sides[&comparison.candidate])
+                comparison.report(
+                    &self.sides[&comparison.baseline],
+                    &self.sides[&comparison.candidate]
+                )
             );
         }
         text
@@ -193,11 +220,15 @@ impl Comparison {
                 .count()
         };
         let mut text = format!(
-            "## {} ({}) against {} ({})\n\n{} wins, {} regressions, {} without a difference.\n",
-            candidate.revision,
+            "## {} {} at {} ({}) against {} {} at {} ({})\n\n{} wins, {} regressions, {} without a difference.\n",
+            candidate.client,
+            candidate.version,
+            candidate.source.revision,
             self.candidate,
-            baseline.revision,
-            BASELINE,
+            baseline.client,
+            baseline.version,
+            baseline.source.revision,
+            self.baseline,
             count(Verdict::Win),
             count(Verdict::Regression),
             count(Verdict::NoDifference),
@@ -205,18 +236,21 @@ impl Comparison {
         let _ = writeln!(
             text,
             "Commits: {} against {}.",
-            candidate.commit, baseline.commit
+            candidate.source.commit, baseline.source.commit
         );
-        if baseline.cargo_lock_sha256 != candidate.cargo_lock_sha256 {
+        if baseline.source.cargo_lock_sha256 != candidate.source.cargo_lock_sha256 {
             text += "The two were built from different Cargo.lock files.\n";
         }
-        text += "\n| Path | Workload | Metric | Baseline | Candidate | Difference | 95% interval | Verdict |\n\
-            |---|---|---|---|---|---|---|---|\n";
+        text += "\n| Path | Protocol | Workload | Metric | Baseline | Candidate | Difference | 95% interval | Verdict |\n\
+            |---|---|---|---|---|---|---|---|---|\n";
         for metric in &self.metrics {
             let _ = write!(
                 text,
-                "| {} | {} | {} ",
-                metric.profile, metric.workload, metric.metric
+                "| {} | {} | {} | {} ",
+                metric.profile,
+                metric.protocol.name(),
+                metric.workload,
+                metric.metric
             );
             let _ = match &metric.result {
                 Some(result) => writeln!(
@@ -307,19 +341,21 @@ pub(crate) fn compare_sides(
         }
     }
     if baseline.0.cells.len() != candidate.0.cells.len() {
-        return Err("refused: the two files cover different paths and workloads".into());
+        return Err("refused: the two files cover different paths, protocols and workloads".into());
     }
     let mut metrics = Vec::new();
     for (cell, other) in baseline.0.cells.iter().zip(&candidate.0.cells) {
-        if (&cell.profile, &cell.workload, &cell.args)
-            != (&other.profile, &other.workload, &other.args)
+        if (&cell.profile, cell.protocol, &cell.workload, &cell.args)
+            != (&other.profile, other.protocol, &other.workload, &other.args)
         {
             return Err(format!(
-                "refused: the two sides ran different cells\n{} {}: {:?}\n{} {}: {:?}",
+                "refused: the two sides ran different cells\n{} {} {}: {:?}\n{} {} {}: {:?}",
                 cell.profile.name,
+                cell.protocol.name(),
                 cell.workload,
                 cell.args,
                 other.profile.name,
+                other.protocol.name(),
                 other.workload,
                 other.args
             )
@@ -335,6 +371,7 @@ pub(crate) fn compare_sides(
                 .map(|(baseline, candidate)| compare(kind, &baseline, &candidate));
             metrics.push(MetricDifference {
                 profile: cell.profile.name.clone(),
+                protocol: cell.protocol,
                 workload: cell.workload.clone(),
                 metric: metric.into(),
                 result,
@@ -342,6 +379,7 @@ pub(crate) fn compare_sides(
         }
     }
     Ok(Comparison {
+        baseline: baseline.1.into(),
         candidate: candidate.1.into(),
         metrics,
     })
@@ -353,9 +391,9 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{BASELINE, CANDIDATE, CONTROL, Cell, Results, Run, compare_sides};
-    use crate::profile::profiles;
-    use crate::revision::Side;
+    use super::{BASELINE, CANDIDATE, CONTROL, Cell, Results, Run, Side, compare_sides};
+    use crate::profile::{Protocol, profiles};
+    use crate::revision::Source;
     use crate::stats::Verdict;
 
     fn run(elapsed: f64) -> Run {
@@ -373,9 +411,13 @@ mod tests {
     /// One cell whose sides take these times, in every run.
     fn results(times: &[(&str, f64)]) -> Results {
         let side = |name: &str| Side {
-            revision: name.into(),
-            commit: "c".into(),
-            cargo_lock_sha256: "l".into(),
+            client: "client-of".into(),
+            version: name.into(),
+            source: Source {
+                revision: "HEAD".into(),
+                commit: "c".into(),
+                cargo_lock_sha256: "l".into(),
+            },
         };
         let environment = BTreeMap::from([("kernel".to_owned(), json!("7.3"))]);
         let sides = times
@@ -385,6 +427,7 @@ mod tests {
         let mut results = Results::new(0, environment, sides);
         results.cells.push(Cell {
             profile: profiles().remove(0),
+            protocol: Protocol::Http2,
             workload: "small".into(),
             args: vec!["small".into()],
             runs: times
@@ -403,11 +446,58 @@ mod tests {
         let report = results.report();
         assert!(report.starts_with("Citable."), "{report}");
         assert!(
-            report.contains("| lan | small | elapsed_ms | 100.000 | 80.000 | -20.000 | [-20.000, -20.000] | **win** |"),
+            report.contains("| lan | h2 | small | elapsed_ms | 100.000 | 80.000 | -20.000 | [-20.000, -20.000] | **win** |"),
             "{report}"
         );
         assert!(
             report.contains("9 wins, 0 regressions, 3 without a difference."),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn the_candidate_is_compared_with_each_reference() {
+        let mut results = results(&[
+            (BASELINE, 100.0),
+            (CONTROL, 100.0),
+            (CANDIDATE, 80.0),
+            ("hyper-util", 50.0),
+            ("reqwest", 90.0),
+        ]);
+        results.finish().expect("comparable");
+        let compared: Vec<_> = results
+            .comparisons
+            .iter()
+            .map(|comparison| {
+                let elapsed = comparison
+                    .metrics
+                    .iter()
+                    .find(|metric| metric.metric == "elapsed_ms")
+                    .and_then(|metric| metric.result.as_ref())
+                    .expect("measured");
+                (
+                    comparison.candidate.as_str(),
+                    comparison.baseline.as_str(),
+                    elapsed.verdict,
+                )
+            })
+            .collect();
+        assert_eq!(
+            compared,
+            [
+                (CANDIDATE, BASELINE, Verdict::Win),
+                (CONTROL, BASELINE, Verdict::NoDifference),
+                (CANDIDATE, "hyper-util", Verdict::Regression),
+                (CANDIDATE, "reqwest", Verdict::Win),
+            ]
+        );
+        // Losing to a reference is a result, not a reason to discard the batch.
+        assert!(results.citable, "{:?}", results.not_citable_because);
+        let report = results.report();
+        assert!(
+            report.contains(
+                "## client-of b at HEAD (b) against client-of reqwest at HEAD (reqwest)\n"
+            ),
             "{report}"
         );
     }
@@ -420,7 +510,7 @@ mod tests {
         assert!(
             results
                 .report()
-                .starts_with("NOT CITABLE:\n- A/A: elapsed_ms differs on lan small\n")
+                .starts_with("NOT CITABLE:\n- A/A: elapsed_ms differs on lan h2 small\n")
         );
     }
 
@@ -465,6 +555,18 @@ mod tests {
         assert!(compare_sides((&ours, BASELINE), (&theirs, CANDIDATE)).is_err());
         theirs.cells.clear();
         assert!(compare_sides((&ours, BASELINE), (&theirs, CANDIDATE)).is_err());
+    }
+
+    #[test]
+    fn cells_of_different_protocols_are_refused_by_name() {
+        let ours = results(&[(BASELINE, 100.0)]);
+        let mut theirs = results(&[(CANDIDATE, 90.0)]);
+        theirs.cells[0].protocol = Protocol::Http1;
+        let error = compare_sides((&ours, BASELINE), (&theirs, CANDIDATE))
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains("lan h2 small"), "{error}");
+        assert!(error.contains("lan http/1.1 small"), "{error}");
     }
 
     #[test]

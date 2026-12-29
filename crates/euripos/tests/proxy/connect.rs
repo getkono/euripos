@@ -6,7 +6,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use euripos::http::{Method, Request, Response, header};
+use euripos::http::{HeaderMap, HeaderValue, Method, Request, Response, header};
 use euripos::{Body, Certificate, Client, ErrorKind, Proxy, TimeoutKind};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
@@ -86,6 +86,38 @@ async fn an_https_request_goes_through_a_tunnel_opened_with_the_credentials() {
         seen[0].headers[header::PROXY_AUTHORIZATION],
         "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
     );
+}
+
+/// A default header may be a credential for the origin, and the `CONNECT` is
+/// not encrypted.
+#[tokio::test]
+async fn default_headers_and_the_user_agent_are_not_sent_in_the_connect() {
+    let proxy = proxy(|_| 200).await;
+    let (port, root) = tls_origin().await;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, HeaderValue::from_static("secret"));
+    headers.insert("x-default", HeaderValue::from_static("1"));
+    let client = Client::builder()
+        .total_timeout(BOUND)
+        .proxy(Proxy::new(&proxy.uri(None)).expect("proxy"))
+        .only_root_certificates([root])
+        .default_headers(headers)
+        .user_agent(HeaderValue::from_static("app/1"))
+        .build();
+    let response = client
+        .send(
+            Request::get(format!("https://127.0.0.1:{port}/"))
+                .body(())
+                .expect("request"),
+        )
+        .await
+        .expect("the origin answers");
+    assert_eq!(text(response).await, "through the tunnel");
+    let seen = proxy.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, Method::CONNECT);
+    let names: Vec<_> = seen[0].headers.keys().collect();
+    assert_eq!(names, [header::HOST]);
 }
 
 #[tokio::test]

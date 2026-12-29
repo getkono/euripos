@@ -1,6 +1,7 @@
 //! The device verification suite: what euripos does on a real device and
 //! network, as scenarios written once and run by an Android app, an Apple app
-//! and a command-line runner. It uses only euripos's public API.
+//! and a command-line runner. It uses only euripos's public API, except for
+//! what the system's resolver answered, which that API does not show.
 //!
 //! See docs/design/verify.md.
 
@@ -39,8 +40,10 @@ pub fn scenario_names() -> Vec<&'static str> {
 /// Runs `scenario`, or every scenario for [`ALL`], and reports each check.
 ///
 /// `announce` is given each instruction for the person or driver at the
-/// device, on the calling thread; the suite then waits for its effect.
-/// Without it, each check that needs someone is skipped.
+/// device, on the calling thread; the suite then waits for its effect. It
+/// must return promptly, without waiting for the person to act or to dismiss
+/// a dialog: a call that blocks for seconds can pass for a suspend. Without
+/// it, each check that needs someone is skipped.
 ///
 /// Blocks until the scenario ends. A run that cannot start (an unknown
 /// scenario, invalid settings, a call from inside a tokio runtime) is a
@@ -193,6 +196,12 @@ mod tests {
             ("facts", r#"{"origin":"ftp://a/"}"#, "origin"),
             ("facts", r#"{"expect":{"weather":"Fine"}}"#, "weather"),
             ("facts", r#"{"break":"closed-while-idle"}"#, "to break"),
+            ("facts", r#"{"records_host":"https://a/"}"#, "records_host"),
+            (
+                "facts",
+                r#"{"recordless_host":"192.0.2.1"}"#,
+                "recordless_host",
+            ),
         ] {
             let report = run_json(scenario, settings, None, None);
             let report: serde_json::Value = serde_json::from_str(&report).expect("a report");
@@ -229,11 +238,8 @@ mod tests {
         let announce = |instruction: &str| told.borrow_mut().push(instruction.to_owned());
         let report = run("suspend-resume", &settings, Some(&announce));
         assert_eq!(report.outcome, Outcome::Failed, "{}", report.to_json());
-        let failed = report.checks.iter();
-        let failed = failed.filter(|check| check.outcome == Outcome::Failed);
         let told = told.into_inner();
-        // One, or two on Android, where the check of Doze runs too.
-        assert_eq!(told.len(), failed.count());
+        assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].contains("Suspend"), "{told:?}");
     }
 

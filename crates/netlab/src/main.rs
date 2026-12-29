@@ -1,10 +1,12 @@
-//! netlab: compares two revisions of the baseline client over fixed emulated
-//! paths, by the methodology of docs/design/netlab.md.
+//! netlab: compares two revisions of the baseline client, and the candidate
+//! with the reference clients, over fixed emulated paths, by the methodology
+//! of docs/design/netlab.md.
 //!
 //! ```text
-//! netlab run [--baseline REV] [--candidate REV | --aa] [--repetitions N]
-//!            [--profiles NAME,...] [--workloads NAME,...]
-//!            [--cores CLIENT,PATH,SERVER] [--out FILE] [--smoke]
+//! netlab run [--baseline REV] [--candidate REV | --aa] [--references NAME,...]
+//!            [--repetitions N] [--profiles NAME,...] [--protocols NAME,...]
+//!            [--workloads NAME,...] [--cores CLIENT,PATH,SERVER] [--out FILE]
+//!            [--smoke]
 //! netlab compare BASELINE.json[:SIDE] CANDIDATE.json[:SIDE]
 //! ```
 //!
@@ -33,12 +35,13 @@ use std::process::ExitCode;
 
 use batch::{Options, REPETITIONS};
 use machine::Cores;
+use profile::Protocol;
 use results::{BASELINE, CANDIDATE, Results, compare_sides, verdict_line};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: netlab run [--baseline REV] [--candidate REV | --aa] [--repetitions N] \
-    [--profiles NAME,...] [--workloads NAME,...] [--cores CLIENT,PATH,SERVER] [--out FILE] [--smoke]\n\
+const USAGE: &str = "usage: netlab run [--baseline REV] [--candidate REV | --aa] [--references NAME,...] [--repetitions N] \
+    [--profiles NAME,...] [--protocols NAME,...] [--workloads NAME,...] [--cores CLIENT,PATH,SERVER] [--out FILE] [--smoke]\n\
     \x20      netlab compare BASELINE.json[:SIDE] CANDIDATE.json[:SIDE]";
 
 fn main() -> ExitCode {
@@ -77,8 +80,10 @@ fn parse(args: &[&str]) -> Result<Options> {
     let mut options = Options {
         baseline: "v0.1.0".into(),
         candidate: Some("HEAD".into()),
+        references: Vec::new(),
         repetitions: REPETITIONS,
         profiles: Vec::new(),
+        protocols: vec![Protocol::Http2.name().into()],
         workloads: Vec::new(),
         cores: None,
         smoke: false,
@@ -95,8 +100,10 @@ fn parse(args: &[&str]) -> Result<Options> {
                 match *flag {
                     "--baseline" => options.baseline = value.into(),
                     "--candidate" => options.candidate = Some(value.into()),
+                    "--references" => options.references = list(value),
                     "--repetitions" => options.repetitions = value.parse()?,
                     "--profiles" => options.profiles = list(value),
+                    "--protocols" => options.protocols = list(value),
                     "--workloads" => options.workloads = list(value),
                     "--cores" => options.cores = Some(Cores::parse(value)?),
                     "--out" => options.out = Some(value.into()),
@@ -107,6 +114,11 @@ fn parse(args: &[&str]) -> Result<Options> {
     }
     if options.repetitions == 0 {
         return Err("--repetitions must be at least 1".into());
+    }
+    if options.candidate.is_none() && !options.references.is_empty() {
+        return Err(
+            "--references needs a candidate to compare them with, and --aa has none".into(),
+        );
     }
     Ok(options)
 }
@@ -206,17 +218,34 @@ mod tests {
             ("v0.1.0", Some("HEAD"))
         );
         assert_eq!((options.repetitions, options.smoke), (10, false));
+        assert_eq!(options.protocols, ["h2"]);
+        assert_eq!(options.references, Vec::<String>::new());
+    }
+
+    #[test]
+    fn references_need_a_candidate() {
+        let options = parse(&["--references", "hyper-util,reqwest"]).expect("options");
+        assert_eq!(options.references, ["hyper-util", "reqwest"]);
+        for bad in [
+            &["--aa", "--references", "reqwest"][..],
+            &["--references", "reqwest", "--aa"],
+        ] {
+            let error = parse(bad).expect_err("refused").to_string();
+            assert!(error.contains("needs a candidate"), "{error}");
+        }
     }
 
     #[test]
     fn options_are_read_and_bad_ones_refused() {
-        let line = "--aa --baseline x --repetitions 3 --profiles lan,lte --cores 1,2,3 --smoke";
+        let line = "--aa --baseline x --repetitions 3 --profiles lan,lte --protocols h2,http/1.1 \
+            --cores 1,2,3 --smoke";
         let options = parse(&line.split(' ').collect::<Vec<_>>()).expect("options");
         assert_eq!(
             (options.candidate, options.repetitions, options.smoke),
             (None, 3, true)
         );
         assert_eq!(options.profiles, ["lan", "lte"]);
+        assert_eq!(options.protocols, ["h2", "http/1.1"]);
         for bad in [
             &["--repetitions", "0"][..],
             &["--cores", "1"],

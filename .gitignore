@@ -3,3 +3,14 @@
 /apps/android/.gradle/
 /apps/android/.kotlin/
 /apps/android/build/
+# What `mise run fuzz` builds, copies and finds; the seeds are committed.
+/crates/euripos/fuzz/target/
+/crates/euripos/fuzz/corpus/
+/crates/euripos/fuzz/artifacts/
+/crates/euripos/fuzz/coverage/
+/crates/euripos/fuzz/Cargo.lock
+# What Xcode keeps of a user beside the project of the verification app.
+/apps/apple/EuriposVerify.xcodeproj/project.xcworkspace/
+/apps/apple/EuriposVerify.xcodeproj/xcuserdata/
+# Settings of one machine, such as EURIPOS_APPLE_TEAM.
+/mise.local.toml

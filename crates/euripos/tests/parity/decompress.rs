@@ -1,10 +1,17 @@
 //! Response decompression (RFC 9110 §8.4, §12.5.3), one Cargo feature per
 //! content coding.
 
+#[cfg(feature = "gzip")]
+use std::{future::poll_fn, pin::Pin};
+
 use euripos::Body;
 use euripos::http::{HeaderValue, Request, Response, header};
+#[cfg(feature = "gzip")]
+use http_body::Body as _;
 
-use crate::server::{Received, client, respond, serve, url};
+#[cfg(feature = "gzip")]
+use super::body::{trailers, with_trailers};
+use super::server::{Received, client, respond, serve, url};
 
 /// What every fixture decodes to.
 #[cfg(any(feature = "gzip", feature = "brotli", feature = "zstd"))]
@@ -82,6 +89,39 @@ async fn a_zstd_response_is_decoded() {
     decodes("zstd", include_bytes!("fixtures/hello.zst")).await;
 }
 
+/// Trailers follow the encoded body, and still do once it is decoded.
+#[cfg(feature = "gzip")]
+#[tokio::test]
+async fn the_trailers_of_a_decoded_response_follow_its_data() {
+    let address = serve(|_| async {
+        let fixture = include_bytes!("fixtures/hello.gz");
+        let mut response = respond(200, with_trailers(fixture));
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        // Without it hyper's server sends no trailers over HTTP/1.1.
+        headers.insert(header::TRAILER, HeaderValue::from_static("x-checksum"));
+        response
+    })
+    .await;
+    let response = get(url(address, "/"), &[(header::TE, "trailers")]).await;
+    let mut body = response.into_body();
+    let mut decoded = Vec::new();
+    let last = loop {
+        let frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+        match frame
+            .expect("the trailers come last")
+            .expect("a frame")
+            .into_data()
+        {
+            Ok(data) => decoded.extend_from_slice(&data),
+            Err(frame) => break frame,
+        }
+    };
+    assert_eq!(decoded, plain().into_bytes());
+    assert_eq!(last.into_trailers().expect("trailers"), trailers());
+    assert_eq!(body.chunk().await.expect("the end"), None);
+}
+
 #[cfg(feature = "gzip")]
 #[tokio::test]
 async fn a_corrupt_gzip_body_fails_as_decode() {
@@ -97,6 +137,27 @@ async fn a_corrupt_gzip_body_fails_as_decode() {
         .await
         .expect_err("the gzip trailer is wrong");
     assert_eq!(error.kind(), euripos::ErrorKind::Decode);
+}
+
+/// A `200` whose encoded body has no bytes, as servers send for an empty
+/// resource, arrives as an empty body rather than failing as cut short.
+#[cfg(any(feature = "gzip", feature = "brotli", feature = "zstd"))]
+#[tokio::test]
+async fn an_empty_encoded_body_is_an_empty_body() {
+    for (coding, enabled) in [
+        ("gzip", cfg!(feature = "gzip")),
+        ("br", cfg!(feature = "brotli")),
+        ("zstd", cfg!(feature = "zstd")),
+    ] {
+        if !enabled {
+            continue;
+        }
+        let address = serve(encoded(coding, b"")).await;
+        let response = get(url(address, "/"), &[]).await;
+        assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+        let body = response.into_body().bytes().await.expect(coding);
+        assert!(body.is_empty(), "{coding}");
+    }
 }
 
 /// A response that has no body (RFC 9110 §6.4.1) is returned as it is,

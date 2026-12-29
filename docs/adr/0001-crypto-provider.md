@@ -1,6 +1,6 @@
 # ADR 0001: ring as the one crypto provider, and a binary-size budget
 
-Status: accepted. Issue #17; amended by #28 ("aws-lc-rs as a second provider").
+Status: accepted. Issue #17; amended by #28 ("aws-lc-rs as a second provider") and #108 (the size budget measures a client that sends a request).
 
 ## Crypto provider
 
@@ -58,37 +58,48 @@ A size claim is only kept if CI fails when it stops holding. Without a budget, a
 
 - Every supported target is measured, since size matters most on iOS and Android and differs by target.
 - The measured thing is stable and reproducible: the `minimal` example (`crates/euripos/examples/minimal.rs`) built with `mise run size`, release profile, symbols stripped, on the same hosted runners each time.
+- The linker drops code nothing reaches, so the measured program has to reach what an application's does: an empty `main` stays the same size whatever the client gains (#108).
 - A budget that is too tight fails on noise; one that is too loose finds nothing.
 
 ### Alternatives
 
-1. A fixed byte budget per target: the stripped size first measured, plus 10%.
+1. A fixed byte budget per target: the stripped size measured when it is set, plus 10%.
 2. A relative check against the base branch's size on every pull request (for example, at most 2% growth).
 3. One absolute ceiling for every target.
 
 ### Choice
 
-1. The `size-budget` workflow (`.github/workflows/size-budget.yml`) builds the minimal client per target and fails when its stripped size exceeds that target's budget. Each budget is the stripped size first measured plus 10%, rounded up to a byte, and is written next to the measured size in the workflow's matrix.
+1. The `size-budget` workflow (`.github/workflows/size-budget.yml`) builds the minimal client per target and fails when its stripped size exceeds that target's budget. Each budget is the stripped size measured when it was set plus 10%, rounded up to a byte, and is written next to the measured size in the workflow's matrix.
 
-Raising a budget needs a commit of its own, `build(size): ...` or the commit of the change that needs it, whose message says what grew, by how much, and why the growth is worth it; the new budget is the new measured size plus 10%. The change that wired TLS through `crypto-ring` (#32) left them as they were: the minimal client's empty `main` reaches no TLS code, so the linker drops ring's, and a local `x86_64-unknown-linux-gnu` build is 332744 bytes stripped both with `crypto-ring` selecting ring and with `--no-default-features`.
+The minimal client builds a `Client` with the default settings on a current-thread tokio runtime, sends one `https` request, reads the body to its end and reads the network facts. That reaches the pool, HTTP/1.1 and HTTP/2, TLS with ring and the platform verifier, and the platform module. What it does not call (multipart forms, JSON, client certificates, the content codings, which are off by default) is not in its size.
+
+Raising a budget needs a commit of its own, `build(size): ...` or the commit of the change that needs it, whose message says what grew, by how much, and why the growth is worth it; the new budget is the new measured size plus 10%.
 
 ### Rationale
 
 A fixed budget keeps slow growth visible: option 2 lets many small changes, each within its margin, add up without anyone deciding to accept the total. The 10% margin absorbs toolchain and linker drift, but not a second provider, which adds far more. Option 3 fits no target well, because the targets differ by more than any margin.
 
-The first measurement is of the minimal client as it stands before TLS: it links the facade but no provider, so today the budget guards the baseline every later change starts from rather than ring itself. The sizes were measured by the `size` CI job on `main` at 0259678, and nothing since has changed that binary: a local `x86_64-unknown-linux-gnu` build is 332744 bytes stripped both at 0259678 and with this change applied. A local build differs from the hosted runner's by its linker and libc, so the CI figures are the ones recorded.
+Until #108 the measured program had an empty `main`. It linked no client code, sat at the size first measured on every target, and could not fail. The local `x86_64-unknown-linux-gnu` builds below show the difference, with the `gzip` feature standing for a reachable dependency the client gains:
+
+| Build | Empty `main` | Minimal client |
+|---|---|---|
+| default features | 333272 | 5717312 |
+| with `gzip` | 333272 | 5782520 |
+| `--no-default-features` (no `crypto-ring`) | not measured | 5047944 |
+
+A local build differs from the hosted runner's by its linker and libc, so the CI figures are the ones recorded. The figures were measured by the `size` CI jobs of the pull request for #108, and the two Windows ones again by those of the pull request for #214, after what was merged between the two had used up nearly all of their margin. The `aarch64-unknown-linux-gnu` one was measured again by that of the pull request for #110: segments there are aligned to 64 KiB, so its size can move by that much at once, and what was merged before had left less than that of its margin.
 
 | Target | Stripped bytes measured | Budget |
 |---|---|---|
-| `x86_64-unknown-linux-gnu` | 331960 | 365157 |
-| `aarch64-unknown-linux-gnu` | 332640 | 365905 |
-| `aarch64-apple-darwin` | 342096 | 376306 |
-| `aarch64-apple-ios` | 322432 | 354676 |
-| `aarch64-apple-ios-sim` | 325088 | 357597 |
-| `x86_64-pc-windows-msvc` | 123904 | 136295 |
-| `aarch64-pc-windows-msvc` | 123904 | 136295 |
-| `aarch64-linux-android` | 314800 | 346280 |
-| `x86_64-linux-android` | 340424 | 374467 |
+| `x86_64-unknown-linux-gnu` | 5771752 | 6348928 |
+| `aarch64-unknown-linux-gnu` | 5648328 | 6213161 |
+| `aarch64-apple-darwin` | 3557520 | 3913272 |
+| `aarch64-apple-ios` | 3512288 | 3863517 |
+| `aarch64-apple-ios-sim` | 3506528 | 3857181 |
+| `x86_64-pc-windows-msvc` | 4240896 | 4664986 |
+| `aarch64-pc-windows-msvc` | 3657728 | 4023501 |
+| `aarch64-linux-android` | 3897920 | 4287712 |
+| `x86_64-linux-android` | 4277792 | 4705572 |
 
 ### Validated by
 
@@ -111,7 +122,7 @@ aws-lc-rs may be faster than ring on some handshakes and ciphers, and it is the 
 
 ### Measurement
 
-The size aws-lc-rs adds over ring was measured on `x86_64-unknown-linux-gnu`, the one supported target a Linux host can link without a platform SDK. The minimal client of the size budget has an empty `main`, so it drops a provider's code as dead even with `crypto-ring` wired into rustls (#32), and the measured program is a standalone TLS client whose provider code is reachable. It connects over TCP, builds a `rustls::ClientConfig` with `builder_with_provider` and `rustls_platform_verifier::Verifier`, completes a handshake through `tokio_rustls::TlsConnector` on a current-thread tokio runtime, and reads a response. Three builds differ only in the provider feature on rustls and tokio-rustls: none (TCP only, no rustls), `ring`, and `aws-lc-rs`. The versions are the ones `Cargo.lock` holds where it has them: rustls 0.23.46, tokio-rustls 0.26.6, rustls-platform-verifier 0.7.1, tokio 1.54.1, ring 0.17.14; and aws-lc-rs 1.19.0 with aws-lc-sys 0.47.0. Rust 1.99.1 (the `rust-toolchain.toml` pin at the time), GCC 16.2.1, release profile with symbols stripped as `mise run size` builds it.
+The size aws-lc-rs adds over ring was measured on `x86_64-unknown-linux-gnu`, the one supported target a Linux host can link without a platform SDK. The minimal client of the size budget had an empty `main` at the time, so it dropped a provider's code as dead even with `crypto-ring` wired into rustls (#32), and the measured program is a standalone TLS client whose provider code is reachable. It connects over TCP, builds a `rustls::ClientConfig` with `builder_with_provider` and `rustls_platform_verifier::Verifier`, completes a handshake through `tokio_rustls::TlsConnector` on a current-thread tokio runtime, and reads a response. Three builds differ only in the provider feature on rustls and tokio-rustls: none (TCP only, no rustls), `ring`, and `aws-lc-rs`. The versions are the ones `Cargo.lock` holds where it has them: rustls 0.23.46, tokio-rustls 0.26.6, rustls-platform-verifier 0.7.1, tokio 1.54.1, ring 0.17.14; and aws-lc-rs 1.19.0 with aws-lc-sys 0.47.0. Rust 1.99.1 (the `rust-toolchain.toml` pin at the time), GCC 16.2.1, release profile with symbols stripped as `mise run size` builds it.
 
 | Build | Stripped bytes | With fat LTO, one codegen unit |
 |---|---|---|

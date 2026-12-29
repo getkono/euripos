@@ -9,6 +9,8 @@ mod networkmanager;
 mod proxy;
 
 pub(crate) use dns::query_https;
+#[cfg(any(test, fuzzing))]
+pub(super) use netlink::check as check_netlink;
 
 use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -39,6 +41,11 @@ const ARPHRD_ETHER: u16 = 1;
 /// startup wait, leaving room for the reading itself.
 const METERING_STARTUP: Duration = Duration::from_millis(250);
 
+/// How long after something the facts are read from failed it is first tried
+/// again, and the longest the wait grows to, doubling each time.
+const RETRY: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_mins(1);
+
 /// Open the Linux network source. Must be called on the monitor's runtime.
 ///
 /// Waits up to [`METERING_STARTUP`] for the first metering answer; a slower
@@ -49,10 +56,12 @@ pub(crate) async fn network_source() -> Option<LinuxSource> {
     let mut metering = networkmanager::watch_metering();
     let _ = tokio::time::timeout(METERING_STARTUP, metering.changed()).await;
     Some(LinuxSource {
-        signals,
+        signals: Some(signals),
         kernel,
         metering,
         last: NetworkFacts::UNKNOWN,
+        failures: 0,
+        unread: false,
     })
 }
 
@@ -74,28 +83,109 @@ pub(crate) async fn proxy_routes(
 
 /// The Linux network source.
 pub(crate) struct LinuxSource {
-    signals: Signals,
+    /// `None` once the socket has broken, until another is open.
+    signals: Option<Signals>,
     kernel: Kernel,
     metering: watch::Receiver<Metering>,
     last: NetworkFacts,
+    /// How many times in a row the kernel could not be asked or listened to;
+    /// while it is not 0, [`changed`](Source::changed) resolves by a timer.
+    failures: u32,
+    /// Whether the last reading failed. Apart from `failures`, which also
+    /// counts a subscription that failed: that says nothing against `last`.
+    unread: bool,
+}
+
+impl LinuxSource {
+    /// The facts now, over a new socket where the one held fails.
+    fn read(&mut self, metering: Metering) -> io::Result<NetworkFacts> {
+        read(&mut self.kernel, metering).or_else(|_| {
+            self.kernel = Kernel::open()?;
+            read(&mut self.kernel, metering)
+        })
+    }
+
+    /// Takes `read`, what reading the facts gave, and returns the facts now.
+    fn record(&mut self, read: io::Result<NetworkFacts>, metering: Metering) -> NetworkFacts {
+        let unread = read.is_err();
+        self.failures = if unread || self.signals.is_none() {
+            self.failures.saturating_add(1)
+        } else {
+            0
+        };
+        self.last = after(read, self.unread, &self.last, metering);
+        self.unread = unread;
+        self.last.clone()
+    }
 }
 
 impl Source for LinuxSource {
     fn observe(&mut self) -> NetworkFacts {
         let metering = *self.metering.borrow_and_update();
-        // A failed read says nothing about the network: keep the last facts.
-        if let Ok(facts) = read(&mut self.kernel, metering) {
-            self.last = facts;
+        // Listen before reading, so that no change falls between.
+        if self.signals.is_none() {
+            self.signals = Signals::open().ok();
         }
-        self.last.clone()
+        let read = self.read(metering);
+        self.record(read, metering)
     }
 
     async fn changed(&mut self) {
-        tokio::select! {
-            () = self.signals.next() => {}
-            Ok(()) = self.metering.changed() => {}
+        loop {
+            let retry = self.failures > 0;
+            tokio::select! {
+                heard = next(self.signals.as_mut()) => {
+                    if heard.is_ok() {
+                        return;
+                    }
+                    self.signals = None;
+                    self.failures = self.failures.max(1);
+                }
+                Ok(()) = self.metering.changed() => return,
+                () = tokio::time::sleep(retry_after(self.failures)), if retry => return,
+            }
         }
     }
+}
+
+/// The facts once `read` is what reading them gave, `last` being the ones
+/// before it, and `failed_before` whether the reading before this one failed.
+fn after(
+    read: io::Result<NetworkFacts>,
+    failed_before: bool,
+    last: &NetworkFacts,
+    metering: Metering,
+) -> NetworkFacts {
+    match read {
+        Ok(facts) => facts,
+        // One failed read says nothing about the network, and the next is due
+        // shortly: keep the last facts until then.
+        Err(_) if !failed_before => NetworkFacts {
+            metering,
+            ..last.clone()
+        },
+        Err(_) => NetworkFacts {
+            metering,
+            proxy: proxy_config(|name| env::var_os(name)),
+            ..NetworkFacts::UNKNOWN
+        },
+    }
+}
+
+/// The next signal; never where there is no socket to hear it on.
+async fn next(signals: Option<&mut Signals>) -> io::Result<()> {
+    match signals {
+        Some(signals) => signals.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// How long to wait before trying again what has failed `failures` times in
+/// a row.
+fn retry_after(failures: u32) -> Duration {
+    RETRY
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .min(RETRY_MAX)
 }
 
 /// The facts as the kernel and the environment report them now.
@@ -105,7 +195,9 @@ fn read(kernel: &mut Kernel, metering: Metering) -> io::Result<NetworkFacts> {
     let interface = match v4.as_ref().or(v6.as_ref()) {
         Some(route) => kernel
             .link(route.interface)?
-            .map_or(InterfaceKind::Unknown, |link| interface_kind(&link)),
+            .map_or(InterfaceKind::Unknown, |link| {
+                interface_kind(Path::new(SYSFS), &link)
+            }),
         None => InterfaceKind::Unknown,
     };
     Ok(NetworkFacts {
@@ -153,23 +245,30 @@ fn availability(route: Option<&Route>) -> IpAvailability {
     }
 }
 
-/// The kind of `link`, from its hardware type and what sysfs says of it.
-fn interface_kind(link: &Link) -> InterfaceKind {
+/// Where sysfs describes each network interface, by name.
+const SYSFS: &str = "/sys/class/net";
+
+/// The kind of `link`, from its hardware type and what `sysfs` says of it.
+/// `Unknown` where that cannot be read, or describes no such interface: a
+/// Wi-Fi, cellular or wired one cannot be told from a virtual one without it.
+fn interface_kind(sysfs: &Path, link: &Link) -> InterfaceKind {
     // Interface names hold no `/`; refuse one that would leave the directory.
     if link.name.is_empty() || link.name.contains('/') || link.name.starts_with('.') {
         return InterfaceKind::Unknown;
     }
-    let sysfs = Path::new("/sys/class/net").join(&link.name);
-    let uevent = fs::read_to_string(sysfs.join("uevent")).unwrap_or_default();
+    let sysfs = sysfs.join(&link.name);
+    let (Ok(uevent), Ok(wireless), Ok(physical)) = (
+        // Every interface has one, if only an empty one.
+        fs::read_to_string(sysfs.join("uevent")),
+        sysfs.join("wireless").try_exists(),
+        sysfs.join("device").try_exists(),
+    ) else {
+        return InterfaceKind::Unknown;
+    };
     let devtype = uevent
         .lines()
         .find_map(|line| line.strip_prefix("DEVTYPE="));
-    classify(
-        link.hardware,
-        devtype,
-        sysfs.join("wireless").exists(),
-        sysfs.join("device").exists(),
-    )
+    classify(link.hardware, devtype, wireless, physical)
 }
 
 /// The kind of an interface with `ARPHRD_*` type `hardware`, sysfs
@@ -214,13 +313,20 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::time::Instant;
 
-    use super::netlink::Route;
+    use std::path::Path;
+
+    use tokio::sync::watch;
+
+    use super::netlink::{Link, Route, Signals};
     use super::{
-        ARPHRD_ETHER, Kernel, METERING_STARTUP, PROBE_V4, PROBE_V6, classify, identify, key,
-        network_source, proxy_config, read,
+        ARPHRD_ETHER, Kernel, LinuxSource, METERING_STARTUP, PROBE_V4, PROBE_V6, RETRY, RETRY_MAX,
+        SYSFS, after, classify, identify, interface_kind, key, network_source, proxy_config, read,
+        retry_after,
     };
     use crate::monitor::Source;
-    use crate::{Constraint, InterfaceKind, IpAvailability, Metering, ProxyConfig};
+    use crate::{
+        Constraint, InterfaceKind, IpAvailability, Metering, NetworkFacts, NetworkId, ProxyConfig,
+    };
 
     #[test]
     fn interfaces_are_classified_by_devtype_then_hardware() {
@@ -252,6 +358,141 @@ mod tests {
         // loopback, tun.
         assert_eq!(classify(772, None, false, false), InterfaceKind::Other);
         assert_eq!(classify(65534, None, false, false), InterfaceKind::Other);
+    }
+
+    #[test]
+    fn an_interface_sysfs_does_not_describe_is_unknown() {
+        let lo = Link {
+            name: "lo".into(),
+            hardware: 772,
+        };
+        assert_eq!(interface_kind(Path::new(SYSFS), &lo), InterfaceKind::Other);
+        let ethernet = Link {
+            name: "eth0".into(),
+            hardware: ARPHRD_ETHER,
+        };
+        let absent = Path::new("/nonexistent");
+        assert_eq!(interface_kind(absent, &lo), InterfaceKind::Unknown);
+        assert_eq!(interface_kind(absent, &ethernet), InterfaceKind::Unknown);
+        // Not a directory: every read fails.
+        let unreadable = Path::new("/dev/null");
+        assert_eq!(
+            interface_kind(unreadable, &ethernet),
+            InterfaceKind::Unknown
+        );
+    }
+
+    #[test]
+    fn retries_are_spaced_out_up_to_a_bound() {
+        assert_eq!(retry_after(1), RETRY);
+        assert_eq!(retry_after(2), 2 * RETRY);
+        assert_eq!(retry_after(u32::MAX), RETRY_MAX);
+    }
+
+    #[test]
+    fn facts_that_cannot_be_read_twice_in_a_row_are_unknown() {
+        let read = NetworkFacts {
+            network: Some(NetworkId::from_key(&1)),
+            ipv4: IpAvailability::Available,
+            ..NetworkFacts::UNKNOWN
+        };
+        let failed = || Err(std::io::Error::from_raw_os_error(libc::ENOBUFS));
+        let metered = Metering::Metered;
+        assert_eq!(after(Ok(read.clone()), true, &read, metered), read);
+
+        let kept = after(failed(), false, &read, metered);
+        assert_eq!((kept.network, kept.ipv4), (read.network, read.ipv4));
+        // Metering is not the kernel's to report, and is current throughout.
+        assert_eq!(kept.metering, metered);
+
+        let forgotten = after(failed(), true, &kept, metered);
+        assert_eq!(forgotten.network, None);
+        assert_eq!(forgotten.ipv4, IpAvailability::Unknown);
+        assert_eq!(forgotten.metering, metered);
+        assert_ne!(forgotten.proxy, ProxyConfig::Unknown);
+    }
+
+    /// A source on the host's kernel, whose metering only the test changes:
+    /// the system bus's first answer would wake it at any time.
+    fn source() -> (LinuxSource, watch::Sender<Metering>) {
+        let (answer, metering) = watch::channel(Metering::Unknown);
+        let source = LinuxSource {
+            signals: Some(Signals::open().unwrap()),
+            kernel: Kernel::open().unwrap(),
+            metering,
+            last: NetworkFacts::UNKNOWN,
+            failures: 0,
+            unread: false,
+        };
+        (source, answer)
+    }
+
+    // Only a failed reading counts against the last facts: a subscription
+    // that fails, however often, leaves them their one failed reading.
+    #[tokio::test]
+    async fn a_broken_subscription_is_not_a_failed_reading() {
+        let facts = NetworkFacts {
+            network: Some(NetworkId::from_key(&1)),
+            ..NetworkFacts::UNKNOWN
+        };
+        let failed = || Err(std::io::Error::from_raw_os_error(libc::ENOBUFS));
+        let (mut source, _answer) = source();
+        source.signals = None;
+        for failures in 1..=2 {
+            let read = source.record(Ok(facts.clone()), Metering::Unknown);
+            assert_eq!((read.network, source.failures), (facts.network, failures));
+        }
+
+        let kept = source.record(failed(), Metering::Unknown);
+        assert_eq!((kept.network, source.failures), (facts.network, 3));
+        let forgotten = source.record(failed(), Metering::Unknown);
+        assert_eq!((forgotten.network, source.failures), (None, 4));
+
+        // A reading that succeeds starts the count of failed ones again.
+        source.record(Ok(facts.clone()), Metering::Unknown);
+        let kept = source.record(failed(), Metering::Unknown);
+        assert_eq!(kept.network, facts.network);
+
+        // The timer runs for a failed reading alone too.
+        source.signals = Some(Signals::open().unwrap());
+        source.record(Ok(facts.clone()), Metering::Unknown);
+        assert_eq!(source.failures, 0);
+        source.record(failed(), Metering::Unknown);
+        assert_eq!(source.failures, 1);
+    }
+
+    // A request on a socket that is no longer one: the next is made on
+    // another, and the facts are read at once.
+    #[tokio::test]
+    async fn a_broken_request_socket_is_replaced() {
+        let mut source = network_source().await.unwrap();
+        let facts = source.observe();
+        source.kernel = Kernel::broken();
+        assert_eq!(source.observe().network, facts.network);
+        assert_eq!(source.failures, 0);
+    }
+
+    // The facts of a socket that broke are not kept for good: the next
+    // reading listens on another.
+    #[tokio::test(start_paused = true)]
+    async fn a_broken_signal_socket_is_replaced() {
+        let (mut source, answer) = source();
+        source.observe();
+        source.signals = Some(Signals::broken());
+        let start = tokio::time::Instant::now();
+        source.changed().await;
+        assert!(source.signals.is_none());
+        assert!(start.elapsed() >= RETRY);
+
+        // Metering that changes meanwhile does not wait for the timer.
+        let start = tokio::time::Instant::now();
+        answer.send_replace(Metering::Metered);
+        source.changed().await;
+        assert!(start.elapsed() < RETRY);
+
+        assert_eq!(source.observe().metering, Metering::Metered);
+        assert!(source.signals.is_some());
+        assert_eq!(source.failures, 0);
     }
 
     #[test]

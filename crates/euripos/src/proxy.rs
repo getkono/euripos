@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use http::uri::Scheme;
+use http::uri::{Authority, Scheme};
 use http::{HeaderValue, Uri};
 
 use crate::{Error, ErrorKind, platform};
@@ -40,7 +40,8 @@ impl Proxy {
     ///
     /// Fails as [`ErrorKind::Connect`](crate::ErrorKind::Connect), as a
     /// request URI with no origin does, when `uri` is not an `http` URI with a
-    /// host. A proxy reached over TLS (`https`) or SOCKS is not supported.
+    /// host, or its port is not a number from 0 to 65535. A proxy reached over
+    /// TLS (`https`) or SOCKS is not supported.
     pub fn new(uri: &str) -> Result<Self, Error> {
         Ok(Self {
             hop: Hop::parse(uri)?,
@@ -96,13 +97,17 @@ impl Hop {
         if host.is_empty() {
             return Err(invalid("the proxy URI has no host"));
         }
+        // `http` takes a bracket left over from the user information.
+        if host.contains(['[', ']']) {
+            return Err(invalid("the proxy URI has a bracket in its host"));
+        }
         let auth = authority.as_str().rsplit_once('@').map(|(userinfo, _)| {
             let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
             basic(&percent_decode(user), &percent_decode(password))
         });
         Ok(Self {
             host: host.to_ascii_lowercase(),
-            port: authority.port_u16().unwrap_or(80),
+            port: port(authority)?.unwrap_or(80),
             auth,
         })
     }
@@ -131,6 +136,28 @@ impl fmt::Debug for Hop {
 /// A proxy URI that names no `http` proxy.
 pub(crate) fn invalid(reason: &'static str) -> Error {
     Error::with_source(ErrorKind::Connect, reason)
+}
+
+/// The port `authority` names, or `None` when it names none or an empty one,
+/// which both mean the scheme's default (RFC 3986 §3.2.3).
+///
+/// [`Authority::port`] also gives `None` for a port that is not a number from
+/// 0 to 65535, which would connect to the default port in its place; that
+/// fails here.
+pub(crate) fn port(authority: &Authority) -> Result<Option<u16>, Error> {
+    let text = authority.as_str();
+    let host_and_port = text.rsplit_once('@').map_or(text, |(_, rest)| rest);
+    // The host is the start of what follows the user information.
+    let port = &host_and_port[authority.host().len()..];
+    if port.is_empty() || port == ":" {
+        return Ok(None);
+    }
+    port.strip_prefix(':')
+        // `parse` alone would accept a leading `+`.
+        .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|digits| digits.parse().ok())
+        .map(Some)
+        .ok_or_else(|| invalid("the port is not a number from 0 to 65535"))
 }
 
 /// How a client picks the proxy for each request.
@@ -178,6 +205,7 @@ impl Setting {
 #[cfg_attr(
     not(any(
         test,
+        fuzzing,
         target_os = "windows",
         target_os = "android",
         target_os = "macos",
@@ -210,7 +238,7 @@ pub(crate) fn platform_routes<'a>(
 /// characters, ignoring ASCII case as host names do: the form of the
 /// bypass lists Android and Windows keep.
 #[cfg_attr(
-    not(any(test, target_os = "android", target_os = "windows")),
+    not(any(test, fuzzing, target_os = "android", target_os = "windows")),
     expect(dead_code, reason = "only the Android and Windows bypass lists use it")
 )]
 pub(crate) fn wildcard(pattern: &str, host: &str) -> bool {
@@ -321,12 +349,78 @@ fn percent_decode(text: &str) -> Vec<u8> {
     out
 }
 
+/// Checks what must hold for any configured proxy value: it is parsed without
+/// a panic, and a proxy it names is the same one named by its host and port.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check(input: &[u8]) {
+    match proxy_value(&String::from_utf8_lossy(input)) {
+        Ok(hop) => {
+            assert_ne!(hop.host, "");
+            assert!(hop.auth.as_ref().is_none_or(HeaderValue::is_sensitive));
+            // A name written in brackets has lost them, and with them the only
+            // place that `http` allows a `%` in a host.
+            if hop.host.contains(':') || !hop.host.contains('%') {
+                let named = proxy_value(&Hop::authority(&hop.host, hop.port)).expect("a proxy");
+                assert_eq!(named, Hop { auth: None, ..hop });
+            }
+        }
+        Err(error) => assert_eq!(error.kind(), ErrorKind::Connect),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Hop, Proxy, Setting, base64, percent_decode, platform_routes, proxy_value, wildcard,
+        Hop, Proxy, Setting, base64, check, percent_decode, platform_routes, proxy_value, wildcard,
     };
     use crate::ErrorKind;
+    use crate::property::{bytes, config};
+    use proptest::prelude::{any, prop_assert, prop_assert_eq, proptest};
+
+    /// [`wildcard`] by its definition, which takes exponential time.
+    fn matches(pattern: &[u8], host: &[u8]) -> bool {
+        match (pattern, host) {
+            ([], []) => true,
+            ([b'*', rest @ ..], _) => {
+                matches(rest, host) || (!host.is_empty() && matches(pattern, &host[1..]))
+            }
+            ([p, pattern @ ..], [h, host @ ..]) => p == h && matches(pattern, host),
+            _ => false,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn any_value_names_one_proxy_or_fails(
+            input in bytes(b"http://user:p%40ss@[2001:db8::1]:3128/"),
+        ) {
+            check(&input);
+        }
+
+        #[test]
+        fn a_proxy_uri_reads_back_as_it_was_written(
+            host in "[a-z0-9]([a-z0-9.-]{0,20}[a-z0-9])?",
+            port in any::<u16>(),
+            user in "[a-zA-Z0-9]{0,8}",
+            password in "\\PC{0,8}",
+        ) {
+            let escaped = password.bytes().fold(String::new(), |out, byte| format!("{out}%{byte:02X}"));
+            let named = Proxy::new(&format!("http://{user}:{escaped}@{host}:{port}")).expect("a proxy");
+            let given = Proxy::new(&format!("http://{host}:{port}"))
+                .expect("a proxy")
+                .basic_auth(&user, &password);
+            prop_assert_eq!((&named.hop.host, named.hop.port), (&host, port));
+            prop_assert_eq!(named.hop, given.hop);
+        }
+
+        #[test]
+        fn a_pattern_matches_as_its_definition_says(pattern in "[ab*]{0,8}", host in "[ab]{0,8}") {
+            let expected = matches(pattern.as_bytes(), host.as_bytes());
+            prop_assert!(wildcard(&pattern, &host) == expected, "{pattern} {host}");
+        }
+    }
 
     /// The route through the proxy at `host:port` with no credentials, as
     /// `Setting::routes` gives it.
@@ -417,6 +511,10 @@ mod tests {
             "proxy.example:8080",
             "/",
             "http://",
+            "http://proxy.example:99999",
+            "http://user:80@proxy.example:proxy",
+            "http://proxy.example:+80",
+            "http://user:[@]28",
         ] {
             let error = Proxy::new(uri).expect_err(uri);
             assert_eq!(error.kind(), ErrorKind::Connect, "{uri}");
@@ -496,8 +594,52 @@ mod tests {
         );
     }
 
-    // Whatever the host is configured with, the platform gives at least one
-    // route, the origin directly where it has nothing to say, or an error.
+    // The environment is the process's, so a second one that has it runs the
+    // test again.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_platform_gives_the_route_it_is_configured_with() {
+        const NAME: &str = "proxy::tests::the_platform_gives_the_route_it_is_configured_with";
+        const CHILD: &str = "EURIPOS_TEST_PROXY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            for (tls, host, expected) in [
+                (true, "example.com", hop("secure.example", 3128)),
+                (false, "example.com", hop("plain.example", 8080)),
+                (true, "direct.example", None),
+            ] {
+                let routes = Setting::System.routes(tls, host, 443).await.expect("ok");
+                assert_eq!(routes, [expected], "{tls} {host}");
+            }
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .env("https_proxy", "http://secure.example:3128")
+            .env("http_proxy", "http://plain.example:8080")
+            .env("no_proxy", "direct.example")
+            .env_remove("REQUEST_METHOD")
+            .output()
+            .expect("the second process runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{output:?}"
+        );
+    }
+
+    // No callback runs outside an app, so there is no proxy to report.
+    #[cfg(target_os = "android")]
+    #[tokio::test]
+    async fn the_platform_gives_the_origin_directly_where_it_reports_nothing() {
+        let routes = Setting::System.routes(true, "example.com", 443).await;
+        assert_eq!(routes.expect("ok"), [None]);
+    }
+
+    // What the machine is configured with is not known here, so this holds
+    // only that there is a route or an error. `tests/system_proxy.rs`
+    // configures a proxy, on the runners it may change, and sees it used.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[tokio::test]
     async fn the_platform_never_gives_no_route() {
         match Setting::System.routes(true, "example.com", 443).await {

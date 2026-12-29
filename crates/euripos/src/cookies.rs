@@ -37,8 +37,10 @@ struct State {
 /// A stored cookie (RFC 6265 §5.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Cookie {
-    name: String,
-    value: String,
+    /// Bytes, like the value: a server may send any byte from 0x80 up, in an
+    /// encoding it does not name, and gets the same ones back.
+    name: Vec<u8>,
+    value: Vec<u8>,
     /// Lowercase; the request host itself when `host_only`.
     domain: String,
     host_only: bool,
@@ -77,10 +79,7 @@ impl Jar {
         };
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         for set_cookie in set_cookies {
-            let Ok(set_cookie) = set_cookie.to_str() else {
-                continue;
-            };
-            let Some(parsed) = parse(set_cookie, now) else {
+            let Some(parsed) = parse(set_cookie.as_bytes(), now) else {
                 continue;
             };
             state.insert(parsed, &host, uri.path(), now);
@@ -122,11 +121,11 @@ impl Jar {
                 .cmp(&a.path.len())
                 .then(a.created.cmp(&b.created))
         });
-        let pairs: Vec<String> = matching
+        let pairs: Vec<Vec<u8>> = matching
             .iter()
-            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+            .map(|cookie| [cookie.name.as_slice(), b"=", &cookie.value].concat())
             .collect();
-        HeaderValue::from_str(&pairs.join("; ")).ok()
+        HeaderValue::from_bytes(&pairs.join(b"; ".as_slice())).ok()
     }
 }
 
@@ -215,8 +214,8 @@ impl State {
 /// A `Set-Cookie` header as §5.2 parses it.
 #[derive(Debug, PartialEq, Eq)]
 struct Parsed {
-    name: String,
-    value: String,
+    name: Vec<u8>,
+    value: Vec<u8>,
     domain: Option<String>,
     path: Option<String>,
     secure: bool,
@@ -225,10 +224,18 @@ struct Parsed {
 
 /// `set_cookie` parsed by RFC 6265 §5.2, received at `now`, or `None` when
 /// the user agent ignores it.
-fn parse(set_cookie: &str, now: SystemTime) -> Option<Parsed> {
-    let (pair, attributes) = set_cookie.split_once(';').unwrap_or((set_cookie, ""));
-    let (name, value) = pair.split_once('=')?;
-    let (name, value) = (name.trim(), value.trim());
+///
+/// Only ASCII spaces are trimmed (§5.2 names the space and the tab): 0xA0 and
+/// 0x85 are spaces in Unicode, and here part of a character.
+///
+/// A cookie whose `Domain` or `Path` is not UTF-8 is ignored too: no request
+/// could be matched against it, and without it the cookie would go where the
+/// server did not say.
+fn parse(set_cookie: &[u8], now: SystemTime) -> Option<Parsed> {
+    let mut parts = set_cookie.split(|&byte| byte == b';');
+    let pair = parts.next()?;
+    let equals = pair.iter().position(|&byte| byte == b'=')?;
+    let (name, value) = (pair[..equals].trim_ascii(), pair[equals + 1..].trim_ascii());
     if name.is_empty() || name.len() + value.len() > MAX_SIZE {
         return None;
     }
@@ -241,14 +248,25 @@ fn parse(set_cookie: &str, now: SystemTime) -> Option<Parsed> {
         expires: None,
     };
     let mut max_age = None;
-    for attribute in attributes.split(';') {
-        let (key, value) = attribute.split_once('=').unwrap_or((attribute, ""));
-        let (key, value) = (key.trim(), value.trim());
-        if key.eq_ignore_ascii_case("expires") {
+    for attribute in parts {
+        let equals = attribute.iter().position(|&byte| byte == b'=');
+        let (key, value) = equals.map_or((attribute, b"".as_slice()), |at| {
+            (&attribute[..at], &attribute[at + 1..])
+        });
+        let key = key.trim_ascii();
+        let value = match str::from_utf8(value) {
+            Ok(value) => value.trim_ascii(),
+            Err(_) if key.eq_ignore_ascii_case(b"domain") || key.eq_ignore_ascii_case(b"path") => {
+                return None;
+            }
+            // No date or number, and `Secure` holds whatever its value.
+            Err(_) => "",
+        };
+        if key.eq_ignore_ascii_case(b"expires") {
             if let Some(at) = parse_date(value) {
                 parsed.expires = Some(at);
             }
-        } else if key.eq_ignore_ascii_case("max-age") {
+        } else if key.eq_ignore_ascii_case(b"max-age") {
             // §5.2.2: a digit or `-`, then digits; zero or less expires now.
             let digits = value.strip_prefix('-').unwrap_or(value);
             if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -263,16 +281,16 @@ fn parse(set_cookie: &str, now: SystemTime) -> Option<Parsed> {
                     Err(_) => never(),
                 });
             }
-        } else if key.eq_ignore_ascii_case("domain") {
+        } else if key.eq_ignore_ascii_case(b"domain") {
             // §5.2.3: an empty value is ignored; a leading dot is dropped.
             let domain = value.strip_prefix('.').unwrap_or(value);
             if !domain.is_empty() {
                 parsed.domain = Some(domain.to_ascii_lowercase());
             }
-        } else if key.eq_ignore_ascii_case("path") {
+        } else if key.eq_ignore_ascii_case(b"path") {
             // §5.2.4: a value that is not absolute means the default path.
             parsed.path = value.starts_with('/').then(|| value.to_owned());
-        } else if key.eq_ignore_ascii_case("secure") {
+        } else if key.eq_ignore_ascii_case(b"secure") {
             parsed.secure = true;
         }
         // HttpOnly and SameSite govern scripts and sites, which a client
@@ -324,7 +342,7 @@ fn path_matches(path: &str, cookie_path: &str) -> bool {
 /// A cookie date parsed by the algorithm of RFC 6265 §5.1.1, which accepts
 /// every format servers send: IMF-fixdate, RFC 850, asctime and Netscape's
 /// dashed form.
-fn parse_date(value: &str) -> Option<SystemTime> {
+pub(crate) fn parse_date(value: &str) -> Option<SystemTime> {
     let is_delimiter = |c: char| matches!(c, '\x09' | '\x20'..='\x2f' | '\x3b'..='\x40' | '\x5b'..='\x60' | '\x7b'..='\x7e');
     let (mut time, mut day, mut month, mut year) = (None, None, None, None);
     for token in value.split(is_delimiter).filter(|token| !token.is_empty()) {
@@ -421,11 +439,130 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
+/// The request's URI, its host and the headers that an input of [`check`]
+/// holds, or `None` for one that `check` skips.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check_input(input: &[u8]) -> Option<(Uri, String, Vec<HeaderValue>)> {
+    let mut lines = input.split(|&byte| byte == b'\n');
+    let uri = Uri::try_from(lines.next()?).ok()?;
+    let host = host(&uri)?;
+    let headers = lines
+        .filter_map(|line| HeaderValue::from_bytes(line).ok())
+        .collect();
+    Some((uri, host, headers))
+}
+
+/// Checks what must hold for any `Set-Cookie` headers, `input` being the URI
+/// of the request and then the value of each header, one a line: they are
+/// parsed without a panic, the store stays within its limits, and no cookie
+/// is for a host that could not have set it.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check(input: &[u8]) {
+    let Some((uri, host, headers)) = check_input(input) else {
+        return;
+    };
+    let now = UNIX_EPOCH + Duration::from_hours(500_000);
+    let jar = Jar::default();
+    jar.store_at(&uri, &headers, now);
+    let path_applies = {
+        let state = jar.state.lock().expect("no panic held it");
+        assert!(state.cookies.len() <= headers.len().min(TOTAL));
+        for cookie in &state.cookies {
+            assert_ne!(cookie.name, b"");
+            assert!(cookie.name.len() + cookie.value.len() <= MAX_SIZE);
+            assert!(cookie.path.starts_with('/'), "{cookie:?}");
+            assert!(cookie.expires.is_none_or(|at| at > now), "{cookie:?}");
+            assert!(domain_matches(&host, &cookie.domain), "{cookie:?}");
+            let same = |other: &&Cookie| other.domain == cookie.domain;
+            assert!(state.cookies.iter().filter(same).count() <= PER_DOMAIN);
+        }
+        let secure = uri.scheme_str() == Some("https");
+        let path = if uri.path().is_empty() {
+            "/"
+        } else {
+            uri.path()
+        };
+        state
+            .cookies
+            .iter()
+            .any(|cookie| path_matches(path, &cookie.path) && (secure || !cookie.secure))
+    };
+    // One cookie that no header can carry would keep every other back.
+    assert_eq!(jar.header_at(&uri, now).is_some(), path_applies);
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Jar, PER_DOMAIN, default_path, domain_matches, parse, parse_date, path_matches};
+    use super::{
+        Jar, MAX_SIZE, PER_DOMAIN, TOTAL, check, days_in_month, default_path, domain_matches,
+        parse, parse_date, path_matches,
+    };
+    use crate::property::{bytes, config};
     use http::{HeaderValue, Uri};
+    use proptest::prelude::{any, prop_assert_eq, proptest};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn any_headers_leave_the_store_within_its_limits(
+            input in bytes(
+                b"https://www.example.com/a/b\n\
+                  a=b; Domain=.example.com; Path=/a; Secure; Max-Age=60\n\
+                  c=d; Expires=Sun, 06 Nov 2094 08:49:37 GMT; HttpOnly\n\
+                  a=; Domain=example.com; Path=/a; Max-Age=-1\n\
+                  caf\xc3\xa9=\xe0; X=\xff; Path=/a\n\
+                  e=f; Path=/\xff",
+            ),
+        ) {
+            check(&input);
+        }
+
+        #[test]
+        fn any_text_is_parsed_without_a_panic(
+            text in "([ -~]|Expires=|Max-Age=|Domain=|Path=/|;|[0-9]{1,24}|Feb|\\PC){0,24}",
+        ) {
+            let _ = parse(text.as_bytes(), at(0));
+            let _ = parse_date(&text);
+        }
+
+        #[test]
+        fn a_cookie_goes_back_as_it_was_set(
+            name in "[!#-+\\--:<>-~]{1,40}",
+            value in "([!-:<-~]([ -:<-~]{0,40}[!-:<-~])?)?",
+            secure in any::<bool>(),
+        ) {
+            let jar = Jar::default();
+            let attribute = if secure { "; Secure" } else { "" };
+            store(&jar, "https://a.example/", &format!("{name}={value}{attribute}"), at(0));
+            let sent = Some(format!("{name}={value}"));
+            prop_assert_eq!(header(&jar, "https://a.example/x", at(1)), sent.clone());
+            prop_assert_eq!(header(&jar, "http://a.example/x", at(1)), sent.filter(|_| !secure));
+            prop_assert_eq!(header(&jar, "https://b.example/x", at(1)), None);
+        }
+
+        #[test]
+        fn a_date_is_the_days_before_it_and_its_time(
+            year in 1970_u32..2400,
+            month in 1_u32..=12,
+            day in 1_u32..=31,
+            time in 0_u32..86_400,
+        ) {
+            let (hour, minute, second) = (time / 3600, time / 60 % 60, time % 60);
+            let name = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ][month as usize - 1];
+            let date = format!("{day:02} {name} {year} {hour:02}:{minute:02}:{second:02} GMT");
+            let expected = (day <= days_in_month(year, month)).then(|| {
+                let years = (1970..year).flat_map(|year| (1..=12).map(move |month| (year, month)));
+                let months = (1..month).map(|month| (year, month));
+                let days: u32 = years.chain(months).map(|(y, m)| days_in_month(y, m)).sum();
+                at(u64::from(days + day - 1) * 86_400 + u64::from(time))
+            });
+            prop_assert_eq!(parse_date(&date), expected);
+        }
+    }
 
     fn at(seconds: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(seconds)
@@ -479,24 +616,28 @@ mod tests {
     fn max_age_wins_over_expires_and_zero_expires_at_once() {
         let now = at(1_000_000);
         let parsed = parse(
-            "a=b; Expires=Sun, 06 Nov 1994 08:49:37 GMT; Max-Age=60",
+            b"a=b; Expires=Sun, 06 Nov 1994 08:49:37 GMT; Max-Age=60",
             now,
         )
         .expect("a cookie");
         assert_eq!(parsed.expires, Some(now + Duration::from_secs(60)));
-        let parsed = parse("a=b; max-age=0", now).expect("a cookie");
+        let parsed = parse(b"a=b; max-age=0", now).expect("a cookie");
         assert_eq!(parsed.expires, Some(UNIX_EPOCH));
-        let parsed = parse("a=b; max-age=soon", now).expect("a cookie");
+        let parsed = parse(b"a=b; max-age=soon", now).expect("a cookie");
         assert_eq!(parsed.expires, None);
     }
 
     #[test]
     fn a_pair_without_a_name_or_an_equals_sign_is_ignored() {
         let now = at(0);
-        assert!(parse("=b", now).is_none());
-        assert!(parse("lonely", now).is_none());
-        let parsed = parse(" a = b ; Secure; Path=/x; Domain=.Example.COM", now).expect("a cookie");
-        assert_eq!((parsed.name.as_str(), parsed.value.as_str()), ("a", "b"));
+        assert!(parse(b"=b", now).is_none());
+        assert!(parse(b"lonely", now).is_none());
+        let parsed =
+            parse(b" a = b ; Secure; Path=/x; Domain=.Example.COM", now).expect("a cookie");
+        assert_eq!(
+            (&*parsed.name, &*parsed.value),
+            (b"a".as_slice(), b"b".as_slice())
+        );
         assert!(parsed.secure);
         assert_eq!(parsed.path.as_deref(), Some("/x"));
         assert_eq!(parsed.domain.as_deref(), Some("example.com"));
@@ -572,6 +713,58 @@ mod tests {
     }
 
     #[test]
+    fn a_cookie_with_non_ascii_bytes_goes_back_byte_for_byte() {
+        // UTF-8 that ends in 0xA0, which is a space in Unicode but not in a
+        // header, then Latin-1.
+        for value in [
+            "voil\u{e0}".as_bytes(),
+            b"caf\xe9".as_slice(),
+            b"\xff\x80".as_slice(),
+        ] {
+            let jar = Jar::default();
+            let pair = [b"n\xe9=".as_slice(), value].concat();
+            let set = [&pair, b"; Path=/a; X=\xff; Secure".as_slice()].concat();
+            jar.store_at(
+                &uri("https://a.test/"),
+                [&HeaderValue::from_bytes(&set).expect("a header value")],
+                at(0),
+            );
+            let header = jar.header_at(&uri("https://a.test/a"), at(0));
+            assert_eq!(header.as_ref().map(HeaderValue::as_bytes), Some(&*pair));
+            // The attributes after one that is not text still hold.
+            assert_eq!(jar.header_at(&uri("https://a.test/"), at(0)), None);
+            assert_eq!(jar.header_at(&uri("http://a.test/a"), at(0)), None);
+        }
+    }
+
+    #[test]
+    fn a_cookie_whose_scope_is_not_text_is_not_sent_beyond_it() {
+        let sent = |attributes: &[u8], to: &str| {
+            let jar = Jar::default();
+            let set = [b"a=1; ".as_slice(), attributes].concat();
+            let set = HeaderValue::from_bytes(&set).expect("a header value");
+            jar.store_at(&uri("https://a.test/"), [&set], at(0));
+            header(&jar, to, at(0))
+        };
+        for scope in [
+            b"Path=/\xff".as_slice(),
+            b"path = /caf\xe9; Secure",
+            b"Path=/\xff; Path=/",
+            b"Domain=\xff.a.test",
+            b"DOMAIN=a.test\xff",
+        ] {
+            assert_eq!(sent(scope, "https://a.test/"), None, "{scope:?}");
+        }
+        // A path that is text is matched as it is.
+        let path = "Path=/caf\u{e9}".as_bytes();
+        assert_eq!(sent(path, "https://a.test/"), None);
+        // `Secure` holds whatever its value.
+        let secure = b"Secure=\xff";
+        assert_eq!(sent(secure, "http://a.test/"), None);
+        assert_eq!(sent(secure, "https://a.test/").as_deref(), Some("a=1"));
+    }
+
+    #[test]
     fn a_cookie_is_replaced_by_name_domain_and_path_and_removed_when_expired() {
         let jar = Jar::default();
         let now = at(100);
@@ -594,5 +787,45 @@ mod tests {
         let sent = header(&jar, "http://a.test/", now).expect("cookies");
         assert!(!sent.split("; ").any(|pair| pair == "c0=v"));
         assert_eq!(sent.split("; ").count(), PER_DOMAIN);
+    }
+
+    #[test]
+    fn the_store_keeps_only_its_newest_cookies() {
+        let jar = Jar::default();
+        let now = at(0);
+        let domains = TOTAL / PER_DOMAIN;
+        let site = |domain: usize| format!("http://d{domain}.test/");
+        let count =
+            |domain| header(&jar, &site(domain), now).map_or(0, |sent| sent.split("; ").count());
+        for domain in 0..domains {
+            for n in 0..PER_DOMAIN {
+                store(&jar, &site(domain), &format!("c{n}=v"), now);
+            }
+        }
+        assert_eq!((0..domains).map(count).sum::<usize>(), TOTAL);
+        // One more domain, within its own limit, takes the place of the
+        // oldest two cookies of the first.
+        store(&jar, &site(domains), "c0=v", now);
+        store(&jar, &site(domains), "c1=v", now);
+        assert_eq!(count(domains), 2);
+        assert_eq!((0..=domains).map(count).sum::<usize>(), TOTAL);
+        let first = header(&jar, &site(0), now).expect("cookies");
+        assert!(first.starts_with("c2=v; "), "{first}");
+    }
+
+    #[test]
+    fn a_name_and_value_over_the_size_limit_are_refused() {
+        let jar = Jar::default();
+        let now = at(0);
+        let value = "v".repeat(MAX_SIZE - "name".len());
+        // The attributes do not count.
+        let largest = format!("name={value}");
+        store(&jar, "http://a.test/", &format!("{largest}; Path=/"), now);
+        assert_eq!(header(&jar, "http://a.test/", now), Some(largest.clone()));
+        store(&jar, "http://b.test/", &format!("{largest}v"), now);
+        assert_eq!(header(&jar, "http://b.test/", now), None);
+        // Nor does it replace one of its name.
+        store(&jar, "http://a.test/", &format!("{largest}v"), now);
+        assert_eq!(header(&jar, "http://a.test/", now), Some(largest));
     }
 }

@@ -27,8 +27,8 @@ use windows::Win32::Networking::WinSock::{
 use crate::monitor::Source;
 use crate::{Constraint, InterfaceKind, IpAvailability, Metering, NetworkFacts, NetworkId};
 use change::Changes;
-use cost::Cost;
-pub(crate) use dns::query_https;
+use cost::{Cost, Reopened};
+pub(crate) use dns::{addresses, query_https};
 
 /// The destinations whose routes stand for "the internet", as on Linux:
 /// public resolver addresses, asked for with `GetBestRoute2`, which applies
@@ -48,7 +48,10 @@ pub(crate) async fn network_source() -> Option<WindowsSource> {
     // Without the cost manager or the settings key the facts are still
     // read; metering is `Unknown`, and a proxy change waits for the next
     // network signal.
-    let cost = Cost::open(&notify).ok();
+    let cost = Reopened::new({
+        let notify = Arc::clone(&notify);
+        move || Cost::open(&notify)
+    });
     let proxy = proxy::Watch::open(&notify).ok();
     Some(WindowsSource {
         notify,
@@ -79,15 +82,15 @@ pub(crate) struct WindowsSource {
     notify: Arc<Notify>,
     _changes: Changes,
     _proxy: Option<proxy::Watch>,
-    cost: Option<Cost>,
+    cost: Reopened<Cost>,
 }
 
 impl Source for WindowsSource {
     fn observe(&mut self) -> NetworkFacts {
         let (metering, constraint) = self
             .cost
-            .as_ref()
-            .map_or((Metering::Unknown, Constraint::Unknown), Cost::read);
+            .read(Cost::read)
+            .unwrap_or((Metering::Unknown, Constraint::Unknown));
         let v4 = best_route(IpAddr::V4(PROBE_V4));
         let v6 = best_route(IpAddr::V6(PROBE_V6));
         let interface = v4
@@ -273,9 +276,10 @@ fn check(status: WIN32_ERROR) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use tokio::net::{TcpListener, TcpStream};
@@ -412,6 +416,24 @@ mod tests {
         assert!(best_route(IpAddr::V6(Ipv6Addr::LOCALHOST)).is_some());
     }
 
+    // What a request pays to have the proxy settings read (docs/baseline.md,
+    // "Work done for each request"). Nothing is asserted of the time: it is
+    // printed, past the harness's capture, for a person to read.
+    #[tokio::test]
+    async fn the_time_to_ask_for_the_proxy_is_printed() {
+        const TIMES: u32 = 200;
+        let ask = || super::proxy_routes(true, "example.com", 443);
+        // The first may open a session or look for a script.
+        ask().await.expect("the settings are usable");
+        let start = Instant::now();
+        for _ in 0..TIMES {
+            ask().await.expect("the settings are usable");
+        }
+        let mean = start.elapsed() / TIMES;
+        let line = format!("proxy settings: {mean:?} a request, mean of {TIMES}\n");
+        std::io::stderr().write_all(line.as_bytes()).unwrap();
+    }
+
     // The host's own network: whatever it is, the facts agree with
     // themselves, and the hosted runners route IPv4 to the internet.
     #[test]
@@ -426,7 +448,7 @@ mod tests {
                 let facts = source.observe();
                 // The cost manager is open, or this edition provides none
                 // and the cost is `Unknown`.
-                if source.cost.is_none() {
+                if source.cost.held.is_none() {
                     let error = Cost::open(&Arc::new(Notify::new())).err().unwrap();
                     assert!(cost::unregistered(&error), "{error}");
                     assert_eq!(facts.metering, Metering::Unknown);

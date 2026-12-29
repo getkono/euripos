@@ -1,0 +1,3 @@
+https://www.example.com/a/b
+a=b; Domain=.example.com; Path=/a; Secure; HttpOnly; SameSite=Lax; Max-Age=60
+c=d; Expires=Sunday, 06-Nov-94 08:49:37 GMT

@@ -1,39 +1,44 @@
-# vibe-check configuration, mirroring what `ci.yml` and
-# `conventional-commits.yml` check today. Side-by-side trial of
-# vibe-check v0.2.0-rc.3; every key is documented by `vibe-check schema`.
+# vibe-check configuration, run by `.github/workflows/vibe-check.yml` at
+# v0.2.0-rc.3. A check is on here only where no other job makes it. One is off
+# where a `ci.yml` job makes it as strictly or more so; turning it on would only
+# repeat that job.
 version = 1
 
 [rust]
-fmt = true      # lint:fmt
-clippy = true   # lint:clippy (pedantic comes from [workspace.lints])
-# CI runs `cargo test`, not nextest.
-test = "cargo"
-# CI runs default, --all-features and --no-default-features; vibe-check
-# offers one set, and "all" is the one that lints the feature-gated codecs.
+# The feature set of every check in this section. `ci.yml` builds the docs, the
+# doctests and the MSRV check with default features only.
 features = "all"
-docs = true     # docs:check
-deny = true     # lint:deny (bans, licenses, sources)
-advisories = true
-# Narrower than the msrv job: vibe-check builds only libraries and binaries
-# (`cargo hack check --rust-version`), while the job runs `cargo +1.97 check
-# --all-targets`, so only the job catches an MSRV break in tests or examples.
+docs = true
+# Libraries and binaries only; the `msrv` job adds tests and examples, and a
+# fresh lockfile, with default features.
 msrv = true
-semver = true   # semver job (cargo-semver-checks against the base)
+
+# In the `check` job, which also holds the public API snapshot (`api:check`):
+fmt = false         # lint:fmt
+clippy = false      # lint:clippy, which has three feature sets
+test = "none"       # test, which has three feature sets and the example's tests
+deny = false        # lint:deny, which reads the graph with every feature
+# lint:deny, where any advisory fails. vibe-check passes one that the base
+# branch has too.
+advisories = false
+# In the `semver` job, which lets a declared breaking change through.
+semver = false
+
+# Made by no job.
 powerset = false
 unused-deps = false
 
 [repo]
-commits = "conventional"  # conventional-commits.yml / commits
-# Not run by the existing CI: actionlint, zizmor, shellcheck, taplo, typos
-# and a dependency scan beyond cargo-deny's advisories.
+commits = "conventional"  # the same check as `mise run commits:check`
+# Made by no job.
 actions = []
 shell = []
 toml = "none"
 typos = false
 deps = "none"
 
-# api:check: the public API snapshot is regenerated and must match the
-# committed one.
-[[repo.freshness]]
-name = "public-api"
-command = ["mise", "run", "api:bless"]
+# `mise run test` runs the doctests with default features.
+[[repo.command]]
+name = "doctests"
+command = ["cargo", "test", "--workspace", "--doc", "--locked", "--all-features"]
+group = "cargo"

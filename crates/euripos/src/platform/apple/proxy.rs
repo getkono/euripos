@@ -8,7 +8,7 @@ use std::ffi::{CStr, c_void};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::ffi;
+use super::{ffi, with_autorelease_pool};
 use crate::Error;
 use crate::proxy::Hop;
 
@@ -44,22 +44,26 @@ static HUNG: Hung = Hung(Mutex::new(Vec::new()));
 /// answer within [`PAC_WAIT`], which is then not asked again for
 /// [`HUNG_FOR`]. Settings that cannot be read leave the request direct.
 pub(crate) fn routes(tls: bool, host: &str, port: u16) -> Result<Vec<Option<Hop>>, Error> {
-    let target = format!(
-        "{}://{}/",
-        if tls { "https" } else { "http" },
-        Hop::authority(host, port)
-    );
-    let Some(target) = Cf::url(&target) else {
-        return Ok(vec![None]);
-    };
-    // SAFETY: returns a new dictionary, owned from here on, or null.
-    let Some(settings) = Cf::new(unsafe { ffi::CFNetworkCopySystemProxySettings() }) else {
-        return Ok(vec![None]);
-    };
-    // SAFETY: both are live; returns a new array, owned from here on.
-    let proxies = Cf::new(unsafe { ffi::CFNetworkCopyProxiesForURL(target.0, settings.0) });
-    let entries = proxies.map_or_else(Vec::new, |proxies| entries(&proxies, &target));
-    crate::proxy::platform_routes(entries.iter().map(Option::as_deref))
+    // Reading the settings autoreleases objects, and what is returned holds
+    // none of the frameworks'.
+    with_autorelease_pool(|| {
+        let target = format!(
+            "{}://{}/",
+            if tls { "https" } else { "http" },
+            Hop::authority(host, port)
+        );
+        let Some(target) = Cf::url(&target) else {
+            return Ok(vec![None]);
+        };
+        // SAFETY: returns a new dictionary, owned from here on, or null.
+        let Some(settings) = Cf::new(unsafe { ffi::CFNetworkCopySystemProxySettings() }) else {
+            return Ok(vec![None]);
+        };
+        // SAFETY: both are live; returns a new array, owned from here on.
+        let proxies = Cf::new(unsafe { ffi::CFNetworkCopyProxiesForURL(target.0, settings.0) });
+        let entries = proxies.map_or_else(Vec::new, |proxies| entries(&proxies, &target));
+        crate::proxy::platform_routes(entries.iter().map(Option::as_deref))
+    })
 }
 
 /// The entries of `proxies`, a `CFNetwork`proxy list for `target`: `None`
@@ -419,7 +423,7 @@ impl Drop for Cf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::Mutex;
@@ -509,7 +513,7 @@ mod tests {
 
     // The same script, fetched from a URL as the system settings name it.
     #[test]
-    fn a_pac_script_at_a_url_is_fetched_and_run() {
+    pub(crate) fn a_pac_script_at_a_url_is_fetched_and_run() {
         let url = Cf::url(&serve(SCRIPT)).unwrap();
         assert_eq!(resolve(Pac::Url(url.0), "http://direct.example/"), [None]);
         assert_eq!(
@@ -583,7 +587,7 @@ mod tests {
     // A hosted runner's settings, whatever they are, give a route, or fail
     // as a proxy that cannot be used.
     #[test]
-    fn the_host_settings_give_a_route() {
+    pub(crate) fn the_host_settings_give_a_route() {
         match routes(true, "example.com", 443) {
             Ok(routes) => assert_ne!(routes, []),
             Err(error) => assert_eq!(error.kind(), crate::ErrorKind::Connect),

@@ -1,4 +1,7 @@
-//! HTTPS records through `DnsQueryEx`, answered by the DNS Client service
+//! Names resolved by Windows: HTTPS records, and a name's addresses in one
+//! family ([`addresses`]).
+//!
+//! HTTPS records go through `DnsQueryEx`, answered by the DNS Client service
 //! with the system's resolution policy: the NRPT, per-interface servers,
 //! Windows' DNS over HTTPS and its cache. See docs/design/https-svcb.md,
 //! "Windows", and docs/adr/0002-windows-dns.md.
@@ -9,11 +12,13 @@
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
+use std::io;
 use std::iter;
 use std::mem::offset_of;
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tokio::sync::oneshot;
 use windows::Win32::Foundation::{
@@ -25,10 +30,15 @@ use windows::Win32::NetworkManagement::Dns::{
     DNS_TYPE_SOA, DNS_UNKNOWN_DATA, DNSREC_ANSWER, DNSREC_SECTION, DnsCancelQuery, DnsFree,
     DnsFreeRecordList, DnsQueryEx,
 };
+use windows::Win32::Networking::WinSock::{
+    ADDRINFOW, AF_INET, AF_INET6, FreeAddrInfoW, GetAddrInfoW, SOCK_STREAM, SOCKADDR, SOCKADDR_IN,
+    SOCKADDR_IN6, WSADATA, WSAStartup,
+};
 use windows::core::PCWSTR;
 
 use crate::NetworkId;
 use crate::dns::{Answer, Record};
+use crate::platform::race::Family;
 
 /// The query succeeded.
 const SUCCESS: i32 = NO_ERROR.0.cast_signed();
@@ -44,7 +54,15 @@ const NAME_ERROR: i32 = DNS_ERROR_RCODE_NAME_ERROR.0.cast_signed();
 /// network; the cache's bound on that is in docs/design/https-svcb.md,
 /// "Cache".
 pub(crate) async fn query_https(_network: Option<NetworkId>, name: &str) -> Option<Answer> {
-    match start(name) {
+    answered(start(name)).await
+}
+
+/// The answer of the query [`start`] gave. Dropping the future cancels the
+/// query.
+async fn answered(
+    started: Result<(Pending, oneshot::Receiver<Option<Answer>>), Option<Answer>>,
+) -> Option<Answer> {
+    match started {
         Ok((_pending, receiver)) => receiver.await.ok().flatten(),
         Err(answer) => answer,
     }
@@ -323,11 +341,117 @@ unsafe fn soa(record: *const DNS_RECORDW) -> Option<u32> {
     }
 }
 
+/// The addresses of `name` in `family`, in the order the system prefers them,
+/// each with port 0, through `GetAddrInfoW` as the standard library asks for
+/// both. Dropping the future does not stop the lookup, which holds a thread of
+/// the runtime's blocking pool until it ends. See
+/// docs/design/happy-eyeballs.md.
+pub(crate) async fn addresses(name: Arc<str>, family: Family) -> io::Result<Vec<SocketAddr>> {
+    tokio::task::spawn_blocking(move || resolve(&name, family))
+        .await
+        .map_err(io::Error::other)?
+}
+
+fn resolve(name: &str, family: Family) -> io::Result<Vec<SocketAddr>> {
+    if name.contains('\0') {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    start_winsock()?;
+    let name: Vec<u16> = name.encode_utf16().chain(iter::once(0)).collect();
+    let hints = ADDRINFOW {
+        ai_family: i32::from(match family {
+            Family::V6 => AF_INET6.0,
+            Family::V4 => AF_INET.0,
+        }),
+        ai_socktype: SOCK_STREAM.0,
+        ..ADDRINFOW::default()
+    };
+    let mut list = ptr::null_mut();
+    // SAFETY: `name` is NUL-terminated and, with `hints`, outlives the call,
+    // which writes `list` only where it succeeds.
+    let status = unsafe {
+        GetAddrInfoW(
+            PCWSTR(name.as_ptr()),
+            PCWSTR::null(),
+            Some(&raw const hints),
+            &raw mut list,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status));
+    }
+    let list = AddressList(list);
+    let mut addresses = Vec::new();
+    let mut next = list.0;
+    // SAFETY: each entry is null or one of `list`, which is not freed yet.
+    while let Some(entry) = unsafe { next.as_ref() } {
+        // SAFETY: `ai_addr` is a socket address of the family it names.
+        addresses.extend(unsafe { address(entry.ai_addr) });
+        next = entry.ai_next;
+    }
+    Ok(addresses)
+}
+
+/// Winsock, started once for the process: nothing else may have used it yet.
+fn start_winsock() -> io::Result<()> {
+    static STARTED: OnceLock<i32> = OnceLock::new();
+    let status = *STARTED.get_or_init(|| {
+        let mut data = WSADATA::default();
+        // SAFETY: `data` outlives the call, which writes it. 2.2 is the
+        // version every supported Windows has.
+        unsafe { WSAStartup(0x0202, &raw mut data) }
+    });
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status))
+    }
+}
+
+/// The list `GetAddrInfoW` returned.
+struct AddressList(*mut ADDRINFOW);
+
+impl Drop for AddressList {
+    fn drop(&mut self) {
+        // SAFETY: the list is `GetAddrInfoW`'s and is freed once, here.
+        unsafe { FreeAddrInfoW(Some(self.0)) };
+    }
+}
+
+/// `address` with port 0; `None` where it is null or of another family.
+///
+/// # Safety
+///
+/// `address` is null or points to a socket address of the family it names.
+unsafe fn address(address: *const SOCKADDR) -> Option<SocketAddr> {
+    // SAFETY: the caller's contract; every socket address starts so.
+    match unsafe { address.as_ref()? }.sa_family {
+        AF_INET => {
+            // SAFETY: the caller's contract, by the family.
+            let v4 = unsafe { address.cast::<SOCKADDR_IN>().read_unaligned() };
+            // SAFETY: every member of the union is the same 32 bits.
+            let ip = unsafe { v4.sin_addr.S_un.S_addr }.to_ne_bytes();
+            Some(SocketAddrV4::new(ip.into(), 0).into())
+        }
+        AF_INET6 => {
+            // SAFETY: the caller's contract, by the family.
+            let v6 = unsafe { address.cast::<SOCKADDR_IN6>().read_unaligned() };
+            // SAFETY: both members of the union are the same 32 bits.
+            let scope = unsafe { v6.Anonymous.sin6_scope_id };
+            // SAFETY: both members of the union are the same 128 bits.
+            let ip = unsafe { v6.sin6_addr.u.Byte };
+            Some(SocketAddrV6::new(ip.into(), 0, 0, scope).into())
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::ffi::c_void;
     use std::mem::{ManuallyDrop, offset_of};
     use std::ptr;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, Weak};
     use std::time::Duration;
 
     use windows::Win32::Foundation::{
@@ -335,11 +459,14 @@ mod tests {
         ERROR_CANCELLED, ERROR_TIMEOUT,
     };
     use windows::Win32::NetworkManagement::Dns::{
+        DNS_ADDR, DNS_ADDR_ARRAY, DNS_QUERY_BYPASS_CACHE, DNS_QUERY_REQUEST, DNS_QUERY_RESULT,
         DNS_RECORDW, DNS_TYPE_CNAME, DNS_TYPE_HTTPS, DNS_TYPE_SOA, DNS_UNKNOWN_DATA,
-        DNSREC_ADDITIONAL, DNSREC_ANSWER, DNSREC_AUTHORITY,
+        DNSREC_ADDITIONAL, DNSREC_ANSWER, DNSREC_AUTHORITY, DnsQueryEx,
     };
 
-    use super::{NAME_ERROR, Query, SUCCESS, answer, query_https, start_with};
+    use super::{
+        NAME_ERROR, Query, SUCCESS, answer, answered, on_complete, query_https, start_with,
+    };
     use crate::dns::{Answer, Record};
 
     /// A record with room for RDATA past the end of `Data`, as `DnsQueryEx`
@@ -554,6 +681,22 @@ mod tests {
         );
     }
 
+    /// The query whose callback context `request` carries, without a
+    /// reference to it.
+    ///
+    /// # Safety
+    ///
+    /// `request` is live, as `start_with` passes it.
+    unsafe fn query_of(request: *const DNS_QUERY_REQUEST) -> Weak<Query> {
+        // SAFETY: the caller's contract: the context is the callback's
+        // reference to the query, borrowed here and not released.
+        let context = unsafe {
+            let context = (*request).pQueryContext.cast::<Query>().cast_const();
+            ManuallyDrop::new(Arc::from_raw(context))
+        };
+        Arc::downgrade(&context)
+    }
+
     // A query `DnsQueryEx` completes without the callback is answered from
     // its status and records at once, and the callback's reference to the
     // query is released: none is left once the answer is back.
@@ -565,13 +708,10 @@ mod tests {
         ] {
             let mut query = None;
             let started = start_with("example.com", |request, result, _cancel| {
-                // SAFETY: `start_with` passes a live request whose context is
-                // the callback's reference to the query, and the query's
-                // result; the reference is borrowed here, not released.
+                // SAFETY: `start_with` passes a live request and the query's
+                // result.
                 unsafe {
-                    let context = (*request).pQueryContext.cast::<Query>().cast_const();
-                    let context = ManuallyDrop::new(Arc::from_raw(context));
-                    query = Some(Arc::downgrade(&context));
+                    query = Some(query_of(request));
                     (*result).pQueryRecords = ptr::null_mut();
                 }
                 status
@@ -590,10 +730,76 @@ mod tests {
         assert_eq!(query_https(None, "exa\0mple.com").await, None);
     }
 
+    /// Bounds what the cancelled query's callback may take to run.
+    const BOUND: Duration = Duration::from_secs(30);
+
+    /// The status `DnsQueryEx` gave the callback of the query below.
+    static STATUS: Mutex<Option<i32>> = Mutex::new(None);
+
+    /// [`on_complete`], once it has noted the status in [`STATUS`].
+    unsafe extern "system" fn noted(context: *const c_void, results: *mut DNS_QUERY_RESULT) {
+        // SAFETY: `DnsQueryEx`'s contract for the callback, passed on.
+        unsafe {
+            *STATUS.lock().unwrap() = results.as_ref().map(|results| results.QueryStatus);
+            on_complete(context, results);
+        }
+    }
+
+    // The query goes to a name server on loopback that never answers, so it
+    // is in flight from the packet's arrival until it is cancelled. Were it
+    // not cancelled, it would end as a timeout.
     #[tokio::test]
-    async fn a_dropped_query_is_cancelled() {
-        let query = query_https(None, "euripos.invalid");
-        // Polled once so the query is sent, then dropped.
-        let _ = tokio::time::timeout(Duration::ZERO, query).await;
+    async fn a_lookup_dropped_in_flight_cancels_and_releases_its_query() {
+        // `DnsQueryEx` asks on port 53 only; an address of its own keeps
+        // clear of a name server the machine runs.
+        let server = tokio::net::UdpSocket::bind("127.0.0.53:53").await.unwrap();
+        // A `SOCKADDR_IN`: the family, no port, and the address.
+        let mut address = [0; 32];
+        address[0] = 2;
+        address[4] = 127;
+        address[7] = 53;
+        let mut servers = DNS_ADDR_ARRAY {
+            MaxCount: 1,
+            AddrCount: 1,
+            AddrArray: [DNS_ADDR {
+                MaxSa: address,
+                ..DNS_ADDR::default()
+            }],
+            ..DNS_ADDR_ARRAY::default()
+        };
+        let mut query = None;
+        let started = start_with("cancelled.invalid", |request, result, cancel| {
+            // SAFETY: `start_with` passes a live request, and the query's
+            // result and cancel handle; `servers` outlives the query.
+            unsafe {
+                query = Some(query_of(request));
+                let request = DNS_QUERY_REQUEST {
+                    QueryOptions: (*request).QueryOptions | u64::from(DNS_QUERY_BYPASS_CACHE.0),
+                    pDnsServerList: &raw mut servers,
+                    pQueryCompletionCallback: Some(noted),
+                    ..*request
+                };
+                DnsQueryEx(&raw const request, result, Some(cancel))
+            }
+        });
+        let query = query.expect("the query was sent");
+        let mut packet = [0; 512];
+        // The lookup is dropped as the query's packet arrives.
+        tokio::select! {
+            answer = answered(started) => panic!("the lookup ended: {answer:?}"),
+            received = server.recv_from(&mut packet) => { received.unwrap(); }
+            () = tokio::time::sleep(BOUND) => panic!("no query arrived"),
+        }
+        tokio::time::timeout(BOUND, async {
+            while query.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the callback runs and releases the query");
+        assert_eq!(
+            *STATUS.lock().unwrap(),
+            Some(ERROR_CANCELLED.0.cast_signed())
+        );
     }
 }

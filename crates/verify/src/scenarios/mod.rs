@@ -9,6 +9,8 @@ mod proxy;
 mod stale_connection;
 mod suspend_resume;
 mod tls;
+mod windows_settings;
+mod wpad;
 
 use crate::check::Check;
 
@@ -56,7 +58,8 @@ pub(crate) static CHECKS: &[Check] = &[
         "late-context",
         late_context::stays_unavailable
     ),
-    check!("https-records", "https-records", https_records::observed),
+    check!("https-records", "https-records", https_records::returned),
+    check!("https-records", "no-https-records", https_records::absent),
     check!(
         "network-change",
         "facts-follow-a-change",
@@ -73,12 +76,19 @@ pub(crate) static CHECKS: &[Check] = &[
         suspend_resume::request_after
     ),
     check!(
-        "suspend-resume",
+        "doze",
         "request-after-doze",
         suspend_resume::request_after_doze
     ),
-    // Last: a device left on the suite's proxy, which is gone once its check
-    // ends, would fail every request after it.
+    // From here on, last: a device left on the suite's proxy, which is gone
+    // once its check ends, would fail every request after it.
+    check!("wpad", "wpad", wpad::discovered),
+    check!(
+        "windows-settings",
+        "metered-setting",
+        windows_settings::metered
+    ),
+    check!("windows-settings", "proxy-setting", windows_settings::proxy),
     check!("proxy", "proxy-credentials", proxy::credentials),
     check!("proxy", "configured-proxy", proxy::configured),
     check!("proxy", "pac-script", proxy::pac_script),

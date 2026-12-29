@@ -1,4 +1,4 @@
-//! Building `examples/baseline.rs` at a git revision.
+//! Building the client programs at a git revision.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,21 +9,77 @@ use serde::{Deserialize, Serialize};
 use crate::Result;
 use crate::command::{output, run};
 
-/// The client one side runs. These follow from its revision, so two sides may
-/// differ in them.
+/// A client program netlab builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Program {
+    /// euripos, by `examples/baseline.rs`.
+    Euripos,
+    /// The unmodified hyper-util client of `crates/netlab-reference`.
+    HyperUtil,
+    /// The reqwest client of `crates/netlab-reference`.
+    Reqwest,
+}
+
+impl Program {
+    /// The clients euripos is compared with.
+    pub(crate) const REFERENCES: [Self; 2] = [Self::HyperUtil, Self::Reqwest];
+
+    /// The package it measures, which names a reference's side.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Euripos => "euripos",
+            Self::HyperUtil => "hyper-util",
+            Self::Reqwest => "reqwest",
+        }
+    }
+
+    /// The workspace package that holds it, which is also its directory's
+    /// name under `crates`.
+    fn package(self) -> &'static str {
+        match self {
+            Self::Euripos => "euripos",
+            Self::HyperUtil | Self::Reqwest => "netlab-reference",
+        }
+    }
+
+    /// Cargo's option for its target, and the target's name.
+    fn target(self) -> [&'static str; 2] {
+        match self {
+            Self::Euripos => ["--example", "baseline"],
+            Self::HyperUtil => ["--bin", "reference-hyper-util"],
+            Self::Reqwest => ["--bin", "reference-reqwest"],
+        }
+    }
+
+    /// Where Cargo puts it in a target directory.
+    fn artifact(self) -> &'static str {
+        match self {
+            Self::Euripos => "release/examples/baseline",
+            Self::HyperUtil => "release/reference-hyper-util",
+            Self::Reqwest => "release/reference-reqwest",
+        }
+    }
+}
+
+/// What a client program was built from. Two sides may differ in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Side {
+pub(crate) struct Source {
     /// The revision as it was asked for, for example `v0.1.0`.
     pub(crate) revision: String,
     pub(crate) commit: String,
     pub(crate) cargo_lock_sha256: String,
 }
 
-/// Builds the baseline program at `revision`, from a clean export of the
-/// commit with its own `Cargo.lock`, under `dir`. `root` is the top of the
-/// repository. Every revision builds with the toolchain of this checkout,
-/// whatever its `rust-toolchain.toml` says.
-pub(crate) fn build(revision: &str, root: &Path, dir: &Path) -> Result<(Side, PathBuf)> {
+/// Builds `program` at `revision`, from a clean export of the commit with its
+/// own `Cargo.lock`, under `dir`. `root` is the top of the repository. Every
+/// revision builds with the toolchain of this checkout, whatever its
+/// `rust-toolchain.toml` says.
+pub(crate) fn build(
+    program: Program,
+    revision: &str,
+    root: &Path,
+    dir: &Path,
+) -> Result<(Source, PathBuf)> {
     let commit = output(
         "git",
         &[
@@ -35,6 +91,7 @@ pub(crate) fn build(revision: &str, root: &Path, dir: &Path) -> Result<(Side, Pa
     )
     .map_err(|_| format!("`{revision}` is not a commit in this repository"))?;
     let source = export(&commit, root, dir)?;
+    check_has(program, revision, &source)?;
     let toolchain = match env::var("RUSTUP_TOOLCHAIN") {
         Ok(toolchain) => toolchain,
         Err(_) => output("rustup", &["show", "active-toolchain"])?
@@ -44,17 +101,13 @@ pub(crate) fn build(revision: &str, root: &Path, dir: &Path) -> Result<(Side, Pa
             .to_owned(),
     };
     let target = dir.join("build").join(&commit);
-    eprintln!("netlab: building {revision} ({commit})");
+    eprintln!(
+        "netlab: building {} at {revision} ({commit})",
+        program.name()
+    );
     run(Command::new("cargo")
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "-p",
-            "euripos",
-            "--example",
-            "baseline",
-        ])
+        .args(["build", "--release", "--locked", "-p", program.package()])
+        .args(program.target())
         .arg("--target-dir")
         .arg(&target)
         .env("RUSTUP_TOOLCHAIN", toolchain)
@@ -66,12 +119,26 @@ pub(crate) fn build(revision: &str, root: &Path, dir: &Path) -> Result<(Side, Pa
         "sha256sum",
         &[&source.join("Cargo.lock").display().to_string()],
     )?;
-    let side = Side {
+    let built = Source {
         revision: revision.into(),
         commit,
         cargo_lock_sha256: lock.split_whitespace().next().unwrap_or_default().into(),
     };
-    Ok((side, target.join("release/examples/baseline")))
+    Ok((built, target.join(program.artifact())))
+}
+
+/// Fails where the exported `source` of `revision` predates `program`.
+fn check_has(program: Program, revision: &str, source: &Path) -> Result<()> {
+    let package = Path::new("crates").join(program.package());
+    if source.join(&package).is_dir() {
+        return Ok(());
+    }
+    Err(format!(
+        "`{revision}` has no {} client: it has no {}",
+        program.name(),
+        package.display()
+    )
+    .into())
 }
 
 /// The whole tree of `commit`, exported once under `dir`.
@@ -106,7 +173,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use super::export;
+    use super::{Program, check_has, export};
     use crate::command::output;
 
     #[test]
@@ -119,5 +186,17 @@ mod tests {
         let whole = source.join("Cargo.lock").is_file() && source.join("crates/euripos").is_dir();
         fs::remove_dir_all(&dir).expect("remove");
         assert!(whole);
+    }
+
+    #[test]
+    fn a_revision_without_the_reference_clients_is_refused_by_name() {
+        let dir = std::env::temp_dir().join(format!("netlab-has-{}", std::process::id()));
+        fs::create_dir_all(dir.join("crates/euripos")).expect("create");
+        let euripos = check_has(Program::Euripos, "v0.1.0", &dir);
+        let reqwest = check_has(Program::Reqwest, "v0.1.0", &dir);
+        fs::remove_dir_all(&dir).expect("remove");
+        assert!(euripos.is_ok());
+        let error = reqwest.expect_err("refused").to_string();
+        assert!(error.contains("`v0.1.0` has no reqwest client"), "{error}");
     }
 }

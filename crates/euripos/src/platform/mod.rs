@@ -3,7 +3,15 @@
 //! Platform code lives in one module per platform behind `cfg(target_os)`;
 //! the rest of the crate branches on the capabilities reported here.
 
-use std::sync::Arc;
+use std::io;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+use std::task::Poll;
 
 use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::CryptoProvider;
@@ -15,26 +23,63 @@ use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified},
     pki_types::{ServerName, UnixTime},
 };
+use tokio::sync::watch;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod addresses;
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(test, fuzzing, target_os = "windows"))]
+#[cfg_attr(
+    not(target_os = "windows"),
+    allow(
+        dead_code,
+        reason = "only Windows has the lists; elsewhere they are tested"
+    )
+)]
+mod proxy_list;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+mod race;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod tcp_info;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use addresses::addresses;
 #[cfg(target_os = "android")]
 pub(crate) use android::{
     bind_to_network, network_source, platform_verifier, proxy_routes, query_https, server_verifier,
 };
+#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
+pub(crate) use apple::block_until_close_is_delivered;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub(crate) use apple::{Stream, connect, network_source, proxy_routes, query_https};
+pub(crate) use apple::{
+    Stream, connection_path, network_source, proxy_routes, query_https, round_trip_time,
+};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{network_source, proxy_routes, query_https};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) use tcp_info::round_trip_time;
+#[cfg(target_os = "windows")]
+use windows::addresses;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{network_source, proxy_routes, query_https};
+
+/// What must hold for any datagram the monitor reads, where the platform has
+/// netlink.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn check_netlink(datagram: &[u8]) {
+    #[cfg(target_os = "linux")]
+    linux::check_netlink(datagram);
+    let _ = datagram;
+}
+#[cfg(any(test, fuzzing))]
+pub(crate) use proxy_list::check as check_proxy_list;
 
 /// Query `name`'s HTTPS records through the platform's resolver
 /// ([`crate::dns`]) on `network`, where the platform can put a query to a
@@ -70,11 +115,12 @@ pub(crate) const OBSERVES_NETWORK: bool = cfg!(any(
 ));
 
 /// The most bytes to give a connection in one write, so that what the system
-/// has accepted and not yet sent stays within its send buffer.
+/// has accepted and not yet sent stays bounded.
 ///
 /// A non-blocking Winsock send takes a buffer of any size whole once its send
-/// buffer has room for some of it. Everywhere else a write takes only what
-/// fits.
+/// buffer has room for some of it. On Apple platforms the stream sets its own
+/// bound, just under 512 KiB (`SEND_WINDOW` in `apple/connection.rs`). On the
+/// others a write takes only what fits.
 pub(crate) const WRITE_LIMIT: usize = if cfg!(target_os = "windows") {
     64 << 10
 } else {
@@ -158,36 +204,283 @@ impl crate::monitor::Source for Unobservable {
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(crate) type Stream = tokio::net::TcpStream;
 
+/// The system's round-trip time of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RoundTrip {
+    pub(crate) time: std::time::Duration,
+    /// How many sent bytes the peer had acknowledged. Only an acknowledgement
+    /// of sent bytes measures a round trip, so while this stays the same
+    /// `time` is the same measurement. Always the same where the system does
+    /// not report it. Network.framework reports no acknowledgement: there it
+    /// counts the reports that show a new measurement instead.
+    pub(crate) acked: u64,
+}
+
+/// The system's round-trip time to the peer of `stream`, where the platform
+/// has one to read (docs/design/estimator.md).
+///
+/// It is pending while the system collects the time, which only Apple's does.
+/// The stream then wakes the task that waits to read it, which asks again.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+pub(crate) fn round_trip_time(_stream: &mut Stream) -> Poll<Option<RoundTrip>> {
+    Poll::Ready(None)
+}
+
+/// What the platform says of the path one connection was made on
+/// (docs/design/network-context.md, "Connections whose own path changes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PathState {
+    /// Whether the connection can send and receive now.
+    viable: bool,
+    /// How many times it stopped being viable, or a better path than its own
+    /// appeared.
+    departures: u64,
+}
+
+impl Default for PathState {
+    fn default() -> Self {
+        Self {
+            viable: true,
+            departures: 0,
+        }
+    }
+}
+
+#[cfg_attr(
+    not(any(test, target_os = "macos", target_os = "ios")),
+    expect(dead_code, reason = "only Network.framework reports a path's changes")
+)]
+impl PathState {
+    /// The connection can send and receive, or no longer can.
+    pub(crate) fn set_viable(&mut self, viable: bool) {
+        if self.viable && !viable {
+            self.departures += 1;
+        }
+        self.viable = viable;
+    }
+
+    /// A new connection would take a better path than this one's.
+    pub(crate) fn better_path(&mut self) {
+        self.departures += 1;
+    }
+}
+
+/// The path of one connection, followed as the platform reports on it.
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectionPath {
+    now: watch::Receiver<PathState>,
+    /// The departures the connection was put to use after.
+    known: u64,
+}
+
+impl ConnectionPath {
+    #[cfg_attr(
+        not(any(test, target_os = "macos", target_os = "ios")),
+        expect(dead_code, reason = "only Network.framework reports a path's changes")
+    )]
+    pub(crate) fn new(now: watch::Receiver<PathState>) -> Self {
+        Self { now, known: 0 }.in_use()
+    }
+
+    /// The path of a connection put to use now. What was reported while it
+    /// was being made does not count: a better path it did not take then, the
+    /// next connection would not take either. But one that is not viable now
+    /// is left, and stays so once it is viable again.
+    pub(crate) fn in_use(mut self) -> Self {
+        let now = *self.now.borrow();
+        // One that is not viable departed at least once, to become so.
+        self.known = now.departures - u64::from(!now.viable);
+        self
+    }
+
+    /// Whether the connection can send and receive now.
+    pub(crate) fn is_viable(&self) -> bool {
+        self.now.borrow().viable
+    }
+
+    /// Whether later requests should use another connection: this one stopped
+    /// being viable, if only for a while, or has a better path beside it.
+    pub(crate) fn is_left(&self) -> bool {
+        let now = self.now.borrow();
+        !now.viable || now.departures != self.known
+    }
+
+    /// Resolves once [`is_left`](Self::is_left) holds.
+    pub(crate) async fn left(mut self) {
+        let known = self.known;
+        self.reaches(|now| !now.viable || now.departures != known)
+            .await;
+    }
+
+    /// Resolves once the connection is viable, or once it is not.
+    pub(crate) async fn viable(mut self, viable: bool) {
+        self.reaches(|now| now.viable == viable).await;
+    }
+
+    async fn reaches(&mut self, state: impl FnMut(&PathState) -> bool) {
+        if self.now.wait_for(state).await.is_err() {
+            // The connection is gone: nothing more will be said of it.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// The path of the connection `stream` is, where the platform reports on
+/// each connection's. The others tell the pool only of the network
+/// ([`network_source`]).
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub(crate) fn connection_path(_stream: &Stream) -> Option<ConnectionPath> {
+    None
+}
+
 /// Blocks a current-thread runtime's thread, from inside it, until a close the
 /// kernel has acknowledged has also reached the connection's task.
 ///
 /// The runtime reads a socket itself once its thread is free, so there is
-/// nothing to wait for. Network.framework reports the close on a thread of
-/// its own some time after the kernel has it, and wakes the task from there:
-/// the wake waits in the runtime's global queue while its thread is blocked.
-#[cfg(test)]
-pub(crate) fn block_until_close_is_delivered() {
-    use std::time::{Duration, Instant};
+/// nothing to wait for.
+#[cfg(all(test, not(any(target_os = "macos", target_os = "ios"))))]
+pub(crate) fn block_until_close_is_delivered() {}
 
-    if !cfg!(any(target_os = "macos", target_os = "ios")) {
-        return;
+/// What a client keeps to race its connection attempts
+/// (docs/design/happy-eyeballs.md).
+#[derive(Debug, Default)]
+pub(crate) struct Racing {
+    #[cfg_attr(
+        any(target_os = "macos", target_os = "ios", not(feature = "https-records")),
+        expect(dead_code, reason = "only a race that reads HTTPS records asks it")
+    )]
+    resolver: crate::dns::Resolver,
+    /// Told when the attempts in progress are to start over.
+    restarted: watch::Sender<()>,
+}
+
+impl Racing {
+    /// Stops the attempts in progress. The requests that wait for them start
+    /// over, from the name.
+    pub(crate) fn restart(&self) {
+        self.restarted.send_replace(());
     }
-    let runtime = tokio::runtime::Handle::current().metrics();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while runtime.global_queue_depth() == 0 {
-        assert!(Instant::now() < deadline, "the close was not delivered");
-        std::thread::sleep(Duration::from_millis(1));
+}
+
+/// How one connection is raced.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(
+    any(target_os = "macos", target_os = "ios"),
+    expect(dead_code, reason = "Network.framework races on its own terms")
+)]
+pub(crate) struct Race<'a> {
+    pub(crate) racing: &'a Racing,
+    /// Whether the origin's HTTPS records say where to connect.
+    pub(crate) records: bool,
+}
+
+/// Why the system holds back one connection attempt that it may still let go
+/// on, if it does: it asks the user to allow it, or brings up what carries it.
+/// Only Network.framework says so; elsewhere no attempt is held.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Held(Arc<Mutex<Option<io::Error>>>);
+
+impl Held {
+    /// Records that the attempt is held for `reason`, or no longer.
+    #[cfg_attr(
+        not(any(test, target_os = "macos", target_os = "ios")),
+        expect(dead_code, reason = "only Network.framework holds an attempt")
+    )]
+    pub(crate) fn set(&self, reason: Option<io::Error>) {
+        *lock(&self.0) = reason;
     }
+
+    /// Whether the attempt is held now.
+    pub(crate) fn is_held(&self) -> bool {
+        lock(&self.0).is_some()
+    }
+}
+
+/// The attempts in progress to open one connection. One that is dropped, with
+/// its [`Held`], is no longer among them.
+#[derive(Debug, Default)]
+pub(crate) struct Attempts(Mutex<Vec<Weak<Mutex<Option<io::Error>>>>>);
+
+impl Attempts {
+    /// A new attempt, which is not held.
+    pub(crate) fn start(&self) -> Held {
+        let held = Held::default();
+        let mut attempts = lock(&self.0);
+        attempts.retain(|attempt| attempt.strong_count() > 0);
+        attempts.push(Arc::downgrade(&held.0));
+        held
+    }
+
+    /// Why an attempt is held, taken from it, where one is.
+    pub(crate) fn take_reason(&self) -> Option<io::Error> {
+        let attempts = lock(&self.0);
+        attempts
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find_map(|attempt| lock(&attempt).take())
+    }
+
+    /// Whether there are attempts, and every one is held.
+    pub(crate) fn all_held(&self) -> bool {
+        let attempts = lock(&self.0);
+        let mut live = attempts.iter().filter_map(Weak::upgrade).peekable();
+        live.peek().is_some() && live.all(|attempt| lock(&attempt).is_some())
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Open a TCP connection to `host` (a name or an IP address) on `port`.
 ///
 /// With sockets, the host is resolved by the system resolver and each
 /// address it returns is tried in order until one accepts, each socket bound
-/// first to the network the platform names ([`bind_to_network`]). A failure
-/// is [`ErrorKind::Connect`](crate::ErrorKind::Connect).
+/// first to the network the platform names ([`bind_to_network`]). With `race`
+/// they are tried a delay apart instead, without waiting for one to fail. A
+/// failure is [`ErrorKind::Connect`](crate::ErrorKind::Connect).
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-pub(crate) async fn connect(host: &str, port: u16) -> Result<Stream, crate::Error> {
+pub(crate) async fn connect(
+    host: &str,
+    port: u16,
+    race: Option<Race<'_>>,
+    _held: &Held,
+) -> Result<Stream, crate::Error> {
+    let Some(race) = race else {
+        return connect_in_order(host, port).await;
+    };
+    let mut restarted = race.racing.restarted.subscribe();
+    loop {
+        tokio::select! {
+            biased;
+            // The attempts are dropped, which closes their sockets.
+            Ok(()) = restarted.changed() => {}
+            connected = race::connect(host, port, race) => return connected,
+        }
+    }
+}
+
+/// Open a TCP connection to `host` on `port` through Network.framework, which
+/// resolves the name and races its addresses itself, with or without `race`.
+/// `held` is told while the system holds the connection back.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) async fn connect(
+    host: &str,
+    port: u16,
+    _race: Option<Race<'_>>,
+    held: &Held,
+) -> Result<Stream, crate::Error> {
+    apple::connect(host, port, held).await
+}
+
+/// Connect to each address of `host` in turn.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+async fn connect_in_order(host: &str, port: u16) -> Result<Stream, crate::Error> {
     use crate::{Error, ErrorKind};
 
     let addresses = tokio::net::lookup_host((host, port))
@@ -204,6 +497,25 @@ pub(crate) async fn connect(host: &str, port: u16) -> Result<Stream, crate::Erro
         Some(error) => Error::with_source(ErrorKind::Connect, error),
         None => Error::with_source(ErrorKind::Connect, "the host resolved to no address"),
     })
+}
+
+/// The addresses of `name` in `family`, each with port 0. This platform is
+/// none of the supported ones, so the resolver is asked for both families.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+async fn addresses(
+    name: Arc<str>,
+    family: race::Family,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let found = tokio::net::lookup_host((&*name, 0)).await?;
+    Ok(found
+        .filter(|address| address.is_ipv6() == (family == race::Family::V6))
+        .collect())
 }
 
 /// Connect a socket to `address`, bound to the platform's network first.

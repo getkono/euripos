@@ -1,6 +1,6 @@
 # HTTPS records
 
-HTTPS records (RFC 9460, type 65) tell a client, before it connects, which protocols an origin serves (`alpn`), on which endpoints and ports, with which address hints, and with which Encrypted Client Hello configuration (`ech`). This document covers how the client resolves them through each platform's own resolver, what it keeps of them, and what they decide today. Happy Eyeballs v3 (#15) and HTTP/3 (#18) consume them; until those land, nothing outside the tests calls the resolver (`crates/euripos/src/dns/mod.rs`).
+HTTPS records (RFC 9460, type 65) tell a client, before it connects, which protocols an origin serves (`alpn`), on which endpoints and ports, with which address hints, and with which Encrypted Client Hello configuration (`ech`). This document covers how the client resolves them through each platform's own resolver, what it keeps of them, and what they decide today. A race for a connection reads them where the `https-records` feature is on ([happy-eyeballs.md](happy-eyeballs.md), "HTTPS records"), and HTTP/3 (#18) will; apart from those, only the tests and the device verification suite ("Device check") call the resolver (`crates/euripos/src/dns/mod.rs`).
 
 ## Record resolution
 
@@ -11,7 +11,7 @@ The scope lists "what the server announces (ALPN, `Alt-Svc`, HTTPS/SVCB records)
 ### Constraints
 
 - One implementation per platform (Principle 2), the one the scope names: hickory over the system configuration on Linux, dnssd on macOS and iOS, `android_res_nquery` per network on Android, `DnsQueryEx` on Windows ([ADR 0002](../adr/0002-windows-dns.md)).
-- No public item: the records are an input to transport decisions, not a fact a caller reads.
+- No public item: the records are an input to transport decisions, not a fact a caller reads. The one entry point outside the crate is hidden ("Device check").
 - An answer is valid only on the network that gave it, for its TTL.
 - A missing, slow or failed answer must never stop a connection: without records, the client connects as it would without HTTPS records.
 - Tests have no internet dependency (CONTRIBUTING.md, "Tests").
@@ -115,7 +115,7 @@ The records' uses are protocol selection (`alpn`), alternative endpoints (target
 
 ### Choice
 
-1. `HttpsRecords::http3()`. A record with no `alpn` offers `http/1.1` alone (RFC 9460, section 7.1.1), so it counts as not offering `h3`; a draft identifier such as `h3-29` is not `h3`. `ServiceRecord::ech` keeps the `ECHConfigList` bytes as received and nothing reads them. Targets, ports and hints are kept in `ServiceRecord` for #15; no connection uses them yet.
+1. `HttpsRecords::http3()`. A record with no `alpn` offers `http/1.1` alone (RFC 9460, section 7.1.1), so it counts as not offering `h3`; a draft identifier such as `h3-29` is not `h3`. `ServiceRecord::ech` keeps the `ECHConfigList` bytes as received and nothing reads them. Targets, ports and hints say where a raced connection goes ([happy-eyeballs.md](happy-eyeballs.md), "HTTPS records").
 
 ### Rationale
 
@@ -151,7 +151,7 @@ Option 2 keeps the servers it read at startup after a network change. Option 3 i
 
 ### Validated by
 
-`platform::linux::dns::tests::records_come_back_as_their_wire_rdata`, `no_records_and_nxdomain_are_no_records` and `a_server_failure_is_no_answer`, against a loopback name server the test runs; `the_system_configuration_is_queried_without_panicking` on the Linux runner's own configuration.
+`platform::linux::dns::tests::records_come_back_as_their_wire_rdata`, `no_records_and_nxdomain_are_no_records` and `a_server_failure_is_no_answer`, against a loopback name server the test runs; `the_system_configuration_is_queried_without_panicking`, against one that only a `/etc/resolv.conf` of the test's own names, in a namespace.
 
 ## macOS and iOS
 
@@ -172,7 +172,7 @@ The scope names dnssd for HTTPS records. Issue #14 leaves open whether dnssd ret
 
 1. `platform::apple::dnssd::query_https`. A reply that adds an HTTPS record in class `IN` is kept, and one that adds any other record is not, except that a CNAME on the way to it lends its TTL as a bound; `kDNSServiceErr_NoSuchRecord` is no records (no negative TTL is reported, so it is kept for 60 seconds); any other error is no answer. The answer is taken once a reply arrives without `kDNSServiceFlagsMoreComing`. Dropping the lookup deallocates the query, after its socket is deregistered.
 
-The open question is settled for this run as **no HTTPS record means `Unknown`**: if some iOS version withholds type 65 from apps, the lookup sees no records, the origin's records are `Unknown`, and connections fall back to A/AAAA exactly as without HTTPS records. Nothing is lost against a client without HTTPS records; the feature is absent on such a version. Device verification, per iOS version, is #58.
+The open question is settled for this run as **no HTTPS record means `Unknown`**: if some iOS version withholds type 65 from apps, the lookup sees no records, the origin's records are `Unknown`, and connections fall back to A/AAAA exactly as without HTTPS records. Nothing is lost against a client without HTTPS records; the feature is absent on such a version. Whether any version does is not known: no device has been checked (#233).
 
 ### Rationale
 
@@ -180,7 +180,51 @@ Option 1 needs no dispatch queue and no thread hop, and its replies are processe
 
 ### Validated by
 
-`platform::apple::dnssd::tests` on the macOS runner and the iOS simulator: the reply bookkeeping on constructed replies, and a real query that completes, one that is refused before it starts, and one dropped mid-flight. Records from a public origin on devices are #58.
+`platform::apple::dnssd::tests` on the macOS runner and the iOS simulator: the reply bookkeeping on constructed replies, and a real query that completes, one that is refused before it starts, and one dropped mid-flight. Records from a public origin on a device are "Device check", not yet run on one (#233).
+
+## Device check
+
+### Problem
+
+Whether a system gives HTTPS records to an app shows only on a device, against a name that publishes them. The lookup is crate-private, and it reports an answer of no records and no answer alike, as `Unknown`, so neither an app nor the verification suite ([verify.md](verify.md)) could tell a system that withholds the records from a query that failed.
+
+### Constraints
+
+- No public item ("Record resolution"), and no `cfg` on one, a feature included.
+- One run on a device settles it: records with or without `h3`, no records, or no answer, and how long an answer of no records took.
+- A network without internet is not the system's failure.
+- CI has no internet dependency, and the suite has no public host built in.
+
+### Alternatives
+
+For the way in:
+1. A `#[doc(hidden)]` module of the facade.
+2. A feature, or a `cfg` the suite's build sets, that makes the lookup public.
+3. The dns and platform modules compiled into the suite by path.
+
+For the hosts:
+1. Two settings, `records_host` and `recordless_host`, each a host the operator knows.
+2. The host of the `origin` setting.
+
+### Choice
+
+Option 1 and option 1. `euripos::__verify::https_answer(network, host)` runs the client's own lookup, uncached, and returns `HttpsAnswer`: `Http3`, `WithoutHttp3`, `NoRecords` or `NoAnswer`. An alias that leads to no service is `WithoutHttp3`, since records did come. The module is documented as outside the public API.
+
+The scenario `https-records` has a check for each host. `https-records` passes on records with `h3`; no records is `withheld` and fails. `no-https-records` passes when the system answers within a second that there are none, and is skipped when the host has some. Where the system answered that there are none, or gave no answer, the suite requests `https://HOST/` without a proxy. If that fails, the check is skipped as `no internet`. Any status is an answer. The certificate tells the host from a captive portal.
+
+### Rationale
+
+`cargo public-api` leaves hidden items out of the snapshot and `cargo-semver-checks` does not hold them to semver. Option 2 changes the public API between builds, which `api:cfg` rejects. Option 3 would test a copy built outside the crate it belongs to.
+
+The operator's `origin` need not publish records, so with option 2 a run made for another scenario would fail on it. With settings of its own, the scenario is skipped wherever nobody named a host, as in every CI job.
+
+An answer over a second is a failure although a slow network can cause it, because one second is what separates an answer from dnssd's wait for a record to appear. The detail gives the time.
+
+### Validated by
+
+`dns::tests::an_answer_without_records_is_told_from_no_answer`; `scenarios::https_records::tests` in `crates/verify`, with each answer on a network that reaches the host and on one that does not. The API gates show that the snapshot is unchanged.
+
+Coverage gap: no iPhone or Mac has run the scenario, so no result per OS version is recorded here, nor one over a VPN with split DNS or with a profile's encrypted DNS. #233 has the commands.
 
 ## Android
 
@@ -241,4 +285,4 @@ Option 1 is the documented default, needs only `DNS_QUERY_REQUEST` (Windows 8), 
 
 ### Validated by
 
-`platform::windows::dns::tests` on the Windows runner: answer-section HTTPS records in the flat shape read as their RDATA beside a CNAME and an additional-section record that are not (`https_records_of_the_answer_section_come_back_as_their_rdata`), a record whose byte count runs past its data skipped (`a_flat_record_is_read_only_within_its_data`), every no-records status with and without an SOA (`no_records_and_nxdomain_are_no_records_with_the_soa_negative_ttl`), other statuses as no answer, and a real query that completes, one refused before it starts, and one dropped mid-flight. The record lists are constructed as `DnsQueryEx` lays them out. Records from a public origin are not exercised by CI (tests have no internet dependency), and split DNS under NRPT rules on a device is #51.
+`platform::windows::dns::tests` on the Windows runner: answer-section HTTPS records in the flat shape read as their RDATA beside a CNAME and an additional-section record that are not (`https_records_of_the_answer_section_come_back_as_their_rdata`), a record whose byte count runs past its data skipped (`a_flat_record_is_read_only_within_its_data`), every no-records status with and without an SOA (`no_records_and_nxdomain_are_no_records_with_the_soa_negative_ttl`), other statuses as no answer, a real query that completes, one refused before it starts, and one dropped while a silent name server on loopback holds it, whose callback gets `ERROR_CANCELLED` and releases the query (`a_lookup_dropped_in_flight_cancels_and_releases_its_query`). The record lists are constructed as `DnsQueryEx` lays them out. Records from a public origin are not exercised by CI (tests have no internet dependency), and split DNS under NRPT rules on a device is #218.
