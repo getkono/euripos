@@ -9,8 +9,8 @@
 //! ([`ClientBuilder::max_redirects`]), a cookie store
 //! ([`ClientBuilder::cookie_store`]), streaming bodies ([`Body::wrap`],
 //! [`Body::chunk`]), JSON ([`Body::from_json`], [`Body::json`]),
-//! `multipart/form-data` ([`Form`]), HTTP proxies with Basic credentials
-//! ([`Proxy`]), private root certificates and client certificates
+//! URL-encoded forms ([`Body::from_form`]), `multipart/form-data` ([`Form`]),
+//! HTTP proxies with Basic credentials ([`Proxy`]), private root certificates and client certificates
 //! ([`Certificate`], [`Identity`]), retries of idempotent requests, off by
 //! default ([`ClientBuilder::max_retries`]), racing the addresses of a server,
 //! off by default ([`ClientBuilder::happy_eyeballs`]), and response
@@ -64,6 +64,7 @@ mod redirect;
 mod retry;
 mod timeout;
 mod tls;
+mod urlencoded;
 
 pub use body::Body;
 pub use client::{Client, ClientBuilder};

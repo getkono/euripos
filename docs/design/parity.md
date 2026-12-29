@@ -69,6 +69,39 @@ Option 2 is the `cfg(feature)` on a public item that the API gates forbid and `a
 
 `json::tests` (the media type, a map with non-string keys failing as `Body`, a mismatched shape failing as `Decode`); `tests/parity/json.rs`: a JSON body arrives as `application/json` and the response is read back into a value, and a caller's own `Content-Type` is kept.
 
+## URL-encoded forms
+
+### Problem
+
+Logins and OAuth 2.0 token requests (RFC 6749 §4.1.3) are `application/x-www-form-urlencoded`. A caller who joins the pairs with `format!` gets a `&`, a `+` or a non-ASCII character in a password wrong, and has to set the media type too (#159).
+
+### Constraints
+
+- The URL Standard's `application/x-www-form-urlencoded` serializer is the format: names and values are UTF-8, a space is `+`, and every byte but ASCII letters, digits, `*`, `-`, `.` and `_` is percent-encoded. The media type has no parameters.
+- No `cfg(feature)` on a public item, so whatever encodes is in every build's dependency graph.
+- The value may hold a password, so the encoder's own errors must not quote it.
+
+### Alternatives
+
+1. `Body::from_form(&T)` for a serde value, with an encoder of our own.
+2. The same method over `serde_urlencoded`, which reqwest uses.
+3. The same method over `form_urlencoded`, with a serde serializer of our own.
+4. A constructor that takes an iterator of string pairs instead of a serde value.
+
+### Choice
+
+1. `Body::from_form<T: Serialize + ?Sized>(&T) -> Result<Body, Error>`, beside `from_json`, with no new dependency. The value is a list of pairs, or a map or a struct whose entries are the pairs; names and values are strings, numbers, booleans, characters and enum variants without data. Pairs are sent in the order the value gives them, repeated names included. A pair whose value is `None` is left out, and a form with no pairs is an empty body that still names its media type. Anything else fails as `ErrorKind::Body`, with a source that says which part did not fit. A request sent with the body carries `Content-Type: application/x-www-form-urlencoded` unless it sets its own, by the same path as JSON's: a redirect that drops the body drops the header, and one that resends the body, or a retry, sends both again.
+
+A list or a map as a value is refused rather than flattened, because servers disagree on how to write one (`a=1&a=2`, `a[]=1`, `a=1,2`); a caller who wants the first repeats the name in a list of pairs.
+
+### Rationale
+
+What a dependency would supply is one `match` over a byte: the format is fixed, and one test covers its whole ASCII range. The rest is a serde `Serializer`, most of it signatures. `serde_urlencoded` (option 2) has both, but its last release is from January 2022, and it brings `ryu` to every build and `form_urlencoded` and `percent-encoding` to those for Android, Apple and Windows, which have none of them. `form_urlencoded` (option 3) is already in the Linux graph through hickory, but not in the others, and it leaves the serializer, the larger part, to us. Option 4 needs no serializer, but a caller with a struct or a number converts it by hand, and it would take another kind of argument than `from_json` does. Like JSON's, the entry point is generic, so a program that never calls it links none of the serializer.
+
+### Validated by
+
+`urlencoded::tests`: every ASCII character; reserved characters, spaces and non-ASCII text; repeated names; maps, structs and lists; `None`; an empty form; and values that are not lists of pairs, each failing as `Body` with its reason. `tests/parity/form.rs`: a form arrives encoded with its media type, a caller's own `Content-Type` is kept, a `303` drops the body and the header, and a `307` and a retry send both again.
+
 ## Multipart forms
 
 ### Problem
