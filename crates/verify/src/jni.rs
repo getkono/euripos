@@ -1,4 +1,4 @@
-//! The JNI entry point, bound to this Kotlin declaration:
+//! The JNI entry points, bound to this Kotlin declaration:
 //!
 //! ```kotlin
 //! package org.getkono.euripos.verify
@@ -12,19 +12,25 @@
 //!             settings: String?,
 //!             announce: Consumer<String>?,
 //!         ): String?
+//!
+//!         @JvmStatic
+//!         external fun lifecycle(foreground: Boolean)
 //!     }
 //! }
 //! ```
 //!
-//! `scenario`, `settings` and `announce` are as in `include/euripos_verify.h`.
+//! `scenario`, `settings` and `announce` are as in `include/euripos_verify.h`,
+//! and `lifecycle` is its `euripos_verify_lifecycle`.
 
 use std::cell::RefCell;
 use std::sync::Once;
 
 use jni::errors::{Error, LogErrorAndDefault};
 use jni::objects::{JClass, JObject, JString};
+use jni::sys::jboolean;
 use jni::{Env, EnvUnowned, JValue, jni_sig, jni_str};
 
+use crate::lifecycle::APP;
 use crate::scenarios::late_context;
 use crate::{ALL, run_json};
 
@@ -67,6 +73,16 @@ pub(crate) extern "system" fn Java_org_getkono_euripos_verify_Verify_run<'local>
         env.new_string(report)
     })
     .resolve::<LogErrorAndDefault>()
+}
+
+/// `Verify.lifecycle`.
+#[unsafe(no_mangle)]
+pub(crate) extern "system" fn Java_org_getkono_euripos_verify_Verify_lifecycle(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    foreground: jboolean,
+) {
+    APP.moved(foreground);
 }
 
 /// Gives `ndk-context` the JVM and the application `Context`, once, as an

@@ -311,7 +311,9 @@ Refusing requests while suspended (option 2) would break background work, and ev
 
 `client::tests::tls::an_h2_connection_is_not_shared_across_a_suspend_or_a_resume` covers HTTP/2.
 
-Coverage gaps: what a real freeze does to sockets, and the calls made from an app's lifecycle callbacks, on Android (#217) and iOS (#232, once the verification app makes the calls, #271). No test covers a request that waits for another one's HTTP/2 handshake while the client is suspended or resumed: it counts as in flight, and uses that connection.
+The `request-after-lifecycle-events` check makes the calls from an iOS app's lifecycle callbacks, on a simulator in CI's `verify-apple` job ([verify.md](verify.md), "Apple app").
+
+Coverage gaps: what a real freeze does to sockets, on Android (#217) and iOS (#232), and the calls made from an Android app's lifecycle callbacks (#217). No test covers a request that waits for another one's HTTP/2 handshake while the client is suspended or resumed: it counts as in flight, and uses that connection.
 
 ## Configuration
 

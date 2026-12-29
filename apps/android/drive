@@ -298,8 +298,9 @@ ended() {
 
 # run APPLICATION SCENARIO SETTINGS NAME: runs the scenario in a new process of
 # the app and collects its report as NAME.json. On an emulator every check runs
-# but those of https-records, whose hosts nobody names, and, among the others,
-# late-context and those of another platform.
+# but those of https-records, whose hosts nobody names, the one on lifecycle
+# events, which the app does not pass on, and, among the others, late-context
+# and those of another platform.
 run() {
   local application="$1" report="$out/$4.json" line tries check alive steps seen=0 reported=""
   local files="/sdcard/Android/data/$application/files"
@@ -368,6 +369,8 @@ run() {
       */https-records | */no-https-records | all/late-context) ;;
       # Windows's alone.
       all/wpad | all/metered-setting | all/proxy-setting) ;;
+      # The app passes no lifecycle events on yet (#217).
+      */request-after-lifecycle-events) ;;
       *) echo "error: $check was skipped" >&2 && failed=1 ;;
     esac
   done < <(jq -r '.checks[]? | select(.outcome == "skipped") | .name' "$report")

@@ -10,13 +10,14 @@ mod device;
 mod ffi;
 #[cfg(target_os = "android")]
 mod jni;
+mod lifecycle;
 mod origin;
 mod report;
 mod scenarios;
 mod server;
 mod settings;
 
-pub use ffi::{euripos_verify_free, euripos_verify_run};
+pub use ffi::{euripos_verify_free, euripos_verify_lifecycle, euripos_verify_run};
 pub use origin::serve_origin;
 pub use report::{CheckReport, Outcome, Report};
 pub use settings::Settings;

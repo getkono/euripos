@@ -3,6 +3,8 @@
 #ifndef EURIPOS_VERIFY_H
 #define EURIPOS_VERIFY_H
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -23,6 +25,14 @@ extern "C" {
 char *euripos_verify_run(const char *scenario, const char *settings,
                          void (*announce)(void *context, const char *instruction),
                          void *context);
+
+/* Tells the suite that the app is in the foreground again, or, with false, in
+ * the background. An app that calls it on every such move passes the setting
+ * `lifecycle_events`, true. It returns at once, so the main thread may call it.
+ *
+ * After false, keep the app running for a moment: the connections that this
+ * closes go when the thread inside `euripos_verify_run` next runs. */
+void euripos_verify_lifecycle(bool foreground);
 
 /* Frees a report. NULL is ignored. */
 void euripos_verify_free(char *report);

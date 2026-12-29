@@ -454,6 +454,6 @@ On a physical iPhone or Mac, nothing has been run yet. #232 holds the command fo
 |---|---|---|---|
 | A request sent after a move from Wi-Fi to cellular succeeds without waiting for a timeout | A change of network in a Linux network namespace ("Connections across a network change", above) | Not run | Not run |
 | Metering and Low Data Mode are reported | The mapping, on fixtures | Not run | Not run |
-| A request succeeds after a return from the background, or from sleep | The app stopped with `SIGSTOP` for 8 s, which closes no socket | Not run | Not run |
+| A request succeeds after a return from the background, or from sleep | The app stopped with `SIGSTOP` for 8 s, which closes no socket; on a simulator, also another app in front for 8 s, with the client suspended and resumed by the app's events | Not run | Not run |
 | A Wi-Fi network's proxy and PAC script are followed | A proxy and a PAC script set on the hosted Mac's own network, which is not Wi-Fi | Not run | Not run |
 | A VPN with split DNS works | Nothing | Not run | Not run |

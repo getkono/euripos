@@ -32,6 +32,9 @@ serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 # The JNI entry point, and the application `Context` it hands on as an
 # embedding app does (docs/design/android.md, "Embedding").
 [target.'cfg(target_os = "android")'.dependencies]

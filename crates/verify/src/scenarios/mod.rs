@@ -76,6 +76,11 @@ pub(crate) static CHECKS: &[Check] = &[
         suspend_resume::request_after
     ),
     check!(
+        "suspend-resume",
+        "request-after-lifecycle-events",
+        suspend_resume::request_after_events
+    ),
+    check!(
         "doze",
         "request-after-doze",
         suspend_resume::request_after_doze
