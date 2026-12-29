@@ -208,7 +208,7 @@ fn facts(report: &Report) -> NetworkFacts {
     // 464XLAT carries IPv4 over an IPv6-only network with a NAT64 prefix. Its
     // IPv4 route is on a link of its own, which the platform does not show.
     let translated = has(flag::IPV6) && has(flag::NAT64);
-    let route = |reached, unreachable, elsewhere| {
+    let route = |reached, unreachable, elsewhere: bool| {
         if !has(flag::LINK) {
             IpAvailability::Unknown
         } else if has(reached) {
