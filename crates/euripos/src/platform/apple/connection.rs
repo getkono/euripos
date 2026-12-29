@@ -1240,7 +1240,7 @@ pub(super) mod tests {
     #[tokio::test]
     pub(crate) async fn bytes_go_both_ways_and_each_end_sees_the_other_close() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut tcp, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -1249,10 +1249,15 @@ pub(super) mod tests {
             tcp.write_all(&request).await.unwrap();
             request
         });
-        let mut stream = tokio::time::timeout(BOUND, connect("localhost", port, &Held::default()))
-            .await
-            .unwrap()
-            .unwrap();
+        let mut stream = tokio::time::timeout(
+            BOUND,
+            connect("localhost", address.port(), &Held::default()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // The address the name resolved to, not the name.
+        assert_eq!(stream.peer_addr().unwrap(), address);
         // More than the send window, so a write waits for sends to complete.
         let sent: Vec<u8> = (0..1_000_000_u32).map(|i| (i % 251) as u8).collect();
         stream.write_all(&sent).await.unwrap();
