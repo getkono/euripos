@@ -1,6 +1,7 @@
 package org.getkono.euripos.verify
 
 import android.app.Activity
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.WindowManager
@@ -25,6 +26,11 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Android saves a picture of the screen of an app that closes. On CI's
+        // emulator of API 37.2 the system server aborted while it read one back,
+        // and took every app along. A picture without the app's content is read
+        // back another way.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) setRecentsScreenshotEnabled(false)
 
         val scenario = EditText(this).apply { setText(intent.getStringExtra("scenario") ?: "all") }
         val settings = EditText(this).apply { setText(intent.getStringExtra("settings") ?: "{}") }
