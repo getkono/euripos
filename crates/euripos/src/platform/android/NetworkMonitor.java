@@ -192,7 +192,7 @@ final class NetworkMonitor extends ConnectivityManager.NetworkCallback {
                     flags |= IPV6;
                 }
                 for (RouteInfo route : routes) {
-                    if (route.getDestination().getPrefixLength() == 0 && !unicast(route)) {
+                    if (route.getDestination().getPrefixLength() == 0 && unreachable(route)) {
                         boolean ipv4 = route.getDestination().getAddress() instanceof Inet4Address;
                         flags |= ipv4 ? IPV4_UNREACHABLE : IPV6_UNREACHABLE;
                     }
@@ -240,9 +240,21 @@ final class NetworkMonitor extends ConnectivityManager.NetworkCallback {
     }
 
     /**
+     * Whether `route` refuses its traffic. One that a VPN excluded does not: it
+     * passes the traffic to the network under the VPN.
+     */
+    private static boolean unreachable(RouteInfo route) {
+        if (Build.VERSION.SDK_INT < ROUTE_TYPE_SINCE) {
+            return !unicast(route);
+        }
+        return route.getType() == RouteInfo.RTN_UNREACHABLE;
+    }
+
+    /**
      * Whether `routes` together reach every address from `start` up to `end`,
      * of the IP version whose addresses have `bits` bits. A VPN may route a
-     * whole version as two halves, or as many more prefixes.
+     * whole version as two halves, or as many more prefixes. What it excludes
+     * from such a route is not subtracted: see docs/design/android.md.
      */
     private static boolean reach(List<RouteInfo> routes, int bits, BigInteger start, BigInteger end) {
         // The end of the longest range from each address a route starts at.
