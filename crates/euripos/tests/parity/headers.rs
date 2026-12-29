@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use euripos::http::{HeaderMap, HeaderName, HeaderValue, Request, Response, header};
 use euripos::{Body, Client};
 
-use crate::server::{Received, client, respond, serve, url};
+use super::server::{Received, client, respond, serve, url};
 
 const KEY: HeaderName = HeaderName::from_static("x-api-key");
 const TAG: HeaderName = HeaderName::from_static("x-tag");
