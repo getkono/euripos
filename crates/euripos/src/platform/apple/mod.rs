@@ -164,4 +164,105 @@ mod tests {
         let line = format!("proxy settings: {mean:?} a request, mean of {TIMES}\n");
         std::io::stderr().write_all(line.as_bytes()).unwrap();
     }
+
+    /// What a call into the frameworks leaves behind on a thread with no
+    /// autorelease pool (docs/design/network-context.md, "Apple monitor").
+    #[cfg(target_os = "macos")]
+    mod pools {
+        use std::ffi::{CStr, c_char, c_void};
+        use std::io::{self, Read as _, Write as _};
+        use std::process::{Command, Stdio};
+
+        /// How the Objective-C runtime begins its report of an object
+        /// autoreleased with no pool in place.
+        const REPORT: &str = "MISSING POOLS";
+
+        #[link(name = "objc")]
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn class_createInstance(class: *mut c_void, extra: usize) -> *mut c_void;
+            fn objc_autorelease(object: *mut c_void) -> *mut c_void;
+            fn objc_autoreleasePoolPush() -> *mut c_void;
+            fn objc_autoreleasePoolPop(pool: *mut c_void);
+        }
+
+        /// What a new process of this test binary prints when it runs the
+        /// tests `args` select with the runtime reporting missing pools. The
+        /// runtime reads the variable as the process starts. One test runs
+        /// at a time, so a report follows the name of the test that caused
+        /// it.
+        fn run(args: &[&str]) -> String {
+            let (mut reader, writer) = io::pipe().unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(args)
+                .arg("--test-threads=1")
+                .env("OBJC_DEBUG_MISSING_POOLS", "YES")
+                .stdin(Stdio::null())
+                .stdout(writer.try_clone().unwrap())
+                .stderr(writer)
+                .spawn()
+                .unwrap();
+            let mut log = Vec::new();
+            reader.read_to_end(&mut log).unwrap();
+            let log = String::from_utf8_lossy(&log).into_owned();
+            assert!(child.wait().unwrap().success(), "{log}");
+            log
+        }
+
+        /// Autorelease a new object of the class `name`.
+        fn autorelease(name: &CStr) {
+            // SAFETY: `name` is a class libobjc defines, and the one
+            // reference to its new instance is given away.
+            unsafe {
+                let class = objc_getClass(name.as_ptr());
+                assert!(!class.is_null());
+                objc_autorelease(class_createInstance(class, 0));
+            }
+        }
+
+        // Shows that the check below can fail: on a test's thread the
+        // runtime reports the first object and the last, which no pool
+        // holds, and not the one in the pool.
+        #[test]
+        #[ignore = "leaks two objects; run by no_framework_call_needs_an_autorelease_pool"]
+        fn objects_autoreleased_around_a_pool() {
+            autorelease(c"NSObject");
+            // SAFETY: the pool is popped once, on the thread that pushed it.
+            unsafe {
+                let pool = objc_autoreleasePoolPush();
+                autorelease(c"NSObject");
+                objc_autoreleasePoolPop(pool);
+            }
+            autorelease(c"NSObject");
+        }
+
+        // The other tests of this module call Network.framework, `CFNetwork`
+        // and dnssd as euripos does, on threads with no pool, as tokio's
+        // are. The count is printed past the harness's capture, for a person
+        // to read.
+        #[test]
+        fn no_framework_call_needs_an_autorelease_pool() {
+            let control = run(&[
+                "--ignored",
+                "--exact",
+                "platform::apple::tests::pools::objects_autoreleased_around_a_pool",
+            ]);
+            assert_eq!(control.matches(REPORT).count(), 2, "{control}");
+
+            let log = run(&["platform::apple::", "--skip", "apple::tests::pools::"]);
+            for test in [
+                "connection::tests::bytes_go_both_ways_and_each_end_sees_the_other_close",
+                "dnssd::tests::a_query_completes",
+                "path::tests::the_host_network_is_named_and_its_flags_known",
+                "proxy::tests::a_pac_script_at_a_url_is_fetched_and_run",
+                "tests::the_time_to_ask_for_the_proxy_is_printed",
+            ] {
+                assert!(log.contains(test), "{test} did not run: {log}");
+            }
+            let reports = log.matches(REPORT).count();
+            let line = format!("missing autorelease pools: {reports} reported, 2 in the control\n");
+            io::stderr().write_all(line.as_bytes()).unwrap();
+            assert_eq!(reports, 0, "{log}");
+        }
+    }
 }
