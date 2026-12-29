@@ -19,9 +19,11 @@ import android.net.ProxyInfo;
 import android.net.RouteInfo;
 import android.net.Uri;
 import android.os.Build;
+import java.math.BigInteger;
 import java.net.Inet4Address;
-import java.net.Inet6Address;
-import java.net.InetAddress;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Follows the default network and reports it to native code on every change.
@@ -42,6 +44,9 @@ final class NetworkMonitor extends ConnectivityManager.NetworkCallback {
     static final int DATA_SAVER = 1 << 8;
     static final int BANDWIDTH_KNOWN = 1 << 9;
     static final int NOT_BANDWIDTH_CONSTRAINED = 1 << 10;
+    static final int IPV4_UNREACHABLE = 1 << 11;
+    static final int IPV6_UNREACHABLE = 1 << 12;
+    static final int NAT64 = 1 << 13;
 
     // NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED, from API 30;
     // below that no network has it.
@@ -52,6 +57,13 @@ final class NetworkMonitor extends ConnectivityManager.NetworkCallback {
     // the release does not know it.
     private static final int NOT_BANDWIDTH_CONSTRAINED_CAPABILITY = 37;
     private static final int NOT_BANDWIDTH_CONSTRAINED_SINCE = 36;
+
+    // LinkProperties.getNat64Prefix.
+    private static final int NAT64_PREFIX_SINCE = 30;
+
+    // RouteInfo.getType, and with it VpnService.Builder.excludeRoute, whose
+    // routes are of another type. Below it only a default route can be.
+    private static final int ROUTE_TYPE_SINCE = 33;
 
     private final ConnectivityManager connectivity;
     private Network network;
@@ -170,15 +182,23 @@ final class NetworkMonitor extends ConnectivityManager.NetworkCallback {
             }
             if (link != null) {
                 flags |= LINK;
-                for (RouteInfo route : link.getRoutes()) {
-                    if (route.isDefaultRoute()) {
-                        InetAddress destination = route.getDestination().getAddress();
-                        if (destination instanceof Inet4Address) {
-                            flags |= IPV4;
-                        } else if (destination instanceof Inet6Address) {
-                            flags |= IPV6;
-                        }
+                List<RouteInfo> routes = link.getRoutes();
+                if (reach(routes, 32, BigInteger.ZERO, BigInteger.ONE.shiftLeft(32))) {
+                    flags |= IPV4;
+                }
+                // 2000::/3, all of IPv6 that is given out for the internet.
+                // VPNs route it in place of ::/0.
+                if (reach(routes, 128, BigInteger.ONE.shiftLeft(125), BigInteger.ONE.shiftLeft(126))) {
+                    flags |= IPV6;
+                }
+                for (RouteInfo route : routes) {
+                    if (route.getDestination().getPrefixLength() == 0 && unreachable(route)) {
+                        boolean ipv4 = route.getDestination().getAddress() instanceof Inet4Address;
+                        flags |= ipv4 ? IPV4_UNREACHABLE : IPV6_UNREACHABLE;
                     }
+                }
+                if (Build.VERSION.SDK_INT < NAT64_PREFIX_SINCE || link.getNat64Prefix() != null) {
+                    flags |= NAT64;
                 }
             }
             if (blocked) {
@@ -209,6 +229,54 @@ final class NetworkMonitor extends ConnectivityManager.NetworkCallback {
                 break;
         }
         changed(handle, transports, flags, host, port, exclusions, pac);
+    }
+
+    /** Whether `route` carries traffic, rather than refusing it or passing it on. */
+    private static boolean unicast(RouteInfo route) {
+        if (route.getDestination().getPrefixLength() == 0) {
+            return route.isDefaultRoute();
+        }
+        return Build.VERSION.SDK_INT < ROUTE_TYPE_SINCE || route.getType() == RouteInfo.RTN_UNICAST;
+    }
+
+    /**
+     * Whether `route` refuses its traffic. One that a VPN excluded does not: it
+     * passes the traffic to the network under the VPN.
+     */
+    private static boolean unreachable(RouteInfo route) {
+        if (Build.VERSION.SDK_INT < ROUTE_TYPE_SINCE) {
+            return !unicast(route);
+        }
+        return route.getType() == RouteInfo.RTN_UNREACHABLE;
+    }
+
+    /**
+     * Whether `routes` together reach every address from `start` up to `end`,
+     * of the IP version whose addresses have `bits` bits. A VPN may route a
+     * whole version as two halves, or as many more prefixes. What it excludes
+     * from such a route is not subtracted: see docs/design/android.md.
+     */
+    private static boolean reach(List<RouteInfo> routes, int bits, BigInteger start, BigInteger end) {
+        // The end of the longest range from each address a route starts at.
+        TreeMap<BigInteger, BigInteger> ranges = new TreeMap<>();
+        for (RouteInfo route : routes) {
+            byte[] address = route.getDestination().getRawAddress();
+            if (address.length * 8 == bits && unicast(route)) {
+                BigInteger from = new BigInteger(1, address);
+                int length = route.getDestination().getPrefixLength();
+                BigInteger to = from.add(BigInteger.ONE.shiftLeft(bits - length));
+                BigInteger known = ranges.get(from);
+                ranges.put(from, known == null ? to : known.max(to));
+            }
+        }
+        BigInteger reached = start;
+        for (Map.Entry<BigInteger, BigInteger> range : ranges.entrySet()) {
+            if (range.getKey().compareTo(reached) > 0) {
+                break;
+            }
+            reached = reached.max(range.getValue());
+        }
+        return reached.compareTo(end) >= 0;
     }
 
     /** Implemented in android.rs and registered before `start`. */

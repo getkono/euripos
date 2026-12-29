@@ -29,7 +29,7 @@ Option 2. No claim in the docs, the README or a release note rests on an answer 
 | How background work, in this app or others, affects radio state, and so latency and energy | The app is in the foreground and nothing else is made to run | None |
 | The energy cost of keepalive, reconnecting and the monitor | The report holds outcomes and durations, not energy | #104 for the policy, #10 for the measurement |
 | Vendor power management that departs from stock Android | It differs per vendor and release; the emulator runs stock Android, and one phone stands for one vendor | #55 checks Doze and App Standby on one phone |
-| Carrier behaviour: 464XLAT, NAT timeouts, proxies in the path | It belongs to the carrier, and no check identifies it | #136 for the facts reported behind 464XLAT |
+| Carrier behaviour: 464XLAT, NAT timeouts, proxies in the path | It belongs to the carrier, and no check identifies it | #273 for the facts reported behind 464XLAT |
 | Satellite and ultra-constrained networks | No scenario or device reaches one | #232 for Apple, which reports `UltraConstrained` but has been tested on a fixture only; #257 for Android, likewise |
 | Multipath TCP | It is off ([ADR 0003](../adr/0003-apple-network-framework.md)), and nobody is evaluating it | None |
 | `Cellular` on Windows and Linux without a built-in modem | A USB-tethered phone probably appears as Ethernet; this has not been checked | #205 and #218, which need a modem |
