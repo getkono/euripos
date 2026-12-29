@@ -207,6 +207,14 @@ fi
 
 ask() { echo "ACTION: $1. Waiting..." >&2; }
 
+# Takes the PAC script out, and the device ownership that set it: the system does
+# not let a device owner be stopped.
+end_pac() {
+  device am broadcast -n "$app/.SetPacScript"
+  device dpm remove-active-admin "$app/.Owner"
+  pac=""
+}
+
 act() {
   local instruction="$1" address
   case "$instruction" in
@@ -268,10 +276,7 @@ act() {
       ;;
     "Take the suite's proxy "*)
       if [ -n "$pac" ]; then
-        device am broadcast -n "$app/.SetPacScript"
-        # The system does not let a device owner be stopped.
-        device dpm remove-active-admin "$app/.Owner"
-        pac=""
+        end_pac
       else
         device settings put global http_proxy :0
       fi
