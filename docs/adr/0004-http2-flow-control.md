@@ -33,8 +33,10 @@ Option 1 now, behind `ClientBuilder::adaptive_http2(bool)`, `false` by default. 
 |---|---|---|---|
 | Stream window | Twice round-trip time × throughput, at most 16 MiB | Both estimates exist, and it is over 2 MiB | hyper's 2 MiB |
 | Connection window | The stream window plus 3 MiB | With the stream window | hyper's 5 MiB |
-| PING | After 10 s in which a connection with a request in flight received nothing | The round-trip time is known, and `cost_class()` is `Unmetered` | None |
+| PING | Once a connection with a request in flight has received nothing for 10 s, the time it was idle before the request included | The round-trip time is known, and `cost_class()` is `Unmetered` | None |
 | Time for the answer | 5 s and ten round trips, at most 15 s | With the PING | |
+
+The 10 s are hyper's to count, and it counts from the last part of a response, or answer to a PING, that the connection received, not from the request. The pool keeps an idle connection for 90 s ([baseline.md](../baseline.md), "Idle connections"), so a request on one that was idle for 10 s or more sends its PING at once. Where the path is dead, that request fails after the answer's time alone, 5 to 15 s; one sent just after the connection received something fails after 15 to 25 s.
 
 A connection whose PING is not answered closes. Its requests fail as `ErrorKind::Protocol`, like those of any connection that breaks, so the retry policy ([retry.md](../design/retry.md)) may send them again.
 
@@ -57,15 +59,15 @@ Option 2 starts each connection at 64 KiB, below hyper's fixed window, and grows
 
 Option 4 could resize a connection today. It would replace what hyper does around h2: sending request bodies within flow control, giving back a request the server did not process, turning a stream into a body, and closing in order. Response bodies are hyper's `Incoming`, which nothing outside hyper can build from an h2 stream, so the client's body would change too. That is a second HTTP/2 client beside the one the scope names, for one call hyper does not pass on. Option 3 is that call. Nobody had asked hyper for it when this was written. If hyper declines, that is a new fact and this decision is reopened.
 
-The keepalive finds a connection that died without a word, which today holds a request until the read-stall or the total timeout, 30 s each. 10 s and at most 15 s stay below that. The answer's time grows with the round trip, so a satellite link is not taken for a dead one. An idle connection is not asked: that would be a periodic wakeup, and a keepalive for metered networks is #104's question. The interval does not follow the path, because nothing the client observes says how long a NAT keeps a mapping.
+The keepalive finds a connection that died without a word, which today holds a request until the read-stall or the total timeout, 30 s each. 10 s and at most 15 s stay below that, and a connection that was idle for long, the likeliest to be dead, is asked as soon as a request uses it. The answer's time grows with the round trip, so a satellite link is not taken for a dead one. A connection with no request in flight is not asked: that would be a periodic wakeup, and a keepalive for metered networks is #104's question. The interval does not follow the path, because nothing the client observes says how long a NAT keeps a mapping.
 
 ### Validated by
 
 `pool::tests`:
 
-- the sizes: `a_window_holds_twice_what_is_under_way_and_never_less_than_hypers`, `only_a_network_known_to_cost_nothing_has_its_connections_asked`;
+- the sizes: `a_window_holds_twice_what_is_under_way_and_never_less_than_hypers`, `only_a_network_known_to_cost_nothing_has_its_connections_asked`, and hyper's own settings where the network is over or unknown: `a_network_that_is_over_or_unknown_sizes_nothing`;
 - what a server receives: `a_server_is_told_the_windows_of_its_connection`, which also fails if hyper's defaults change;
-- the keepalive, on a paused clock: `a_connection_that_gives_no_sign_of_life_is_closed`, `a_slow_answer_on_a_live_connection_is_waited_for`.
+- the keepalive, on a paused clock: `a_connection_that_gives_no_sign_of_life_is_closed`, `the_time_a_connection_was_idle_counts_as_silence`, `a_slow_answer_on_a_live_connection_is_waited_for`.
 
 `crates/euripos/tests/adaptive_http2.rs` opens a connection through the public API with the setting on and off. It ends early on a host with no network.
 

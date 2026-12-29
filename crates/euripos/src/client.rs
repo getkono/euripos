@@ -842,7 +842,9 @@ impl ClientBuilder {
     ///   with a request in progress that has received nothing for 10 seconds is
     ///   asked for a sign of life. It is closed when none comes within 5
     ///   seconds and ten round trips, at most 15 seconds, and the requests on
-    ///   it fail. An idle connection is not asked.
+    ///   it fail. A connection with no request in progress is not asked, but
+    ///   the time it was idle counts towards the 10 seconds: a request on one
+    ///   that was idle for longer has it asked at once.
     ///
     /// A connection keeps what it was opened with. The first one on a network
     /// the client knows nothing of is therefore set up as by default, unless

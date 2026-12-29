@@ -69,7 +69,9 @@ use crate::platform::{Attempts, ConnectionPath, Held, Race, Racing};
 use crate::proxy::{Hop, Setting};
 use crate::timeout::{POOL_IDLE, Progress, Stall, Timeouts, deadline, until};
 use crate::tls::{Trust, negotiated_h2};
-use crate::{Body, CostClass, Error, ErrorKind, NetworkQuality, TimeoutKind, platform, proxy};
+use crate::{
+    Body, CostClass, Error, ErrorKind, NetworkFacts, NetworkQuality, TimeoutKind, platform, proxy,
+};
 
 type BoxError = Box<dyn StdError + Send + Sync>;
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -1609,7 +1611,9 @@ impl Service<Dst> for Connector {
             };
             estimator::protocol_chosen(true, h2);
             let sizing = match &dst.stay {
-                Some(stay) if h2 && adaptive_http2 => Sizing::on(&estimator, stay),
+                Some(stay) if h2 && adaptive_http2 => {
+                    Sizing::on(estimator::current_facts(), &estimator, stay)
+                }
                 _ => Sizing::default(),
             };
             Ok(Connection {
@@ -1703,10 +1707,11 @@ const MAX_STREAM_WINDOW: u32 = 16 << 20;
 /// hyper's defaults, so that a response nobody reads leaves room for others.
 const CONNECTION_MARGIN: u32 = 3 << 20;
 
-/// How long an HTTP/2 connection with a request in flight receives nothing
-/// before it is asked whether it is alive. This and the two below are not
-/// measured (#277). Together they stay under the read-stall timeout's
-/// default, which would find a dead connection anyway.
+/// How long an HTTP/2 connection with a request in flight has received
+/// nothing when it is asked whether it is alive. hyper counts the time it was
+/// idle before the request, so one idle for longer is asked at once. This and
+/// the two below are not measured (#277). Together they stay under the
+/// read-stall timeout's default, which would find a dead connection anyway.
 const PING_AFTER: Duration = Duration::from_secs(10);
 
 /// The least time the answer may take, and the most.
@@ -1727,11 +1732,11 @@ struct Sizing {
 
 impl Sizing {
     /// The sizing for a connection made during `stay`, from what `estimator`
-    /// knows about the network the process is on.
-    fn on(estimator: &Estimator, stay: &Stay) -> Self {
-        // In this order, as in `Estimator::record`: the facts are of the
-        // stay's network only if it is not over after they were read.
-        let Some(facts) = estimator::current_facts().filter(|_| !stay.is_over()) else {
+    /// knows about the network `facts`, the current ones, are of.
+    fn on(facts: Option<NetworkFacts>, estimator: &Estimator, stay: &Stay) -> Self {
+        // The facts were read before this, as in `Estimator::record`: they
+        // are of the stay's network only if it is not over now.
+        let Some(facts) = facts.filter(|_| !stay.is_over()) else {
             return Self::default();
         };
         facts.network().map_or_else(Self::default, |network| {
@@ -2545,12 +2550,13 @@ mod tests {
         Unused, Wait, absolute_form, connect_to_first, fails_over, http1, http2, literal, open_by,
         origin_form, pinned_port, platform, shared, unless_held, unsent,
     };
+    use crate::estimator::Estimator;
     use crate::monitor::Reading;
     use crate::platform::{ConnectionPath, PathState};
     use crate::timeout::Timeouts;
     use crate::tls::{Roots, Settings, Trust};
     use crate::{Body, Error, ErrorKind, TimeoutKind};
-    use crate::{CostClass, NetworkFacts, NetworkQuality};
+    use crate::{CostClass, Metering, NetworkFacts, NetworkId, NetworkQuality};
     use http::{HeaderValue, Request, Uri, header};
     use std::future::{Ready, ready};
     use std::io::IoSlice;
@@ -4474,6 +4480,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_network_that_is_over_or_unknown_sizes_nothing() {
+        let id = NetworkId::from_key(&"192.0.2.1");
+        let facts = NetworkFacts {
+            network: Some(id),
+            metering: Metering::Unmetered,
+            ..NetworkFacts::UNKNOWN
+        };
+        let estimator = Estimator::on(move || Some(id));
+        estimator.seed(id, &quality(300, 7_000_000));
+        let (number, network) = network();
+        let stay = network().expect("a stay");
+        let on = |facts| Sizing::on(facts, &estimator, &stay);
+
+        let sized = Sizing {
+            stream_window: Some(4_200_000),
+            pong_timeout: Some(Duration::from_secs(8)),
+        };
+        assert_eq!(on(Some(facts.clone())), sized);
+        assert_eq!(on(None), Sizing::default());
+        assert_eq!(on(Some(NetworkFacts::UNKNOWN)), Sizing::default());
+        // The device moved after the facts were read, or before.
+        number.send(1).expect("the stay watches");
+        assert_eq!(on(Some(facts)), Sizing::default());
+    }
+
     /// What a server is told when a connection opens: the stream window and
     /// the connection's.
     async fn windows(sizing: Sizing) -> (u32, u32) {
@@ -4527,10 +4559,14 @@ mod tests {
         assert_eq!(windows(sizing).await, (8 * MIB, 11 * MIB));
     }
 
-    /// Sends a request to `server` that it does not answer, on a connection
+    /// Sends a request to a server that does not answer it, on a connection
     /// asked for a sign of life within 5 seconds, and returns how it ended
-    /// and when, if it did within a minute.
-    async fn unanswered(client: tokio::io::DuplexStream) -> Option<(BoxError, Duration)> {
+    /// and when, if it did within a minute. With `idle`, the server answers
+    /// one request first, and the connection is idle for that long after it.
+    async fn unanswered(
+        client: tokio::io::DuplexStream,
+        idle: Option<Duration>,
+    ) -> Option<(BoxError, Duration)> {
         let sizing = Sizing {
             stream_window: None,
             pong_timeout: Some(Duration::from_secs(5)),
@@ -4541,11 +4577,17 @@ mod tests {
             .await
             .expect("handshake");
         tokio::spawn(driver);
-        let request = Request::get("https://example.com/")
-            .body(Body::empty())
-            .expect("request");
+        let request = || {
+            Request::get("https://example.com/")
+                .body(Body::empty())
+                .expect("request")
+        };
+        if let Some(idle) = idle {
+            drop(sender.send_request(request()).await.expect("an answer"));
+            tokio::time::sleep(idle).await;
+        }
         let start = tokio::time::Instant::now();
-        let sent = tokio::time::timeout(Duration::from_mins(1), sender.send_request(request));
+        let sent = tokio::time::timeout(Duration::from_mins(1), sender.send_request(request()));
         let error = sent.await.ok()?.expect_err("no answer comes");
         assert!(sender.is_closed());
         Some((error.into(), start.elapsed()))
@@ -4554,7 +4596,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_connection_that_gives_no_sign_of_life_is_closed() {
         let (client, _server) = tokio::io::duplex(64 * 1024);
-        let (error, after) = unanswered(client).await.expect("the request ends");
+        let (error, after) = unanswered(client, None).await.expect("the request ends");
         let expected = PING_AFTER + Duration::from_secs(5);
         assert!(
             (expected..expected + Duration::from_secs(1)).contains(&after),
@@ -4563,6 +4605,32 @@ mod tests {
         // A retry policy may send the request again.
         let error = Error::with_source(ErrorKind::Protocol, error);
         assert!(super::broke(&error), "{error:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_time_a_connection_was_idle_counts_as_silence() {
+        for (idle, expected) in [(4, 11), (60, 5)] {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(|_: Request<hyper::body::Incoming>| {
+                    ready(Ok::<_, Error>(http::Response::new(Body::empty())))
+                });
+                let serving = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(server), service);
+                tokio::pin!(serving);
+                // It answers the first request, then says nothing more but
+                // leaves the connection open.
+                let _ = tokio::time::timeout(Duration::from_secs(1), &mut serving).await;
+                std::future::pending::<()>().await;
+            });
+            let ended = unanswered(client, Some(Duration::from_secs(idle))).await;
+            let (_, after) = ended.expect("the request ends");
+            let expected = Duration::from_secs(expected);
+            assert!(
+                (expected..expected + Duration::from_secs(1)).contains(&after),
+                "{after:?} after {idle} s idle"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -4576,7 +4644,7 @@ mod tests {
                 .serve_connection(TokioIo::new(server), service)
                 .await;
         });
-        assert!(unanswered(client).await.is_none());
+        assert!(unanswered(client, None).await.is_none());
     }
 
     /// RFC 9113 §8.3.1: `:authority` never holds user information.
