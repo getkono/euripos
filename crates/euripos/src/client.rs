@@ -10,6 +10,7 @@ use http::{HeaderMap, HeaderValue, Request, Response, header};
 use hyper::body::Incoming;
 use tokio::time::Instant;
 
+use crate::body::Failure;
 use crate::cookies::Jar;
 use crate::decompress;
 use crate::marker::NotUnwindSafe;
@@ -280,10 +281,13 @@ impl Client {
         dst: &Dst,
         mut request: Request<Body>,
     ) -> Result<(Response<Incoming>, Lease), Error> {
+        let failure = Failure::default();
+        request = request.map(|body| body.reporting(&failure));
         loop {
             let stay = self.pool.stay();
             let routes = dst.clone().routes(&self.proxy, &self.pins, stay).await?;
-            match self.pool.send(routes, request).await? {
+            let sent = self.pool.send(routes, request).await;
+            match sent.map_err(|error| failure.take().unwrap_or(error))? {
                 Sent::Answered(response, lease) => return Ok((response, lease)),
                 Sent::Moved(unsent) => request = unsent,
             }
@@ -988,6 +992,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::mpsc;
         use std::time::Duration;
+        use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
         use tokio::net::TcpListener;
         use tokio::sync::Notify;
         use tokio_rustls::TlsAcceptor;
@@ -1419,6 +1424,9 @@ mod tests {
         /// What an HTTP/2 server does with a request it is sent.
         enum Reply {
             Refuse,
+            /// Resets the stream with an error that does not say whether the
+            /// request was processed.
+            Reset,
             /// Closes the connection, saying nothing over HTTP/2.
             Break,
             Answer,
@@ -1443,6 +1451,7 @@ mod tests {
                         seen.fetch_add(1, Ordering::SeqCst);
                         match replies.next().unwrap_or(Reply::Answer) {
                             Reply::Refuse => respond.send_reset(h2::Reason::REFUSED_STREAM),
+                            Reply::Reset => respond.send_reset(h2::Reason::INTERNAL_ERROR),
                             Reply::Break => break,
                             Reply::Answer => {
                                 respond
@@ -1479,6 +1488,226 @@ mod tests {
                 .expect("the second attempt is answered");
             assert_eq!(text(response.into_body()).await, "hello");
             assert_eq!(requests.load(Ordering::SeqCst), 2);
+        }
+
+        /// A server that resets a stream for another reason may have processed
+        /// the request, so it is not sent again.
+        #[tokio::test]
+        async fn an_h2_request_reset_before_its_head_fails_and_is_not_sent_again() {
+            let (server, requests) = refusing(vec![Reply::Reset]).await;
+            let client = client(&server);
+            let error = client
+                .send(post(&server, Body::from("body")))
+                .await
+                .expect_err("the stream was reset");
+            assert_eq!(error.kind(), ErrorKind::Protocol);
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            // The reset ends the stream alone, not its connection.
+            assert_eq!(get(&client, &server).await.1, "hello");
+            assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+        }
+
+        /// A TLS server that speaks HTTP/2 and answers `/hang` with nothing,
+        /// `/stall` with a head and no more, `/trickle` with a head and then a
+        /// byte every few milliseconds without end, `/reset` with a head and
+        /// `he` and then, once told to, a reset, and any other path with
+        /// `hello`.
+        async fn misbehaving() -> (Server, Arc<Notify>) {
+            let (acceptor, certificate) = acceptor(&[b"h2"]);
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let address = listener.local_addr().expect("address");
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let counter = accepted.clone();
+            let reset = Arc::new(Notify::new());
+            let resets = reset.clone();
+            tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let tls = acceptor.accept(tcp).await.expect("a TLS client");
+                    let mut connection = h2::server::handshake(tls).await.expect("HTTP/2");
+                    let resets = resets.clone();
+                    tokio::spawn(async move {
+                        while let Some(Ok((request, respond))) = connection.accept().await {
+                            let path = request.uri().path().to_owned();
+                            tokio::spawn(misbehave(path, respond, resets.clone()));
+                        }
+                    });
+                }
+            });
+            let server = Server {
+                address,
+                certificate,
+                accepted,
+            };
+            (server, reset)
+        }
+
+        async fn misbehave(
+            path: String,
+            mut respond: h2::server::SendResponse<bytes::Bytes>,
+            reset: Arc<Notify>,
+        ) {
+            if path == "/hang" {
+                std::future::pending::<()>().await;
+            }
+            let mut body = respond
+                .send_response(Response::new(()), false)
+                .expect("a head");
+            match path.as_str() {
+                "/stall" => std::future::pending().await,
+                // Until the client resets the stream.
+                "/trickle" => {
+                    while body.send_data("x".into(), false).is_ok() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                "/reset" => {
+                    body.send_data("he".into(), false).expect("data");
+                    // Until the client has the data: a reset drops what is
+                    // not sent yet.
+                    reset.notified().await;
+                    body.send_reset(h2::Reason::INTERNAL_ERROR);
+                }
+                _ => body.send_data("hello".into(), true).expect("data"),
+            }
+        }
+
+        /// What a request for `path` failed with, before or after its head.
+        async fn failure(client: &Client, server: &Server, path: &str) -> ErrorKind {
+            let uri = format!("https://localhost:{}{path}", server.address.port());
+            let request = Request::get(uri).body(()).expect("request");
+            let read = async { client.send(request).await?.into_body().bytes().await };
+            let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+            let read = read.expect("a timeout of the client's ends it");
+            read.expect_err("it has no end").kind()
+        }
+
+        /// The total timeout bounds the wait for the head and a body that
+        /// never stalls, as over HTTP/1.1 (`tests/timeouts.rs`).
+        #[tokio::test]
+        async fn the_total_timeout_bounds_an_h2_request() {
+            let (server, _reset) = misbehaving().await;
+            let builder = Client::builder()
+                .no_proxy()
+                .total_timeout(Duration::from_millis(500));
+            let client = builder.build_with(trust(webpki(&server)));
+            for path in ["/hang", "/trickle"] {
+                assert_eq!(
+                    failure(&client, &server, path).await,
+                    ErrorKind::Timeout(crate::TimeoutKind::Total),
+                    "{path}"
+                );
+            }
+        }
+
+        /// The wait for the next piece of a body is bounded too; that for the
+        /// head is in `an_h2_connection_a_request_stalled_on_is_not_reused`.
+        #[tokio::test]
+        async fn the_read_stall_timeout_bounds_an_h2_body() {
+            let (server, _reset) = misbehaving().await;
+            let stall = Duration::from_millis(500);
+            let builder = Client::builder().no_proxy().read_stall_timeout(stall);
+            let client = client_with(&server, builder);
+            assert_eq!(
+                failure(&client, &server, "/stall").await,
+                ErrorKind::Timeout(crate::TimeoutKind::ReadStall)
+            );
+        }
+
+        /// A reset ends the body it cut short with an error, rather than as
+        /// if it were whole, and leaves the other streams alone.
+        #[tokio::test]
+        async fn an_h2_stream_reset_in_its_body_fails_it_and_no_other() {
+            let (server, reset) = misbehaving().await;
+            let client = client(&server);
+            let send = async |path: &str| {
+                let uri = format!("https://localhost:{}{path}", server.address.port());
+                let request = Request::get(uri).body(()).expect("request");
+                client.send(request).await.expect("a head").into_body()
+            };
+            let other = send("/").await;
+            let mut body = send("/reset").await;
+            assert_eq!(body.chunk().await.expect("data").expect("data"), "he");
+            reset.notify_one();
+            let error = body.chunk().await.expect_err("the stream was reset");
+            assert_eq!(error.kind(), ErrorKind::Protocol);
+            assert_eq!(body.chunk().await.expect("it has ended"), None);
+            assert_eq!(text(other).await, "hello");
+            assert_eq!(get(&client, &server).await.1, "hello");
+            assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+        }
+
+        /// Reads a request's head from `stream` and answers it.
+        async fn answer(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.expect("a request"));
+            }
+            let response = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello";
+            stream.write_all(response).await.expect("answer");
+            stream.flush().await.expect("answer");
+        }
+
+        /// A connection handed out from the cache that closes before the
+        /// request takes it is replaced, and nothing was sent on it.
+        ///
+        /// The cache looks at what it holds as a request arrives, so the one
+        /// here arrives while the first connection is in use, and waits for
+        /// that or for one of its own, whose handshake never ends. It is given
+        /// the first as that comes back, and is not polled again until the
+        /// client has closed it in answer to the server.
+        #[tokio::test]
+        async fn a_connection_that_closes_between_the_cache_and_its_request_is_replaced() {
+            let (acceptor, certificate) = acceptor(&[b"http/1.1"]);
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let address = listener.local_addr().expect("address");
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let counter = accepted.clone();
+            let waiting = Arc::new(Notify::new());
+            let close = Arc::new(Notify::new());
+            let closed = Arc::new(Notify::new());
+            let (is_waiting, closing, is_closed) = (waiting.clone(), close.clone(), closed.clone());
+            tokio::spawn(async move {
+                let accept = async || {
+                    let (tcp, _) = listener.accept().await.expect("a connection");
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tcp
+                };
+                let mut first = acceptor.accept(accept().await).await.expect("TLS");
+                answer(&mut first).await;
+                let _never_answered = accept().await;
+                is_waiting.notify_one();
+                closing.notified().await;
+                first.shutdown().await.expect("close");
+                // Ends once the client has closed its side.
+                let _ = first.read_to_end(&mut Vec::new()).await;
+                is_closed.notify_one();
+                let mut third = acceptor.accept(accept().await).await.expect("TLS");
+                answer(&mut third).await;
+                std::future::pending::<()>().await;
+            });
+            let server = Server {
+                address,
+                certificate,
+                accepted,
+            };
+            let client = client(&server);
+            let first = client
+                .send(post(&server, Body::empty()))
+                .await
+                .expect("a response");
+            let mut second = std::pin::pin!(client.send(post(&server, Body::empty())));
+            tokio::select! {
+                biased;
+                _ = &mut second => panic!("it has no connection yet"),
+                () = waiting.notified() => {}
+            }
+            assert_eq!(text(first.into_body()).await, "hello");
+            close.notify_one();
+            closed.notified().await;
+            let response = second.await.expect("it moved to another connection");
+            assert_eq!(text(response.into_body()).await, "hello");
+            assert_eq!(server.accepted.load(Ordering::SeqCst), 3);
         }
 
         /// A connection that ends without a `GOAWAY` does not say whether the

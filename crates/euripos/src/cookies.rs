@@ -494,8 +494,8 @@ pub(crate) fn check(input: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Jar, PER_DOMAIN, check, days_in_month, default_path, domain_matches, parse, parse_date,
-        path_matches,
+        Jar, MAX_SIZE, PER_DOMAIN, TOTAL, check, days_in_month, default_path, domain_matches,
+        parse, parse_date, path_matches,
     };
     use crate::property::{bytes, config};
     use http::{HeaderValue, Uri};
@@ -787,5 +787,45 @@ mod tests {
         let sent = header(&jar, "http://a.test/", now).expect("cookies");
         assert!(!sent.split("; ").any(|pair| pair == "c0=v"));
         assert_eq!(sent.split("; ").count(), PER_DOMAIN);
+    }
+
+    #[test]
+    fn the_store_keeps_only_its_newest_cookies() {
+        let jar = Jar::default();
+        let now = at(0);
+        let domains = TOTAL / PER_DOMAIN;
+        let site = |domain: usize| format!("http://d{domain}.test/");
+        let count =
+            |domain| header(&jar, &site(domain), now).map_or(0, |sent| sent.split("; ").count());
+        for domain in 0..domains {
+            for n in 0..PER_DOMAIN {
+                store(&jar, &site(domain), &format!("c{n}=v"), now);
+            }
+        }
+        assert_eq!((0..domains).map(count).sum::<usize>(), TOTAL);
+        // One more domain, within its own limit, takes the place of the
+        // oldest two cookies of the first.
+        store(&jar, &site(domains), "c0=v", now);
+        store(&jar, &site(domains), "c1=v", now);
+        assert_eq!(count(domains), 2);
+        assert_eq!((0..=domains).map(count).sum::<usize>(), TOTAL);
+        let first = header(&jar, &site(0), now).expect("cookies");
+        assert!(first.starts_with("c2=v; "), "{first}");
+    }
+
+    #[test]
+    fn a_name_and_value_over_the_size_limit_are_refused() {
+        let jar = Jar::default();
+        let now = at(0);
+        let value = "v".repeat(MAX_SIZE - "name".len());
+        // The attributes do not count.
+        let largest = format!("name={value}");
+        store(&jar, "http://a.test/", &format!("{largest}; Path=/"), now);
+        assert_eq!(header(&jar, "http://a.test/", now), Some(largest.clone()));
+        store(&jar, "http://b.test/", &format!("{largest}v"), now);
+        assert_eq!(header(&jar, "http://b.test/", now), None);
+        // Nor does it replace one of its name.
+        store(&jar, "http://a.test/", &format!("{largest}v"), now);
+        assert_eq!(header(&jar, "http://a.test/", now), Some(largest));
     }
 }

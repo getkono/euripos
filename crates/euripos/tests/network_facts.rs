@@ -13,13 +13,21 @@ fn a_network_is_named_exactly_when_a_route_to_the_internet_is_not_ruled_out() {
     let unrouted =
         facts.ipv4() == IpAvailability::Unavailable && facts.ipv6() == IpAvailability::Unavailable;
     // Where both versions are known, a network is named exactly when one
-    // routes. A platform that names a network without saying which version
-    // routes (the iOS simulator) leaves both unknown.
+    // routes.
     if routed {
         assert!(facts.network().is_some(), "{facts:?}");
-    }
-    if unrouted {
+    } else if unrouted {
         assert!(facts.network().is_none(), "{facts:?}");
+    } else if cfg!(target_abi = "sim") {
+        // The iOS simulator names its network without saying which version
+        // routes there.
+        assert!(facts.network().is_some(), "{facts:?}");
+    } else if cfg!(target_os = "android") {
+        // Android's monitor asks the JVM of the app it runs in; these tests
+        // run outside any app, so nothing is known.
+        assert!(facts.network().is_none(), "{facts:?}");
+    } else {
+        panic!("every other platform knows both versions: {facts:?}");
     }
 }
 

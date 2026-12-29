@@ -87,12 +87,12 @@ Until #108 the measured program had an empty `main`. It linked no client code, s
 | with `gzip` | 333272 | 5782520 |
 | `--no-default-features` (no `crypto-ring`) | not measured | 5047944 |
 
-A local build differs from the hosted runner's by its linker and libc, so the CI figures are the ones recorded. The figures were measured by the `size` CI jobs of the pull request for #108, and the two Windows ones again by those of the pull request for #214, after what was merged between the two had used up nearly all of their margin.
+A local build differs from the hosted runner's by its linker and libc, so the CI figures are the ones recorded. The figures were measured by the `size` CI jobs of the pull request for #108, and the two Windows ones again by those of the pull request for #214, after what was merged between the two had used up nearly all of their margin. The `aarch64-unknown-linux-gnu` one was measured again by that of the pull request for #110: segments there are aligned to 64 KiB, so its size can move by that much at once, and what was merged before had left less than that of its margin.
 
 | Target | Stripped bytes measured | Budget |
 |---|---|---|
 | `x86_64-unknown-linux-gnu` | 5771752 | 6348928 |
-| `aarch64-unknown-linux-gnu` | 5123952 | 5636348 |
+| `aarch64-unknown-linux-gnu` | 5648328 | 6213161 |
 | `aarch64-apple-darwin` | 3557520 | 3913272 |
 | `aarch64-apple-ios` | 3512288 | 3863517 |
 | `aarch64-apple-ios-sim` | 3506528 | 3857181 |

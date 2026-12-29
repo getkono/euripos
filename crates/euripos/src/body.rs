@@ -5,6 +5,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -50,12 +51,36 @@ enum Inner {
     Chain(VecDeque<Body>),
     /// A response body decoded from its content coding as it is read.
     Decoded(Box<Decoded>),
+    /// A request body that leaves its error where the client finds it.
+    Reporting(Box<Body>, Failure),
+}
+
+/// The error a request body failed with, for the client to fail the request
+/// with. hyper reports it over HTTP/1.1 and drops it over HTTP/2, where the
+/// request then fails as a stream the client itself reset.
+#[derive(Clone, Default)]
+pub(crate) struct Failure(Arc<Mutex<Option<Error>>>);
+
+impl Failure {
+    /// The error, if the body has failed.
+    pub(crate) fn take(&self) -> Option<Error> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// Keeps `error`, and returns one of its kind for hyper.
+    fn keep(&self, error: Error) -> Error {
+        let kind = error.kind();
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+        Error::new(kind)
+    }
 }
 
 /// A body read through the decoder for its content coding.
 struct Decoded {
     body: Body,
     decoder: Decoder,
+    /// The encoded body's trailers, handed out after the decoded bytes.
+    trailers: Option<Frame<Bytes>>,
     /// Set once the encoded body has ended.
     ended: bool,
     /// Set once the decoded body has ended or failed.
@@ -78,7 +103,7 @@ impl Decoded {
                 Ok(Some(data)) => return Poll::Ready(Some(Ok(Frame::data(data)))),
                 Ok(None) if self.ended => {
                     self.done = true;
-                    break;
+                    return Poll::Ready(self.trailers.take().map(Ok));
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -88,12 +113,10 @@ impl Decoded {
             }
             match Pin::new(&mut self.body).poll_frame(cx) {
                 Poll::Pending => return Poll::Pending,
-                // Trailers carry no encoded bytes.
-                Poll::Ready(Some(Ok(frame))) => {
-                    if let Ok(data) = frame.into_data() {
-                        self.decoder.feed(&data);
-                    }
-                }
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) => self.decoder.feed(&data),
+                    Err(trailers) => self.trailers = Some(trailers),
+                },
                 Poll::Ready(Some(Err(error))) => {
                     self.done = true;
                     return Poll::Ready(Some(Err(error)));
@@ -257,7 +280,9 @@ impl Body {
             Inner::Chain(bodies) => {
                 Inner::Chain(bodies.iter().map(Body::try_clone).collect::<Option<_>>()?)
             }
-            Inner::Streaming(_) | Inner::Wrapped(_) | Inner::Decoded(_) => return None,
+            Inner::Streaming(_) | Inner::Wrapped(_) | Inner::Decoded(_) | Inner::Reporting(..) => {
+                return None;
+            }
         };
         Some(Self {
             content_type: self.content_type.clone(),
@@ -265,11 +290,22 @@ impl Body {
         })
     }
 
+    /// This request body, leaving the error it fails with in `failure`. One
+    /// held in memory cannot fail and is returned as it is, so that it can
+    /// still be sent again.
+    pub(crate) fn reporting(self, failure: &Failure) -> Self {
+        if self.try_clone().is_some() {
+            return self;
+        }
+        Self::from_inner(Inner::Reporting(Box::new(self), failure.clone()))
+    }
+
     /// `body` decoded by `decoder` as it is read.
     pub(crate) fn decoded(body: Body, decoder: Decoder) -> Self {
         Self::from_inner(Inner::Decoded(Box::new(Decoded {
             body,
             decoder,
+            trailers: None,
             ended: false,
             done: false,
         })))
@@ -384,6 +420,7 @@ impl fmt::Debug for Body {
             Inner::Wrapped(_) => f.field("wrapped", &true),
             Inner::Chain(bodies) => f.field("chain", bodies),
             Inner::Decoded(decoded) => f.field("decoding", &decoded.body),
+            Inner::Reporting(body, _) => f.field("sending", body),
         };
         if let Some(content_type) = &self.content_type {
             f.field("content_type", content_type);
@@ -444,6 +481,9 @@ impl http_body::Body for Body {
                 .map_err(|error| Error::with_source(ErrorKind::Body, error)),
             Inner::Chain(bodies) => poll_chain(bodies, cx),
             Inner::Decoded(decoded) => decoded.poll_frame(cx),
+            Inner::Reporting(body, failure) => Pin::new(body)
+                .poll_frame(cx)
+                .map_err(|error| failure.keep(error)),
         }
     }
 
@@ -454,6 +494,7 @@ impl http_body::Body for Body {
             Inner::Wrapped(body) => body.is_end_stream(),
             Inner::Chain(bodies) => bodies.iter().all(Body::is_end_stream),
             Inner::Decoded(decoded) => decoded.done,
+            Inner::Reporting(body, _) => body.is_end_stream(),
         }
     }
 
@@ -468,6 +509,7 @@ impl http_body::Body for Body {
             Inner::Decoded(_) => SizeHint::new(),
             Inner::Streaming(streaming) => streaming.incoming.size_hint(),
             Inner::Wrapped(body) => body.size_hint(),
+            Inner::Reporting(body, _) => body.size_hint(),
             Inner::Chain(bodies) => {
                 let mut lower = 0u64;
                 let mut upper = Some(0u64);

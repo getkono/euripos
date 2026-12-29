@@ -6,6 +6,8 @@ Proxy authentication, the last item of #8, needed a proxy path to authenticate o
 
 Every feature here is in the public API on every platform and in every feature set: `cfg(feature)` on a public item is the same violation as `cfg(target_os)` (CONTRIBUTING.md, "Feature flags"), and `mise run api:cfg` renders each feature set to prove it. A Cargo feature therefore only ever adds behaviour behind an API that is always there.
 
+`tests/parity` runs each feature's tests twice, over HTTP/1.1 on TCP and over HTTP/2 on TLS, so what a section says under "Validated by" holds for both unless it names one. The exception is `tests/parity/headers.rs`, which runs over HTTP/1.1 only.
+
 ## Streaming bodies
 
 ### Problem
@@ -30,11 +32,11 @@ A request body that is produced while it is sent (a file, a generated stream, an
 
 ### Rationale
 
-`http_body::Body` is the trait hyper and tower already use, so any of their bodies wraps directly, and a `Stream` adapts through `http_body_util::StreamBody` without euripos depending on `futures` (option 2). The `Sync` bound keeps `Body: Sync` without an unsafe wrapper; a source that is not `Sync` can be wrapped in a mutex or a channel. Option 3 is the alternative api.md already rejected. A wrapped body's size hint is passed through, so an exact one becomes `Content-Length` and an unknown one is sent chunked, which is hyper's behaviour (RFC 9112 §6.3). `text` decodes UTF-8 only: charset sniffing from `Content-Type` is an encoding dependency with no request behind it. A failure of the caller's source is not a protocol error, so it gets its own kind with the source preserved. `bytes` holds the body in memory, bounded in time by the total timeout and not in size, as reqwest's is.
+`http_body::Body` is the trait hyper and tower already use, so any of their bodies wraps directly, and a `Stream` adapts through `http_body_util::StreamBody` without euripos depending on `futures` (option 2). The `Sync` bound keeps `Body: Sync` without an unsafe wrapper; a source that is not `Sync` can be wrapped in a mutex or a channel. Option 3 is the alternative api.md already rejected. A wrapped body's size hint is passed through, so an exact one becomes `Content-Length` and an unknown one is sent chunked, which is hyper's behaviour (RFC 9112 §6.3). `text` decodes UTF-8 only: charset sniffing from `Content-Type` is an encoding dependency with no request behind it. A failure of the caller's source is not a protocol error, so it gets its own kind with the source preserved. The client keeps that error itself as the body yields it: hyper hands it back over HTTP/1.1, but over HTTP/2 it only resets the stream, and the request would fail as `ErrorKind::Protocol` with the cause lost. `bytes` holds the body in memory, bounded in time by the total timeout and not in size, as reqwest's is.
 
 ### Validated by
 
-`tests/parity/body.rs`: a wrapped body of unknown length arrives chunked and of exact length with `Content-Length`; a failing source fails the request as `ErrorKind::Body` with its error in the chain; `chunk` yields pieces then `None`; `text` on non-UTF-8 fails as `ErrorKind::Decode`.
+`tests/parity/body.rs`: a wrapped body of unknown length arrives chunked, or over HTTP/2 with no length, and of exact length with `Content-Length`; its trailers arrive; a response's trailers are skipped by `chunk` and read as a frame; a failing source fails the request as `ErrorKind::Body` with its error in the chain; `chunk` yields pieces then `None`; `text` on non-UTF-8 fails as `ErrorKind::Decode`.
 
 ## JSON
 
@@ -235,7 +237,7 @@ The store is the RFC's algorithms and a mutex, a few hundred lines with tests, a
 
 ### Validated by
 
-`cookies::tests` (every date format to the same instant and invalid dates refused, `Max-Age` precedence and deletion, ignored pairs, domain and path matching and default paths, host-only cookies, domain cookies kept from other and single-label domains, `Secure` and the §5.4 ordering, replacement and expiry, the per-domain limit, names and values that are not ASCII, a `Domain` or `Path` that is not UTF-8); `client::tests::the_cookie_store_is_off_by_default_and_shared_by_clones`; `tests/parity/cookies.rs`: a cookie set on a `303` reaches the next hop and a clone's later request, no cookie is kept without the store, and a caller's `Cookie` is sent alone.
+`cookies::tests` (every date format to the same instant and invalid dates refused, `Max-Age` precedence and deletion, ignored pairs, domain and path matching and default paths, host-only cookies, domain cookies kept from other and single-label domains, `Secure` and the §5.4 ordering, replacement and expiry, the per-domain, total and size limits, names and values that are not ASCII, a `Domain` or `Path` that is not UTF-8); `client::tests::the_cookie_store_is_off_by_default_and_shared_by_clones`; `tests/parity/cookies.rs`: a cookie set on a `303` reaches the next hop and a clone's later request, no cookie is kept without the store, and a caller's `Cookie` is sent alone.
 
 ## Response decompression
 
@@ -260,7 +262,7 @@ Servers compress responses for clients that ask, which saves bytes on every slow
 
 ### Choice
 
-1. With a coding's feature on, a request that sets neither `Accept-Encoding` nor `Range` is sent with `Accept-Encoding` listing the enabled codings (`gzip, br, zstd` with all three), on every hop of a redirect chain. A response whose `Content-Encoding` is exactly one of them is decoded as its body is read, piece by piece, and loses its `Content-Encoding` and `Content-Length`, which described the encoded bytes; a stream that is corrupt, fails its checksum or ends early fails the body as `ErrorKind::Decode`. An encoded body of no bytes decodes to an empty body in every coding. A response to `HEAD`, a `204` or a `304`, one with an unknown coding, and one with several codings stacked are returned as sent. A request that sets `Accept-Encoding` gets the response as sent. With no coding feature on, nothing is asked for and nothing decoded. The decoded body hands out its output in steps of at most about 32 KiB, and reads the next encoded piece only once the bytes it holds have been decoded and handed out.
+1. With a coding's feature on, a request that sets neither `Accept-Encoding` nor `Range` is sent with `Accept-Encoding` listing the enabled codings (`gzip, br, zstd` with all three), on every hop of a redirect chain. A response whose `Content-Encoding` is exactly one of them is decoded as its body is read, piece by piece, and loses its `Content-Encoding` and `Content-Length`, which described the encoded bytes; its trailers follow the decoded bytes. A gzip body may hold several members (RFC 1952 §2.2), and a zstd body several frames. A stream that is corrupt, fails its checksum, ends early or is followed by other data fails the body as `ErrorKind::Decode`. An encoded body of no bytes decodes to an empty body in every coding. A response to `HEAD`, a `204` or a `304`, one with an unknown coding, and one with several codings stacked are returned as sent. A request that sets `Accept-Encoding` gets the response as sent. With no coding feature on, nothing is asked for and nothing decoded. The decoded body hands out its output in steps of at most about 32 KiB, and reads the next encoded piece only once the bytes it holds have been decoded and handed out.
 
 ### Rationale
 
@@ -268,7 +270,7 @@ Each decoder is pure Rust, so every target builds it with the toolchain it alrea
 
 ### Validated by
 
-`decompress::tests` (the `Accept-Encoding` each feature set sends; unknown and stacked codings left alone; each coding decoded fed one byte, seven bytes and 4 KiB at a time, and refused truncated or, for the checksummed codings, corrupted; an empty body decoded to an empty body in each coding; zstd frame after frame across many blocks; skippable frames before and after a frame skipped in pieces of any size and refused truncated, and one that declares 4 GiB held in no memory as it arrives; 4 MiB of zeros, a few bytes in each coding, arriving as one piece and read out in chunks of at most 64 KiB); `tests/parity/decompress.rs`: each enabled coding arrives decoded with its headers removed after the client asked for it, a corrupt gzip body fails as `Decode`, an empty encoded `200` is an empty body in each enabled coding, a `HEAD` response, a `204` and a `304` with `Content-Encoding: gzip` are returned as sent, a caller's `Accept-Encoding` and a range request get the body as sent, and with no feature nothing is asked for. `mise run test` and `mise run lint` run with all features as well as the defaults, so CI reaches the feature-gated code.
+`decompress::tests` (the `Accept-Encoding` each feature set sends; unknown and stacked codings left alone; each coding decoded fed one byte, seven bytes and 4 KiB at a time, and refused truncated or, for the checksummed codings, corrupted; an empty body decoded to an empty body in each coding; gzip member after member; data after the end of each coding refused; zstd frame after frame across many blocks; skippable frames before and after a frame skipped in pieces of any size and refused truncated, and one that declares 4 GiB held in no memory as it arrives; 4 MiB of zeros, a few bytes in each coding, arriving as one piece and read out in chunks of at most 64 KiB); `tests/parity/decompress.rs`: each enabled coding arrives decoded with its headers removed after the client asked for it, a corrupt gzip body fails as `Decode`, trailers follow the decoded data, an empty encoded `200` is an empty body in each enabled coding, a `HEAD` response, a `204` and a `304` with `Content-Encoding: gzip` are returned as sent, a caller's `Accept-Encoding` and a range request get the body as sent, and with no feature nothing is asked for. `mise run test` and `mise run lint` run with all features as well as the defaults, so CI reaches the feature-gated code.
 
 ## Addresses for a host
 
