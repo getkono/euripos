@@ -2760,11 +2760,12 @@ mod tests {
     }
 
     /// A loopback port nothing listens on.
-    async fn closed_port() -> u16 {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        listener.local_addr().expect("address").port()
+    ///
+    /// A port just freed would not do: the system may give it to a test that
+    /// runs beside this one, or to the client's own end of the connection,
+    /// which then opens. It never hands out port 1.
+    fn closed_port() -> u16 {
+        1
     }
 
     /// The origin at `origin`, reached through each of `proxies` in turn,
@@ -2853,7 +2854,7 @@ mod tests {
         let pool = Pool::new(Timeouts::default(), Trust::platform(), None);
         let first = answering("first").await;
         let second = answering("second").await;
-        let closed = closed_port().await;
+        let closed = closed_port();
 
         let error = pool
             .send(
@@ -3795,7 +3796,7 @@ mod tests {
         let pool = Pool::new(Timeouts::default(), Trust::platform(), None);
         let origin = answering("origin").await;
         let proxy = answering("proxy").await;
-        let closed = closed_port().await;
+        let closed = closed_port();
         assert_eq!(
             body(
                 &pool,
@@ -3938,7 +3939,7 @@ mod tests {
     async fn the_last_route_that_cannot_connect_fails_the_request() {
         let pool = Pool::new(Timeouts::default(), Trust::platform(), None);
         let origin = answering("origin").await;
-        let closed = closed_port().await;
+        let closed = closed_port();
         let request = Request::get(format!("http://{origin}/"))
             .body(Body::empty())
             .expect("request");
