@@ -1,4 +1,4 @@
-# The task interface: every gate CI runs is a task here, and CI runs the task.
+# The task interface: CI runs these tasks, and the checks vibe-check.toml adds.
 # Rust itself comes from rust-toolchain.toml through rustup.
 
 [tools]
