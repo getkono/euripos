@@ -2,6 +2,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 
+use crate::lifecycle::APP;
 use crate::{ALL, run_json};
 
 /// Runs a scenario and returns its JSON report.
@@ -65,12 +66,21 @@ pub unsafe extern "C" fn euripos_verify_free(report: *mut c_char) {
     }
 }
 
+/// Tells the suite that the app is in the foreground again, or in the
+/// background, from any thread. Returns at once.
+#[unsafe(no_mangle)]
+pub extern "C" fn euripos_verify_lifecycle(foreground: bool) {
+    APP.moved(foreground);
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::{CStr, CString, c_char, c_void};
     use std::ptr;
 
-    use super::{euripos_verify_free, euripos_verify_run};
+    use super::{euripos_verify_free, euripos_verify_lifecycle, euripos_verify_run};
+    use crate::check::loopback_client;
+    use crate::lifecycle::APP;
     use crate::server::serve_ok;
 
     unsafe extern "C" fn record(context: *mut c_void, instruction: *const c_char) {
@@ -112,5 +122,16 @@ mod tests {
         assert_eq!(report["device"], "a phone");
         assert_eq!(report["outcome"], "failed");
         assert!(told[0].to_bytes().starts_with(b"Suspend"), "{told:?}");
+    }
+
+    /// The only test that uses the process's own lifecycle.
+    #[test]
+    fn an_app_s_events_arrive_through_the_c_entry_point() {
+        let watch = APP.watch(loopback_client());
+        euripos_verify_lifecycle(false);
+        assert!(watch.seen().background.is_some());
+        assert!(watch.seen().foreground.is_none());
+        euripos_verify_lifecycle(true);
+        assert!(watch.seen().foreground.is_some());
     }
 }

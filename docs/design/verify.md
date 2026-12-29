@@ -45,13 +45,13 @@ A run takes a scenario name (or `all`), settings, and optionally a way to announ
 | `late-context` | On Android, facts stay `Unknown` and `https` stays refused as TLS where the app gives euripos its `Context` only after first use; plain `http` works | The app running it by name, in a new process |
 | `https-records` | The system returns the HTTPS records of a host that offers `h3`, and says within a second that another host has none ([https-svcb.md](https-svcb.md), "Device check") | `records_host`; `recordless_host` for the second |
 | `network-change` | The facts name the new network; a request to the origin the client was connected to succeeds, and how long it took | A person; `origin` for the second |
-| `suspend-resume` | A request on a connection from before a suspend succeeds after it, and how long it took | A person; `origin` for a connection that leaves the device, and always on iOS |
+| `suspend-resume` | A request on a connection from before a suspend succeeds after it, and how long it took, on a client that is told nothing; then on one that the app's own background and foreground events suspend and resume, and when each arrived | A person; `origin` for a connection that leaves the device, and always on iOS; `lifecycle_events` for the second |
 | `doze` | On Android, the origin is unreachable in Doze, and a request on a connection from before it succeeds after it | A person, and `origin` |
 | `wpad` | On Windows, requests go through the proxy of the PAC script the network names (WPAD), and directly after a move to a network that names none | A person, `proxy_port`, and both networks |
 | `windows-settings` | On Windows, metering follows "Metered connection" and the `proxy` fact follows Settings through `Direct`, `Manual` and `Automatic`, each back to where it began, on one network | A person |
 | `proxy` | A proxy wanting credentials gets them; a request goes through the device's manual proxy, and through its PAC script | A person, or a device configured beforehand and `proxy_port`, which passes only the check of its own configuration |
 
-The settings are one JSON object, every field optional and an unknown one an error: `origin`, `proxy_port`, `records_host`, `recordless_host`, `expect` (fact name to value, such as `{"metering": "Metered"}`), `step_timeout_secs` (120), `break`, `os_version` and `device`. The runner has an option for each but the last two.
+The settings are one JSON object, every field optional and an unknown one an error: `origin`, `proxy_port`, `records_host`, `recordless_host`, `expect` (fact name to value, such as `{"metering": "Metered"}`), `step_timeout_secs` (120), `break`, `os_version`, `device` and `lifecycle_events`. The runner has an option for each but the last three, which an app sets.
 
 The proxy checks ask for a host under `.invalid`, which only the proxy answers for, so an answer proves the route. Once it is proven, the `proxy` fact fails a check only by contradicting it: Apple platforms report `Unknown`, and Windows reports `Automatic` for a manual proxy while automatic detection is on. A person who set the proxy is then asked to take it out, and the check waits until requests bypass it. The scenario runs last, so that a device left on the suite's proxy, which stops with its check, fails nothing after it. `proxy_port` says that the device is configured beforehand: the checks that use `origin` then go direct. On Linux the proxy is the process's environment: start the runner with `http_proxy=http://127.0.0.1:PORT` and `--proxy-port PORT`.
 
@@ -73,6 +73,8 @@ Both checks judge the connections that carried their requests, as the fault serv
 
 iOS may close a suspended app's sockets, the fault server's among them, so `suspend-resume` is skipped there without `origin` rather than blame the client for it.
 
+`request-after-lifecycle-events` needs an app that passes its moves to the background and back on ("Entry points"), which it says with `lifecycle_events`; elsewhere it is skipped. Its timings are `suspend_arrived` and `resume_arrived`, counted from the instruction, `frozen`, and `recovery`. `frozen` is how long the process did not run, 0 when the system never froze the app: the events still arrived, but the pass then says nothing of a freeze. The step timeout counts only the time the process runs, because an event may arrive after the thread that waits for it does. Without `origin` the check also fails when the request after the resume used the connection from before, which only the suite's own server can tell.
+
 The report holds the platform, its version, the device, the architecture, the revision, the start time, the outcome, and each check with its scenario, outcome, detail, duration and timings. The run failed if a check did, passed if none failed and one passed, and is skipped otherwise. A run that cannot start is a failed report with an `error`. iOS tells a process neither its version nor its model without Objective-C, so its app passes `os_version` and `device`. The revision is `EURIPOS_VERIFY_REVISION` when the suite is compiled; `mise run verify` sets it, and the apps' builds must too, or it is `unknown`.
 
 `break` names a check to fail although it passes, which proves that a failure reaches the report and the exit code.
@@ -93,7 +95,7 @@ A built-in host would put a dependency on someone's server in every run and send
 
 The steps of `wpad` and `windows-settings` run against a scripted device in their unit tests (`scenarios::wpad::tests`, `scenarios::windows_settings::tests`); neither has run on a real one (#218).
 
-Coverage gaps, which need a device or an app: outside Android, metering and constraint following a setting, and a proxy or a PAC script set while the suite runs; the detection of a real suspend, on any platform.
+Coverage gaps, which need a device or an app: outside Android, metering and constraint following a setting, and a proxy or a PAC script set while the suite runs; the detection of a real suspend, on any platform. `scenarios::suspend_resume::tests` plays the app whose events suspend and resume the client, or do not arrive.
 
 ## Entry points
 
@@ -106,23 +108,33 @@ A Kotlin app and a Swift app each call the suite, and must be told what to ask o
 - A scenario name and settings in, a JSON report out (#131).
 - On Android, euripos needs the JVM and the application `Context` through `ndk-context` ([android.md](android.md), "Embedding").
 - An app's callback may belong to the thread that made the call.
+- An app is told of its lifecycle on its main thread, which must not block, while a run blocks another.
 
 ### Alternatives
 
 1. One blocking call with an optional callback for instructions.
 2. A handle: start, poll for an instruction or the end, free.
 
+For the app's lifecycle:
+1. One more call, which the app makes on each move to the background or back. The suite holds the client and calls `Client::suspend` and `Client::resume`.
+2. The app holds a client of its own.
+3. The suite registers with each platform's lifecycle.
+
 ### Choice
 
-Option 1. C: `euripos_verify_run(scenario, settings, announce, context)` and `euripos_verify_free(report)`, declared in `crates/verify/include/euripos_verify.h`. JNI: `org.getkono.euripos.verify.Verify.run(Context, String, String, Consumer<String>)`, a static native method declared in Kotlin as `crates/verify/src/jni.rs` shows; its first call initialises `ndk-context`, so the app must not. The callback runs on the calling thread. The library builds as a `cdylib` for Android and a `staticlib` for iOS and macOS.
+Option 1 in each. C: `euripos_verify_run(scenario, settings, announce, context)` and `euripos_verify_free(report)`, declared in `crates/verify/include/euripos_verify.h`. JNI: `org.getkono.euripos.verify.Verify.run(Context, String, String, Consumer<String>)`, a static native method declared in Kotlin as `crates/verify/src/jni.rs` shows; its first call initialises `ndk-context`, so the app must not. The callback runs on the calling thread. The lifecycle call is `euripos_verify_lifecycle(foreground)` in C and `Verify.lifecycle(Boolean)` in JNI. It takes any thread, returns at once, and does nothing while no check waits for it. An app that makes it says so with the setting `lifecycle_events`: a check could not otherwise tell an app that passes nothing on from an event that did not arrive. The library builds as a `cdylib` for Android and a `staticlib` for iOS and macOS.
 
 ### Rationale
 
 One call leaves the apps a background thread and a text view to write. A handle (option 2) would let an app cancel a run, which the step timeout already bounds, for a protocol both apps would have to implement.
 
+A client held by the app (option 2) would need an API of its own across the C boundary, and the app would hold test logic. Registering (option 3) needs each platform's own hooks in the crate, and would check something other than what [api.md](api.md), "Calling them from an app", asks of an app.
+
 ### Validated by
 
-`ffi::tests::a_scenario_runs_through_the_c_entry_point`. The JNI entry point: the `verify-android` CI job.
+`ffi::tests::a_scenario_runs_through_the_c_entry_point` and `ffi::tests::an_app_s_events_arrive_through_the_c_entry_point`. The JNI entry point `run`: the `verify-android` CI job.
+
+Coverage gap: `Verify.lifecycle` is only compiled. The Android app does not declare or call it, so `request-after-lifecycle-events` is skipped there (#217).
 
 ## Apple app
 
@@ -159,7 +171,7 @@ For the `https` origin a simulator needs:
 
 Option 1, option 1, option 2 and option 1.
 
-`apps/apple` is one Swift file and one project. The app shows the scenario, the settings and a button, or starts at once when `EURIPOS_VERIFY_SCENARIO` is set; it adds `os_version` and `device` on iOS, shows and prints each instruction, and writes the report to `Library/Application Support/org.getkono.euripos.verify/report.json`. The project takes the suite's archive as the build setting `EURIPOS_VERIFY_LIB` and names the frameworks a static archive cannot. The deployment targets are iOS 17 and macOS 14.
+`apps/apple` is one Swift file and one project. The app shows the scenario, the settings and a button, or starts at once when `EURIPOS_VERIFY_SCENARIO` is set; it adds `os_version`, `device` and `lifecycle_events` on iOS, shows and prints each instruction, and writes the report to `Library/Application Support/org.getkono.euripos.verify/report.json`. On iOS it passes `didEnterBackgroundNotification` and `willEnterForegroundNotification` on through `euripos_verify_lifecycle`, and holds a background task for a second after the first, in which the connections close. On a Mac it passes nothing on, because hiding a window stops nothing there. The project takes the suite's archive as the build setting `EURIPOS_VERIFY_LIB` and names the frameworks a static archive cannot. The deployment targets are iOS 17 and macOS 14.
 
 `scripts/verify-apple`, run as `mise run verify:ios` and `mise run verify:macos`, builds both, installs and launches the app (`devicectl` for an iPhone, `simctl` for a simulator, directly on a Mac), and collects one report per run. It takes these steps itself and prints the others for the person:
 
@@ -168,9 +180,10 @@ Option 1, option 1, option 2 and option 1.
 | HTTP proxy and PAC script | Person | `networksetup` on the Mac, whose proxies a simulator uses | `networksetup` |
 | Another network | Person | Person | `networksetup` turns Wi-Fi off, then on, when it is in use and another network can take over |
 | Suspend | Person | `SIGSTOP` for 8 s | Person; `SIGSTOP` with `--unattended` |
+| Background and back | Person | `simctl` launches Settings, then the app again after 8 s | None: the check is skipped |
 | Metering, Low Data Mode | Person | Person | Person |
 
-It leaves the proxy steps to the person when a proxy is in use, whose password it could not put back, or when traffic leaves through no network service of the Mac's, as with some VPNs. It puts back what it changed when it ends. With `--unattended`, steps it cannot take on this Mac stay skipped, and a check in a scenario whose steps it takes fails the run when it is skipped. The authority a simulator is told to trust is deleted from the Mac once it has signed the origin's certificate, and expires in two days.
+It leaves the proxy steps to the person when a proxy is in use, whose password it could not put back, or when traffic leaves through no network service of the Mac's, as with some VPNs. It puts back what it changed when it ends. With `--unattended`, steps it cannot take on this Mac stay skipped, and a check in a scenario whose steps it takes fails the run when it is skipped, but for `request-after-lifecycle-events` on a Mac. The authority a simulator is told to trust is deleted from the Mac once it has signed the origin's certificate, and expires in two days.
 
 ### Rationale
 
@@ -178,7 +191,7 @@ Each launcher passes on the environment and standard output, so one protocol ser
 
 Skipping every step would leave the proxy and the suspend, which the script can take, unchecked in CI. The suite takes one answer to whether someone is there, for a whole run, so they need runs of their own.
 
-A frozen process is not a sleeping device: `SIGSTOP` closes no socket and stops no radio. It shows that the scenario works in the app, not that iOS lets a connection survive.
+A frozen process is not a sleeping device: `SIGSTOP` closes no socket and stops no radio. It shows that the scenario works in the app, not that iOS lets a connection survive. Nor does another app in front on a simulator show what iOS does to one in the background: it shows that the events arrive, and that the client works after them.
 
 ### Validated by
 

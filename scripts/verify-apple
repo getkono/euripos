@@ -365,6 +365,13 @@ act() {
       # After the suite has begun to look at the clock.
       sleep 1 && kill -STOP "$pid" && sleep 8 && kill -CONT "$pid"
       ;;
+    "Put the app in the background"*)
+      [ "$on" = simulator ] || return 1
+      # Another app takes the screen; launching this one, which still runs,
+      # gives it back.
+      xcrun simctl launch "$udid" com.apple.Preferences && sleep 8 \
+        && xcrun simctl launch "$udid" "$bundle"
+      ;;
     # A simulator uses the Mac's proxies.
     "Set the device's HTTP proxy to "*)
       address="${1#*proxy to }"
@@ -430,7 +437,9 @@ run() {
   jq -e '.outcome != "failed"' "$report" >/dev/null || failed=1
   # What this script provides for is not to be skipped.
   if [ -n "$unattended" ] && [ -z "${2:-}" ]; then
-    required="$(jq -c '[.checks[].name]' "$report")"
+    # The app has no such events to pass on on a Mac.
+    required="$(jq -c --arg on "$on" '[.checks[].name]
+      - (if $on == "macos" then ["request-after-lifecycle-events"] else [] end)' "$report")"
   elif [ -n "$own_origin" ]; then
     required='["trusted-certificate"]'
   fi

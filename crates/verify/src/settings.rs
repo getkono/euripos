@@ -42,6 +42,9 @@ pub struct Settings {
     pub os_version: Option<String>,
     /// The device's model, likewise.
     pub device: Option<String>,
+    /// Whether the app passes its moves to the background and back on to the
+    /// suite. The check that needs them is skipped without it.
+    pub lifecycle_events: bool,
 }
 
 impl Default for Settings {
@@ -56,6 +59,7 @@ impl Default for Settings {
             break_check: None,
             os_version: None,
             device: None,
+            lifecycle_events: false,
         }
     }
 }

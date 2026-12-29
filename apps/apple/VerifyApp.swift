@@ -7,6 +7,9 @@ struct VerifyApp: App {
     @ObservedObject private var run = Run.shared
 
     init() {
+        #if os(iOS)
+        Lifecycle.shared.observe()
+        #endif
         // Here rather than in a view, which a driven run need not show.
         if Driver.scenario != nil {
             Run.shared.start()
@@ -51,6 +54,51 @@ enum Driver {
         FileHandle.standardOutput.write(Data((line + "\n").utf8))
     }
 }
+
+#if os(iOS)
+/// Passes the app's moves to the background and back on to the suite, as
+/// docs/design/api.md, "Calling them from an app", has an app do.
+@MainActor
+final class Lifecycle: NSObject {
+    static let shared = Lifecycle()
+
+    private var task = UIBackgroundTaskIdentifier.invalid
+
+    func observe() {
+        let center = NotificationCenter.default
+        center.addObserver(
+            self, selector: #selector(enterBackground),
+            name: UIApplication.didEnterBackgroundNotification, object: nil)
+        center.addObserver(
+            self, selector: #selector(enterForeground),
+            name: UIApplication.willEnterForegroundNotification, object: nil)
+    }
+
+    @objc private func enterBackground() {
+        endTask()
+        // For the moment the connections take to close: iOS freezes the app
+        // soon after this returns.
+        task = UIApplication.shared.beginBackgroundTask { Lifecycle.shared.endTask() }
+        euripos_verify_lifecycle(false)
+        let begun = task
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            if task == begun { endTask() }
+        }
+    }
+
+    @objc private func enterForeground() {
+        euripos_verify_lifecycle(true)
+        endTask()
+    }
+
+    private func endTask() {
+        guard task != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(task)
+        task = .invalid
+    }
+}
+#endif
 
 /// The one run at a time, as the window shows it.
 @MainActor
@@ -122,7 +170,7 @@ private func announce(context: UnsafeMutableRawPointer?, instruction: UnsafePoin
 }
 
 /// `settings` with the system's version and the device's model, which iOS tells
-/// only an app. The suite refuses settings that are no JSON object.
+/// only an app, and with the word that `Lifecycle` passes its events on. The suite refuses settings that are no JSON object.
 private func withDevice(_ settings: String) -> String {
     #if os(iOS)
     let object = try? JSONSerialization.jsonObject(with: Data(settings.utf8))
@@ -136,6 +184,7 @@ private func withDevice(_ settings: String) -> String {
     // A simulator's own machine is the Mac's.
     known["device"] = Driver.environment["SIMULATOR_MODEL_IDENTIFIER"].map { "\($0) simulator" }
         ?? machine
+    known["lifecycle_events"] = true
     guard let data = try? JSONSerialization.data(withJSONObject: known) else { return settings }
     return String(decoding: data, as: UTF8.self)
     #else
