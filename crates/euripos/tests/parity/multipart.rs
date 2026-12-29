@@ -4,7 +4,7 @@ use bytes::Bytes;
 use euripos::http::{HeaderValue, Request, header};
 use euripos::{Body, Form, Part};
 
-use crate::server::{Received, client, respond, serve, url};
+use super::server::{Received, client, respond, serve, url};
 
 /// Answers with the request's `Content-Type` on the first line and its body
 /// after it.

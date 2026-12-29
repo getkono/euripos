@@ -3,10 +3,11 @@
 use std::net::SocketAddr;
 
 use bytes::Bytes;
+use euripos::http::uri::Authority;
 use euripos::http::{Method, Request, Response, header};
 use euripos::{Body, ErrorKind};
 
-use crate::server::{Received, client, respond, serve, url};
+use super::server::{Received, client, respond, serve, url};
 
 /// A redirect with `status` to `location`.
 fn redirect(status: u16, location: &str) -> Response<Body> {
@@ -82,7 +83,11 @@ async fn a_location_with_spaces_is_encoded_and_followed() {
     let address = serve(|request: Received| async move {
         match request.uri().path() {
             "/start" => redirect(302, "/my file.pdf?page=1 2"),
-            _ => respond(200, request.uri().to_string()),
+            // HTTP/2's target is the whole URI.
+            _ => respond(
+                200,
+                request.uri().path_and_query().expect("a path").to_string(),
+            ),
         }
     })
     .await;
@@ -128,7 +133,8 @@ async fn a_307_with_a_streaming_body_is_returned_rather_than_followed() {
 }
 
 /// [`describe`], then the `Host` and `Proxy-Authorization` that reached
-/// the final hop.
+/// the final hop. HTTP/2 names the host in `:authority`, and sends a `Host`
+/// only where the caller set one.
 fn describe_origin(request: &Received) -> String {
     let header = |name| {
         request
@@ -139,7 +145,12 @@ fn describe_origin(request: &Received) -> String {
     format!(
         "{} host={} proxy-authorization={}",
         describe(request),
-        header(header::HOST),
+        request
+            .headers()
+            .get(header::HOST)
+            .map(|value| value.to_str().expect("ascii"))
+            .or(request.uri().authority().map(Authority::as_str))
+            .unwrap_or("-"),
         header(header::PROXY_AUTHORIZATION),
     )
 }

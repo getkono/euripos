@@ -10,6 +10,7 @@ use http::{HeaderMap, HeaderValue, Request, Response, header};
 use hyper::body::Incoming;
 use tokio::time::Instant;
 
+use crate::body::Failure;
 use crate::cookies::Jar;
 use crate::decompress;
 use crate::marker::NotUnwindSafe;
@@ -280,10 +281,13 @@ impl Client {
         dst: &Dst,
         mut request: Request<Body>,
     ) -> Result<(Response<Incoming>, Lease), Error> {
+        let failure = Failure::default();
+        request = request.map(|body| body.reporting(&failure));
         loop {
             let stay = self.pool.stay();
             let routes = dst.clone().routes(&self.proxy, &self.pins, stay).await?;
-            match self.pool.send(routes, request).await? {
+            let sent = self.pool.send(routes, request).await;
+            match sent.map_err(|error| failure.take().unwrap_or(error))? {
                 Sent::Answered(response, lease) => return Ok((response, lease)),
                 Sent::Moved(unsent) => request = unsent,
             }

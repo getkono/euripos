@@ -3,7 +3,7 @@
 use euripos::Body;
 use euripos::http::{Request, header};
 
-use crate::server::{Received, client, respond, serve, url};
+use super::server::{Received, client, respond, serve, url};
 
 /// Answers with the request's `Content-Type` as a JSON string, followed by
 /// the request body it received.

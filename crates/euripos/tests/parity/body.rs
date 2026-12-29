@@ -1,21 +1,23 @@
 //! Streaming request bodies through `Body::wrap`, and reading response
-//! bodies with `chunk`, `bytes` and `text` (RFC 9112 §6, RFC 9110 §8.6).
+//! bodies with `chunk`, `bytes` and `text` (RFC 9112 §6, RFC 9113 §8.1,
+//! RFC 9110 §8.6), and the trailers of both.
 
+use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use euripos::http::{Request, header};
+use euripos::http::{HeaderMap, HeaderValue, Request, header};
 use euripos::{Body, ErrorKind};
-use http_body::{Frame, SizeHint};
+use http_body::{Body as _, Frame, SizeHint};
 use tokio::sync::mpsc;
 
-use crate::server::{client, respond, serve, url};
+use super::server::{Received, Trailers, client, is_http2, respond, serve, url};
 
 /// A request body fed through a channel, of unknown length unless `exact`.
 struct Channel {
-    receiver: mpsc::Receiver<Result<Bytes, io::Error>>,
+    receiver: mpsc::Receiver<Result<Frame<Bytes>, io::Error>>,
     exact: Option<u64>,
 }
 
@@ -27,10 +29,7 @@ impl http_body::Body for Channel {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-        self.get_mut()
-            .receiver
-            .poll_recv(cx)
-            .map(|item| item.map(|item| item.map(Frame::data)))
+        self.get_mut().receiver.poll_recv(cx)
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -40,15 +39,35 @@ impl http_body::Body for Channel {
 
 /// A body that yields `pieces` and ends, its length `exact` when given.
 fn channel(pieces: Vec<Result<Bytes, io::Error>>, exact: Option<u64>) -> Body {
-    let (sender, receiver) = mpsc::channel(pieces.len().max(1));
-    for piece in pieces {
-        sender.try_send(piece).expect("room for every piece");
+    let frames = pieces.into_iter().map(|piece| piece.map(Frame::data));
+    frames_of(frames.collect(), exact)
+}
+
+/// [`channel`], of frames.
+fn frames_of(frames: Vec<Result<Frame<Bytes>, io::Error>>, exact: Option<u64>) -> Body {
+    let (sender, receiver) = mpsc::channel(frames.len().max(1));
+    for frame in frames {
+        sender.try_send(frame).expect("room for every frame");
     }
     Body::wrap(Channel { receiver, exact })
 }
 
+/// The trailers `x-checksum: 7`.
+pub(super) fn trailers() -> HeaderMap {
+    HeaderMap::from_iter([("x-checksum".parse().expect("a name"), HeaderValue::from(7))])
+}
+
+/// A body of `data`, then [`trailers`].
+pub(super) fn with_trailers(data: &'static [u8]) -> Body {
+    let frames = vec![
+        Ok(Frame::data(Bytes::from_static(data))),
+        Ok(Frame::trailers(trailers())),
+    ];
+    frames_of(frames, None)
+}
+
 /// Echoes the request body, and its framing in `x-framing`.
-async fn echo(request: crate::server::Received) -> euripos::http::Response<Body> {
+async fn echo(request: Received) -> euripos::http::Response<Body> {
     let framing = if request.headers().contains_key(header::TRANSFER_ENCODING) {
         "chunked".to_owned()
     } else {
@@ -67,7 +86,7 @@ async fn echo(request: crate::server::Received) -> euripos::http::Response<Body>
 }
 
 #[tokio::test]
-async fn a_wrapped_body_of_unknown_length_is_sent_chunked_as_it_is_produced() {
+async fn a_wrapped_body_of_unknown_length_is_sent_without_a_length() {
     let address = serve(echo).await;
     let body = channel(
         vec![Ok(Bytes::from("hello, ")), Ok(Bytes::from("world"))],
@@ -80,7 +99,9 @@ async fn a_wrapped_body_of_unknown_length_is_sent_chunked_as_it_is_produced() {
         .send(request)
         .await
         .expect("a response");
-    assert_eq!(response.headers()["x-framing"], "chunked");
+    // HTTP/2 frames every body, and has no chunked coding (RFC 9113 §8.2.2).
+    let framing = if is_http2() { "none" } else { "chunked" };
+    assert_eq!(response.headers()["x-framing"], framing);
     let text = response.into_body().text().await.expect("the echo");
     assert_eq!(text, "hello, world");
 }
@@ -148,6 +169,57 @@ async fn chunk_yields_the_response_body_piece_by_piece_then_none() {
     }
     assert_eq!(all, b"onetwo");
     assert_eq!(body.chunk().await.expect("still at its end"), None);
+}
+
+/// Trailers are no part of the data, and are read as a frame.
+#[tokio::test]
+async fn the_trailers_of_a_response_are_skipped_by_chunk_and_read_as_a_frame() {
+    let address = serve(|_| async {
+        let mut response = respond(200, with_trailers(b"data"));
+        // Without it hyper's server sends no trailers over HTTP/1.1.
+        let headers = response.headers_mut();
+        headers.insert(header::TRAILER, HeaderValue::from_static("x-checksum"));
+        response
+    })
+    .await;
+    let client = client(|builder| builder);
+    let get = || {
+        Request::get(url(address, "/"))
+            .header(header::TE, "trailers")
+            .body(())
+            .expect("request")
+    };
+    let mut body = client.send(get()).await.expect("a response").into_body();
+    assert_eq!(body.chunk().await.expect("the data").expect("data"), "data");
+    assert_eq!(body.chunk().await.expect("the end"), None);
+
+    let mut body = client.send(get()).await.expect("a response").into_body();
+    assert_eq!(body.chunk().await.expect("the data").expect("data"), "data");
+    let frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+    let frame = frame.expect("a frame").expect("the trailers");
+    assert_eq!(frame.into_trailers().expect("trailers"), trailers());
+}
+
+#[tokio::test]
+async fn the_trailers_of_a_wrapped_body_are_sent() {
+    let address = serve(|request: Received| async move {
+        let trailers = request.extensions().get::<Trailers>().expect("trailers");
+        assert_eq!(request.body(), "data");
+        let mut response = respond(200, ());
+        response.headers_mut().extend(trailers.0.clone());
+        response
+    })
+    .await;
+    let request = Request::post(url(address, "/"))
+        // Without it hyper sends no trailers over HTTP/1.1.
+        .header(header::TRAILER, "x-checksum")
+        .body(with_trailers(b"data"))
+        .expect("request");
+    let response = client(|builder| builder)
+        .send(request)
+        .await
+        .expect("a response");
+    assert_eq!(response.headers()["x-checksum"], "7");
 }
 
 #[tokio::test]
