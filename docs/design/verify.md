@@ -184,7 +184,7 @@ A frozen process is not a sleeping device: `SIGSTOP` closes no socket and stops 
 
 CI's `verify-apple` job: `verify:ios --simulator --unattended`, `verify:macos --unattended`, and a broken check that fails the command. The reports are artifacts.
 
-Coverage gaps, left to the session of #139, which has the hardware and a person: a run started from the app's own fields and button; a run without `--unattended` on a Mac or a simulator, with the steps printed for the person; `verify:ios` on an iPhone, with its signing, `devicectl` and prompts; the Wi-Fi step on a Mac, as hosted runners have no Wi-Fi; any run over SSH. On an iPhone the proxy is set in Settings, which puts the app in the background: iOS may suspend it, and the suite's server with it, until the person returns.
+Coverage gaps, left to the session of #232, which needs the hardware and a person: a run started from the app's own fields and button; a run without `--unattended` on a Mac or a simulator, with the steps printed for the person; `verify:ios` on an iPhone, with its signing, `devicectl` and prompts; the Wi-Fi step on a Mac, as hosted runners have no Wi-Fi; any run over SSH. On an iPhone the proxy is set in Settings, which puts the app in the background: iOS may suspend it, and the suite's server with it, until the person returns.
 
 ## Runner
 

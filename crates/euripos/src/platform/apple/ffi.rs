@@ -79,6 +79,8 @@ unsafe extern "C" {
     ) -> nw_endpoint_t;
     pub(crate) fn nw_endpoint_get_type(endpoint: nw_endpoint_t) -> u32;
     pub(crate) fn nw_endpoint_get_address(endpoint: nw_endpoint_t) -> *const libc::sockaddr;
+    /// In host byte order.
+    pub(crate) fn nw_endpoint_get_port(endpoint: nw_endpoint_t) -> u16;
 
     /// `NW_PARAMETERS_DEFAULT_CONFIGURATION`.
     pub(crate) static _nw_parameters_configure_protocol_default_configuration:

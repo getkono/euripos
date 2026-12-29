@@ -1209,6 +1209,9 @@ struct Watched {
     meter: Option<Arc<Meter>>,
     /// Its path, where the platform reports on it.
     path: Option<ConnectionPath>,
+    /// The address of the origin's server, where it is known: a proxy's is not
+    /// one.
+    remote: Option<SocketAddr>,
 }
 
 impl Watched {
@@ -1273,6 +1276,12 @@ impl Lease {
 
     fn call(&mut self, request: Request<Body>) -> BoxFuture<Result<Response<Incoming>, BoxError>> {
         self.connection.call(request)
+    }
+
+    /// The address of the server that answers on the connection, where it is
+    /// known.
+    pub(crate) fn remote_addr(&self) -> Option<SocketAddr> {
+        self.watched.remote
     }
 
     /// Whether the connection speaks HTTP/2; only HTTP/1.1 ones carry the
@@ -1522,17 +1531,23 @@ impl Service<Dst> for Connector {
                 let connecting = dst.connect(race, &attempts);
                 let tcp = unless_held(&attempts, dst.gives_way, connecting).await?;
                 let path = path(&tcp);
+                let remote = match dst.proxy {
+                    Some(_) => None,
+                    None => tcp.peer_addr().ok(),
+                };
                 let tcp = Observed::new(tcp, meter.clone(), platform::round_trip_time);
                 let raw = match &dst.proxy {
                     Some(proxy) if dst.tls => Raw::Tunnel(tunnel(tcp, &dst, proxy).await?),
                     _ => Raw::Tcp(tcp),
                 };
-                Ok((raw, path))
+                Ok((raw, path, remote))
             });
-            let (tcp, path) = open_by(deadline(timeouts.connect), &attempts, opening).await?;
+            let (tcp, path, remote) =
+                open_by(deadline(timeouts.connect), &attempts, opening).await?;
             let watched = || Watched {
                 meter,
                 path: path.map(ConnectionPath::in_use),
+                remote,
             };
             let (io, h2) = match tcp {
                 Raw::Tcp(tcp) if !dst.tls => {
@@ -2354,17 +2369,20 @@ fn absolute_form(mut request: Request<Body>, auth: Option<&HeaderValue>) -> Requ
 /// absolute-form target nor HTTP/2's `:authority` may hold it (RFC 9110
 /// §4.2.4, RFC 9113 §8.3.1).
 fn strip_userinfo(request: &mut Request<Body>) {
-    let uri = request.uri();
-    if let (Some(scheme), Some(authority)) = (uri.scheme(), uri.authority())
-        && let Some((_, host)) = authority.as_str().rsplit_once('@')
-    {
-        let path = uri.path_and_query().map_or("/", |path| path.as_str());
-        // Never fails: `Dst::from_uri` refused a host that is not valid
-        // without the user information.
-        if let Ok(target) = Uri::try_from(format!("{scheme}://{host}{path}")) {
-            *request.uri_mut() = target;
-        }
+    if let Some(target) = without_userinfo(request.uri()) {
+        *request.uri_mut() = target;
     }
+}
+
+/// `uri`, an absolute one [`Dst::from_uri`] took, without its user
+/// information. `None` where it has none.
+pub(crate) fn without_userinfo(uri: &Uri) -> Option<Uri> {
+    let (scheme, authority) = (uri.scheme()?, uri.authority()?);
+    let (_, host) = authority.as_str().rsplit_once('@')?;
+    let path = uri.path_and_query().map_or("/", |path| path.as_str());
+    // Never fails: `Dst::from_uri` refused a host that is not valid without
+    // the user information.
+    Uri::try_from(format!("{scheme}://{host}{path}")).ok()
 }
 
 /// Sets `Host` to the request URI's authority unless the caller set one.
@@ -3833,6 +3851,7 @@ mod tests {
             watched: super::Watched {
                 meter: None,
                 path: Some(ConnectionPath::new(now)),
+                remote: None,
             },
             form: Form::Origin,
             abandoned: Arc::default(),

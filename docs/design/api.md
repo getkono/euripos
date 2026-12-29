@@ -52,7 +52,7 @@ Requests and responses need a representation that interoperates with the rest of
 
 ### Choice
 
-1. `Client::send<B: Into<Body>>(&self, Request<B>) -> impl Future<Output = Result<Response<Body>, Error>> + Send + 'static`. `Body` implements `http_body::Body<Data = Bytes, Error = euripos::Error>`, is `Send + Sync + Unpin` but neither `UnwindSafe` nor `RefUnwindSafe`, and converts from `Bytes`, `Vec<u8>`, `&'static [u8]`, `String`, `&'static str` and `()`; `Body::empty()` and `Default` give an empty body. The reqwest-parity additions to `Body` (`wrap` for a streaming request body, `from_json`, `from_form` for a URL-encoded form, `From<Form>` for a `multipart/form-data` body of `Part`s, and the `chunk`, `bytes`, `text` and `json` readers) are designed in [parity.md](parity.md).
+1. `Client::send<B: Into<Body>>(&self, Request<B>) -> impl Future<Output = Result<Response<Body>, Error>> + Send + 'static`. `Body` implements `http_body::Body<Data = Bytes, Error = euripos::Error>`, is `Send + Sync + Unpin` but neither `UnwindSafe` nor `RefUnwindSafe`, and converts from `Bytes`, `Vec<u8>`, `&'static [u8]`, `String`, `&'static str` and `()`; `Body::empty()` and `Default` give an empty body. The reqwest-parity additions to `Body` (`wrap` for a streaming request body, `from_json`, `from_form` for a URL-encoded form, `From<Form>` for a `multipart/form-data` body of `Part`s, and the `chunk`, `bytes`, `text` and `json` readers) are designed in [parity.md](parity.md). What `http::Response` has no field for, the URL that answered and the server's address, is a `ResponseInfo` in its extensions ([parity.md](parity.md), "Final URL and remote address").
 
 ### Rationale
 
@@ -311,7 +311,7 @@ Refusing requests while suspended (option 2) would break background work, and ev
 
 `client::tests::tls::an_h2_connection_is_not_shared_across_a_suspend_or_a_resume` covers HTTP/2.
 
-Coverage gaps: what a real freeze does to sockets, and the calls made from an app's lifecycle callbacks, on Android (#217) and iOS (#139). No test covers a request that waits for another one's HTTP/2 handshake while the client is suspended or resumed: it counts as in flight, and uses that connection.
+Coverage gaps: what a real freeze does to sockets, and the calls made from an app's lifecycle callbacks, on Android (#217) and iOS (#232, once the verification app makes the calls, #271). No test covers a request that waits for another one's HTTP/2 handshake while the client is suspended or resumed: it counts as in flight, and uses that connection.
 
 ## Configuration
 
