@@ -119,7 +119,7 @@ From a report:
   - `ipv4()` on a network that reaches IPv6 and has a NAT64 prefix, `Unknown`: 464XLAT may carry IPv4 over it. API 29 does not tell the prefix, so there it is `Unknown` on every network that reaches only IPv6.
 - `proxy()`: as "Proxy" below.
 
-Until the capabilities or the link properties arrive, the facts they give are `Unknown`; with no default network, both IP versions are `Unavailable` and the rest `Unknown`.
+Until the capabilities or the link properties arrive, the facts they give are `Unknown`, and so is a version the routes do not reach while the capabilities have not said whether the network is a VPN; with no default network, both IP versions are `Unavailable` and the rest `Unknown`.
 
 ### Rationale
 
@@ -139,7 +139,16 @@ Coverage gap: no network without the capability, nor a satellite one, has been s
 
 ### Validated by
 
-On the emulator: `platform::android::tests::no_default_network_routes_nothing_and_names_nothing`, `a_network_is_named_by_its_handle`, `facts_not_yet_reported_are_unknown`, `transports_map_to_interface_kinds`, `capabilities_map_to_metering`, `data_saver_constrains_metered_networks_only`, `a_satellite_or_bandwidth_constrained_network_is_ultra_constrained`, `default_routes_map_to_ip_availability`, `a_version_a_vpn_routes_in_part_or_not_at_all_is_unknown`, `ipv4_is_unknown_where_464xlat_may_carry_it`, `the_end_of_a_block_on_the_same_network_counts_as_a_resume`, `the_proxy_fact_follows_the_reported_settings`. Reports from a real callback, on the emulator: the `verify-android` CI job's `facts`, `metering`, `network-change` and `proxy` scenarios. On a phone: #55.
+On the emulator: `platform::android::tests::no_default_network_routes_nothing_and_names_nothing`, `a_network_is_named_by_its_handle`, `facts_not_yet_reported_are_unknown`, `transports_map_to_interface_kinds`, `capabilities_map_to_metering`, `data_saver_constrains_metered_networks_only`, `a_satellite_or_bandwidth_constrained_network_is_ultra_constrained`, `default_routes_map_to_ip_availability`, `a_version_a_vpn_routes_in_part_or_not_at_all_is_unknown`, `ipv4_is_unknown_where_464xlat_may_carry_it`, `the_end_of_a_block_on_the_same_network_counts_as_a_resume`, `the_proxy_fact_follows_the_reported_settings`. Reports from a real callback, on the emulator: the `verify-android` CI job's `facts`, `metering`, `network-change` and `proxy` scenarios. On a phone: #55. Behind a `VpnService`, by hand on the emulator with a throwaway app, on API 29 and 37.2, as the `facts` scenario read them:
+
+| The VPN routes | `ipv4()` | `ipv6()` |
+|---|---|---|
+| `0.0.0.0/1` and `128.0.0.0/1` | `Available` | `Unavailable` |
+| `10.200.0.0/16` | `Unknown` | `Unavailable` |
+| `10.200.0.0/16`, with `allowFamily(AF_INET6)` | `Unknown` | `Unknown` |
+| `10.200.0.0/16`, `2000::/4` and `3000::/4` | `Unknown` | `Available` |
+| `0.0.0.0/0` without `192.168.0.0/16`, on API 37.2 | `Available` | `Unavailable` |
+| `0.0.0.0/1` without `128.0.0.0/1`, on API 37.2 | `Unknown` | `Unavailable` |
 
 ## Per-network sockets
 
