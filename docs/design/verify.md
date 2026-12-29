@@ -73,7 +73,7 @@ Both checks judge the connections that carried their requests, as the fault serv
 
 iOS may close a suspended app's sockets, the fault server's among them, so `suspend-resume` is skipped there without `origin` rather than blame the client for it.
 
-`request-after-lifecycle-events` needs an app that passes its moves to the background and back on ("Entry points"), which it says with `lifecycle_events`; elsewhere it is skipped. Its timings are `suspend_arrived` and `resume_arrived`, counted from the instruction, `frozen`, and `recovery`. `frozen` is how long the process did not run, 0 when the system never froze the app: the events still arrived, but the pass then says nothing of a freeze. The step timeout counts only the time the process runs, because an event may arrive after the thread that waits for it does. Without `origin` the check also fails when the request after the resume used the connection from before, which only the suite's own server can tell.
+`request-after-lifecycle-events` needs an app that passes its moves to the background and back on ("Entry points"), which it says with `lifecycle_events`; elsewhere it is skipped. Its timings are `suspend_arrived` and `resume_arrived`, counted from the instruction, `frozen`, and `recovery`. `frozen` is how long the process did not run, counting only gaps of 5 s or more, the least that counts as a suspend. At 0 no such freeze was seen: the events still arrived, but the pass then says nothing of a freeze. The step timeout counts only the time the process runs, because an event may arrive after the thread that waits for it does. Without `origin` the check also fails when the request after the resume used the connection from before, which only the suite's own server can tell.
 
 The report holds the platform, its version, the device, the architecture, the revision, the start time, the outcome, and each check with its scenario, outcome, detail, duration and timings. The run failed if a check did, passed if none failed and one passed, and is skipped otherwise. A run that cannot start is a failed report with an `error`. iOS tells a process neither its version nor its model without Objective-C, so its app passes `os_version` and `device`. The revision is `EURIPOS_VERIFY_REVISION` when the suite is compiled; `mise run verify` sets it, and the apps' builds must too, or it is `unknown`.
 
@@ -95,7 +95,7 @@ A built-in host would put a dependency on someone's server in every run and send
 
 The steps of `wpad` and `windows-settings` run against a scripted device in their unit tests (`scenarios::wpad::tests`, `scenarios::windows_settings::tests`); neither has run on a real one (#218).
 
-Coverage gaps, which need a device or an app: outside Android, metering and constraint following a setting, and a proxy or a PAC script set while the suite runs; the detection of a real suspend, on any platform. `scenarios::suspend_resume::tests` plays the app whose events suspend and resume the client, or do not arrive.
+Coverage gaps, which need a device or an app: outside Android, metering and constraint following a setting, and a proxy or a PAC script set while the suite runs; the detection of a real suspend, on any platform. `scenarios::suspend_resume::tests` plays the app whose events suspend and resume the client, or do not arrive, and scripts the wall clock and the events for the wait: `frozen`, and the timeout counted in ticks. No run asserts `frozen` after a real freeze.
 
 ## Entry points
 

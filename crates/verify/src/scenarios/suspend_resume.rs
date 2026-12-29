@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::check::{
     Context, Stop, Verdict, facts, failed, get_ok, loopback_client, passed, skipped,
 };
-use crate::lifecycle::{self, Lifecycle};
+use crate::lifecycle::{self, Lifecycle, Watch};
 use crate::server::FaultServer;
 
 /// How often the wall clock is read while waiting for a suspend.
@@ -83,32 +83,8 @@ async fn after_events(context: &Context<'_>, lifecycle: &Lifecycle) -> Verdict {
         "Put the app in the background until the system freezes it, for at least 15 seconds; \
          then bring it back",
     );
-    // Counted in ticks, which a frozen process does not take: after a freeze
-    // longer than the timeout, the event that ends it may be yet to arrive.
-    let mut waited = Duration::ZERO;
-    let mut frozen = Duration::ZERO;
-    let mut before = told;
-    let (background, foreground) = loop {
-        let seen = watch.seen();
-        if let (Some(background), Some(foreground)) = (seen.background, seen.foreground) {
-            break (background, foreground);
-        }
-        if waited >= context.settings.step_timeout() {
-            let missing = match seen.background {
-                None => "the app passed no move to the background on",
-                Some(_) => "the app went to the background and passed no return on",
-            };
-            return failed(format!(
-                "{missing} within {} s of the instruction",
-                context.settings.step_timeout_secs
-            ));
-        }
-        tokio::time::sleep(TICK).await;
-        waited += TICK;
-        let now = SystemTime::now();
-        frozen += away(before, now).unwrap_or_default();
-        before = now;
-    };
+    let timeout = context.settings.step_timeout();
+    let (seen, frozen) = both_events(&watch, timeout, told, SystemTime::now).await?;
     network_is_back(context).await?;
     let start = Instant::now();
     let status = get_ok(&client, url).await?;
@@ -121,6 +97,7 @@ async fn after_events(context: &Context<'_>, lifecycle: &Lifecycle) -> Verdict {
         return failed("the request after the resume used the connection from before the suspend");
     }
     let since_told = |event: SystemTime| event.duration_since(told).unwrap_or_default();
+    let (background, foreground) = seen;
     Ok(passed(format!(
         "suspended and resumed by the app's events, then {url} answered {status}"
     ))
@@ -128,6 +105,43 @@ async fn after_events(context: &Context<'_>, lifecycle: &Lifecycle) -> Verdict {
     .timing("resume_arrived", since_told(foreground))
     .timing("frozen", frozen)
     .timing("recovery", recovery))
+}
+
+/// Waits until `watch` has seen the app leave and come back. Returns when each
+/// event arrived, and how long the process was frozen since `told`, by the wall
+/// clock `now` reads once a tick.
+async fn both_events(
+    watch: &Watch<'_>,
+    timeout: Duration,
+    told: SystemTime,
+    mut now: impl FnMut() -> SystemTime,
+) -> Result<((SystemTime, SystemTime), Duration), Stop> {
+    // Counted in ticks, which a frozen process does not take: after a freeze
+    // longer than the timeout, the event that ends it may be yet to arrive.
+    let mut waited = Duration::ZERO;
+    let mut frozen = Duration::ZERO;
+    let mut before = told;
+    loop {
+        let seen = watch.seen();
+        if let (Some(background), Some(foreground)) = (seen.background, seen.foreground) {
+            return Ok(((background, foreground), frozen));
+        }
+        if waited >= timeout {
+            let missing = match seen.background {
+                None => "the app passed no move to the background on",
+                Some(_) => "the app went to the background and passed no return on",
+            };
+            return failed(format!(
+                "{missing} within {} s of the instruction",
+                timeout.as_secs()
+            ));
+        }
+        tokio::time::sleep(TICK).await;
+        waited += TICK;
+        let after = now();
+        frozen += away(before, after).unwrap_or_default();
+        before = after;
+    }
 }
 
 /// A skip where a suspend may take the server a check would use with it.
@@ -199,9 +213,9 @@ fn away(before: SystemTime, after: SystemTime) -> Option<Duration> {
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use super::{AWAY, TICK, after_events, away, request_after_events};
+    use super::{AWAY, TICK, after_events, away, both_events, request_after_events};
     use crate::Settings;
-    use crate::check::{Context, Stop, Verdict};
+    use crate::check::{Context, Stop, Verdict, loopback_client};
     use crate::lifecycle::Lifecycle;
 
     /// The check on the suite's own server, in an app that makes `moves` as it
@@ -242,6 +256,69 @@ mod tests {
                 "{verdict:?}"
             );
         }
+    }
+
+    /// Waits up to three ticks, on tokio's paused clock, in an app whose wall
+    /// clock moves by each of `ticks` in turn, and which makes the move beside
+    /// it at the end of that tick. Returns how long it was frozen and how many
+    /// ticks were taken.
+    async fn wait_three_ticks(
+        ticks: &[(Duration, Option<bool>)],
+    ) -> (Result<Duration, Stop>, usize) {
+        let lifecycle = Lifecycle::new();
+        let watch = lifecycle.watch(loopback_client());
+        let told = SystemTime::now();
+        let mut wall = told;
+        let mut taken = 0;
+        let waited = both_events(&watch, 3 * TICK, told, || {
+            let (passed, to) = ticks.get(taken).copied().unwrap_or((TICK, None));
+            taken += 1;
+            wall += passed;
+            if let Some(to) = to {
+                lifecycle.moved(to);
+            }
+            wall
+        })
+        .await;
+        (waited.map(|(_, frozen)| frozen), taken)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn events_that_arrive_while_the_check_waits_are_seen() {
+        // The last one arrives as the timeout does.
+        let ticks = [(TICK, Some(false)), (TICK, None), (TICK, Some(true))];
+        let (frozen, taken) = wait_three_ticks(&ticks).await;
+        assert!(matches!(frozen, Ok(Duration::ZERO)), "{frozen:?}");
+        assert_eq!(taken, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_ticks_count_towards_the_timeout() {
+        let hour = Duration::from_secs(3600);
+        let ticks = [(TICK, Some(false)), (TICK + hour, None), (TICK, Some(true))];
+        let (frozen, _) = wait_three_ticks(&ticks).await;
+        assert!(matches!(frozen, Ok(frozen) if frozen == hour), "{frozen:?}");
+
+        let (missing, taken) = wait_three_ticks(&ticks[..2]).await;
+        assert!(
+            matches!(&missing, Err(Stop::Failed(why)) if why.contains("no return on within 3 s")),
+            "{missing:?}"
+        );
+        assert_eq!(taken, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn frozen_adds_up_the_long_gaps_and_leaves_out_the_short_ones() {
+        let ticks = [
+            (TICK + AWAY, Some(false)),
+            (TICK + AWAY / 2, None),
+            (TICK + 2 * AWAY, Some(true)),
+        ];
+        let (frozen, _) = wait_three_ticks(&ticks).await;
+        assert!(
+            matches!(frozen, Ok(frozen) if frozen == 3 * AWAY),
+            "{frozen:?}"
+        );
     }
 
     #[tokio::test]
