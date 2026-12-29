@@ -36,6 +36,11 @@ fn handle_for(network: Option<NetworkId>, last: u64) -> Option<u64> {
 /// Query `name`'s HTTPS records on the network `handle` names; 0
 /// (`NETWORK_UNSPECIFIED`) is the process's default network.
 async fn query_on(handle: u64, name: &str) -> Option<Answer> {
+    answered(send(handle, name)?).await
+}
+
+/// Send the query [`query_on`] waits for.
+fn send(handle: u64, name: &str) -> Option<Pending> {
     let name = CString::new(name).ok()?;
     let class = c_int::from(CLASS_IN);
     let kind = c_int::from(TYPE_HTTPS);
@@ -53,7 +58,11 @@ async fn query_on(handle: u64, name: &str) -> Option<Answer> {
         unsafe { android_res_cancel(fd) };
         return None;
     };
-    let mut pending = Pending(Some(registered));
+    Some(Pending(Some(registered)))
+}
+
+/// The answer to the query `pending`. Dropping the future cancels it.
+async fn answered(mut pending: Pending) -> Option<Answer> {
     // The guard is dropped at once: the descriptor is read once, below.
     drop(pending.0.as_ref()?.readable().await.ok()?);
     // Deregistered from the runtime before `android_res_nresult` closes it.
@@ -108,9 +117,13 @@ unsafe extern "C" {
 
 #[cfg(test)]
 mod tests {
+    use std::future::{Future as _, poll_fn};
+    use std::os::fd::AsRawFd as _;
+    use std::path::{Path, PathBuf};
+    use std::task::Poll;
     use std::time::Duration;
 
-    use super::{handle_for, query_https, query_on};
+    use super::{answered, handle_for, query_https, query_on, send};
     use crate::NetworkId;
 
     // A query for one network is never put to another, so its answer is
@@ -152,10 +165,35 @@ mod tests {
         assert_eq!(query_on(0, "exa\0mple.com").await, None);
     }
 
+    /// What the descriptor `fd` is open on: a socket's name is its own, while
+    /// the number may be given to another as soon as it is closed.
+    fn open_on(fd: &str) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()
+    }
+
+    /// Whether the process has a descriptor open on `socket`.
+    fn is_open(socket: &Path) -> bool {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("the process's descriptors")
+            .filter_map(|entry| open_on(entry.ok()?.file_name().to_str()?))
+            .any(|open| open == socket)
+    }
+
+    // `android_res_cancel` closes the query's socket, which is how the
+    // resolver learns that nobody waits, and nothing else would close it.
     #[tokio::test]
     async fn a_dropped_query_is_cancelled() {
-        let query = query_https(None, "euripos.invalid");
-        // Polled once so the query is sent and registered, then dropped.
-        let _ = tokio::time::timeout(Duration::ZERO, query).await;
+        let pending = send(0, "euripos.invalid").expect("the query is sent");
+        let fd = pending.0.as_ref().expect("a query in flight").as_raw_fd();
+        let socket = open_on(&fd.to_string()).expect("a socket");
+        assert!(is_open(&socket));
+        // Boxed, so that `drop` drops the future and not a reference to it.
+        let mut answer = Box::pin(answered(pending));
+        // Polled once: the runtime has had no turn to see an answer.
+        let polled = poll_fn(|cx| Poll::Ready(answer.as_mut().poll(cx).is_pending())).await;
+        assert!(polled, "the query is in flight");
+        assert!(is_open(&socket));
+        drop(answer);
+        assert!(!is_open(&socket), "the query was left open");
     }
 }

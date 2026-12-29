@@ -594,8 +594,52 @@ mod tests {
         );
     }
 
-    // Whatever the host is configured with, the platform gives at least one
-    // route, the origin directly where it has nothing to say, or an error.
+    // The environment is the process's, so a second one that has it runs the
+    // test again.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_platform_gives_the_route_it_is_configured_with() {
+        const NAME: &str = "proxy::tests::the_platform_gives_the_route_it_is_configured_with";
+        const CHILD: &str = "EURIPOS_TEST_PROXY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            for (tls, host, expected) in [
+                (true, "example.com", hop("secure.example", 3128)),
+                (false, "example.com", hop("plain.example", 8080)),
+                (true, "direct.example", None),
+            ] {
+                let routes = Setting::System.routes(tls, host, 443).await.expect("ok");
+                assert_eq!(routes, [expected], "{tls} {host}");
+            }
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .env("https_proxy", "http://secure.example:3128")
+            .env("http_proxy", "http://plain.example:8080")
+            .env("no_proxy", "direct.example")
+            .env_remove("REQUEST_METHOD")
+            .output()
+            .expect("the second process runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{output:?}"
+        );
+    }
+
+    // No callback runs outside an app, so there is no proxy to report.
+    #[cfg(target_os = "android")]
+    #[tokio::test]
+    async fn the_platform_gives_the_origin_directly_where_it_reports_nothing() {
+        let routes = Setting::System.routes(true, "example.com", 443).await;
+        assert_eq!(routes.expect("ok"), [None]);
+    }
+
+    // What the machine is configured with is not known here, so this holds
+    // only that there is a route or an error. `tests/system_proxy.rs`
+    // configures a proxy, on the runners it may change, and sees it used.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[tokio::test]
     async fn the_platform_never_gives_no_route() {
         match Setting::System.routes(true, "example.com", 443).await {
