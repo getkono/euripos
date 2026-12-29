@@ -39,8 +39,10 @@ const SEND_WINDOW: usize = 256 * 1024;
 /// what [`is_held`] names: that one goes on, and `held` is told the reason.
 /// Dropping the future cancels the connection.
 pub(crate) async fn connect(host: &str, port: u16, held: &Held) -> Result<Stream, Error> {
-    let mut stream =
-        Stream::open(host, port).map_err(|error| Error::with_source(ErrorKind::Connect, error))?;
+    // It leaves a string autoreleased (docs/design/network-context.md, "Apple
+    // monitor").
+    let mut stream = with_autorelease_pool(|| Stream::open(host, port))
+        .map_err(|error| Error::with_source(ErrorKind::Connect, error))?;
     let mut told = None;
     poll_fn(|cx| {
         let ready = stream.poll_ready(cx);
@@ -337,16 +339,13 @@ impl Stream {
 
     /// The address the connection sends to. `None` once it is over.
     fn peer(&self) -> Option<IpAddr> {
-        // One of these calls autoreleases a string.
-        with_autorelease_pool(|| {
-            // SAFETY: the connection is live, and each copied object is owned
-            // here and live for the call it is given to.
-            unsafe {
-                let path = Owned::new(ffi::nw_connection_copy_current_path(self.connection.0))?;
-                let peer = Owned::new(ffi::nw_path_copy_effective_remote_endpoint(path.0))?;
-                endpoint_address(peer.0)
-            }
-        })
+        // SAFETY: the connection is live, and each copied object is owned here
+        // and live for the call it is given to.
+        unsafe {
+            let path = Owned::new(ffi::nw_connection_copy_current_path(self.connection.0))?;
+            let peer = Owned::new(ffi::nw_path_copy_effective_remote_endpoint(path.0))?;
+            endpoint_address(peer.0)
+        }
     }
 
     /// A report of what the connection transfers from now on.
@@ -1003,11 +1002,52 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    pub(crate) async fn a_peer_on_this_host_has_no_round_trip_time() {
+    async fn a_peer_on_this_host_has_no_round_trip_time() {
         let (mut stream, _peer) = connected().await;
         assert_eq!(stream.peer(), Some(std::net::Ipv4Addr::LOCALHOST.into()));
         assert_eq!(round_trip_time(&mut stream), Poll::Ready(None));
         assert!(!stream.transfers.collecting);
+    }
+
+    /// Reads a connection's round-trip time, one step at a time: `step` is
+    /// told of each before it is made. For the check for missing autorelease
+    /// pools (`platform::apple::tests::pools`).
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn read_a_round_trip_time(step: fn(&str)) {
+        step("connect to an address");
+        let (mut stream, _peer) = connected().await;
+        step("read the peer's address");
+        assert!(stream.peer().is_some());
+        step("read the peer's address again");
+        assert!(stream.peer().is_some());
+        step("ask for the round-trip time");
+        assert_eq!(round_trip_time(&mut stream), Poll::Ready(None));
+        // What it goes on to do for a peer on another host.
+        step("collect a report");
+        collected(&mut stream).await;
+        step("drop the connection");
+        drop(stream);
+    }
+
+    /// Opens a connection to an address and one to a name, as [`connect`]
+    /// does but with no autorelease pool, one step at a time as above.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_with_no_pool(step: fn(&str)) {
+        for (host, kind) in [("127.0.0.1", "an address"), ("localhost", "a name")] {
+            step(&format!("make an endpoint of {kind}"));
+            let name = std::ffi::CString::new(host).unwrap();
+            // SAFETY: both strings are NUL-terminated and outlive the call;
+            // the endpoint returned is owned here.
+            let endpoint = super::Owned::new(unsafe {
+                ffi::nw_endpoint_create_host(name.as_ptr(), c"9".as_ptr())
+            });
+            assert!(endpoint.is_some());
+            drop(endpoint);
+            step(&format!("open a connection to {kind}"));
+            let stream = Stream::open(host, 9).unwrap();
+            step(&format!("drop the connection to {kind}"));
+            drop(stream);
+        }
     }
 
     #[tokio::test]

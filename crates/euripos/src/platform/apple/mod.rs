@@ -282,11 +282,38 @@ mod tests {
             });
         }
 
+        /// Say on a line past the harness's capture that `what` is called next,
+        /// and on which thread, as the runtime's reports name theirs. A pool
+        /// first has the object set aside reported, under the line of the
+        /// call that left it.
+        fn calling(what: &str) {
+            with_autorelease_pool(|| ());
+            // SAFETY: has no requirements.
+            let thread = unsafe { libc::pthread_self() };
+            let line = format!("calling: {what}, thread {thread:#x}\n");
+            io::stderr().write_all(line.as_bytes()).unwrap();
+        }
+
+        fn block_on<T>(future: impl Future<Output = T>) -> T {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(future)
+        }
+
+        // Tells which call leaves the string that `connect` has a pool for.
+        // Nothing is asserted of it: a later macOS may leave none.
+        #[test]
+        #[ignore = "leaks; run by no_framework_call_needs_an_autorelease_pool"]
+        fn a_connection_opened_with_no_pool() {
+            on_a_thread_with_no_pool(|| connection::tests::open_with_no_pool(calling));
+        }
+
         // One call or more into each framework, each on a thread where the
         // last object is reported too, and each made twice, which tells what
-        // only the first leaves from what every one does. A line past the
-        // harness's capture names the call before its reports, and its thread
-        // as they do: a report from another one is of a framework's own.
+        // only the first leaves from what every one does. A report from
+        // another thread than its `calling` line names is of a framework's own.
         #[test]
         #[ignore = "run by no_framework_call_needs_an_autorelease_pool"]
         fn each_framework_call_on_its_own_thread() {
@@ -295,17 +322,12 @@ mod tests {
                     "connection",
                     connection::tests::bytes_go_both_ways_and_each_end_sees_the_other_close,
                 ),
-                (
-                    "round-trip time",
-                    connection::tests::a_peer_on_this_host_has_no_round_trip_time,
-                ),
+                ("round-trip time", || {
+                    block_on(connection::tests::read_a_round_trip_time(calling));
+                }),
                 ("DNS query", dnssd::tests::a_query_completes),
                 ("path monitor", || {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .unwrap();
-                    assert!(runtime.block_on(network_source()).is_some());
+                    assert!(block_on(network_source()).is_some());
                 }),
                 (
                     "PAC script",
@@ -318,11 +340,8 @@ mod tests {
             ];
             for (name, call) in calls {
                 on_a_thread_with_no_pool(move || {
-                    // SAFETY: has no requirements.
-                    let thread = unsafe { libc::pthread_self() };
                     for time in ["first", "second"] {
-                        let line = format!("calling: {name}, {time} time, thread {thread:#x}\n");
-                        io::stderr().write_all(line.as_bytes()).unwrap();
+                        calling(&format!("{name}, {time} time"));
                         call();
                     }
                 });
@@ -342,6 +361,22 @@ mod tests {
                 "platform::apple::tests::pools::objects_autoreleased_around_a_pool",
             ]);
             assert_eq!(control.matches(REPORT).count(), 2, "{control}");
+
+            let bare = run(&[
+                "--ignored",
+                "--exact",
+                "platform::apple::tests::pools::a_connection_opened_with_no_pool",
+            ]);
+            assert!(
+                bare.contains("calling: drop the connection to a name"),
+                "{bare}"
+            );
+            for line in bare.lines() {
+                if line.contains("calling: ") || line.contains(REPORT) {
+                    let line = format!("opened with no pool: {line}\n");
+                    io::stderr().write_all(line.as_bytes()).unwrap();
+                }
+            }
 
             let mut log = run(&[
                 "--ignored",
