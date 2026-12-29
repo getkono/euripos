@@ -3,7 +3,8 @@
 //! Platform code lives in one module per platform behind `cfg(target_os)`;
 //! the rest of the crate branches on the capabilities reported here.
 
-use std::sync::Arc;
+use std::io;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(not(any(
     target_os = "linux",
     target_os = "android",
@@ -390,6 +391,53 @@ pub(crate) struct Race<'a> {
     pub(crate) records: bool,
 }
 
+/// Why the system holds back connection attempts that it may still let go on:
+/// it asks the user to allow them, or brings up what carries them. Only
+/// Network.framework says so; elsewhere no attempt is held.
+#[derive(Debug, Default)]
+pub(crate) struct Held(Mutex<HeldState>);
+
+#[derive(Debug, Default)]
+struct HeldState {
+    /// The last reason given, unless the attempt it was given for went on.
+    reason: Option<io::Error>,
+    /// It was given since [`Held::is_new`] was asked last.
+    new: bool,
+}
+
+impl Held {
+    fn lock(&self) -> MutexGuard<'_, HeldState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records that an attempt is held for `reason`, or no longer.
+    #[cfg_attr(
+        not(any(test, target_os = "macos", target_os = "ios")),
+        expect(dead_code, reason = "only Network.framework holds an attempt")
+    )]
+    pub(crate) fn set(&self, reason: Option<io::Error>) {
+        let mut state = self.lock();
+        state.new = reason.is_some();
+        state.reason = reason;
+    }
+
+    /// Whether an attempt was held since this was asked last.
+    pub(crate) fn is_new(&self) -> bool {
+        std::mem::take(&mut self.lock().new)
+    }
+
+    /// `error`, with why an attempt was still held as its cause where it is a
+    /// timeout.
+    pub(crate) fn explain(&self, error: crate::Error) -> crate::Error {
+        match (error.kind(), self.lock().reason.take()) {
+            (kind @ crate::ErrorKind::Timeout(_), Some(reason)) => {
+                crate::Error::with_source(kind, reason)
+            }
+            _ => error,
+        }
+    }
+}
+
 /// Open a TCP connection to `host` (a name or an IP address) on `port`.
 ///
 /// With sockets, the host is resolved by the system resolver and each
@@ -402,6 +450,7 @@ pub(crate) async fn connect(
     host: &str,
     port: u16,
     race: Option<Race<'_>>,
+    _held: &Held,
 ) -> Result<Stream, crate::Error> {
     let Some(race) = race else {
         return connect_in_order(host, port).await;
@@ -419,13 +468,15 @@ pub(crate) async fn connect(
 
 /// Open a TCP connection to `host` on `port` through Network.framework, which
 /// resolves the name and races its addresses itself, with or without `race`.
+/// `held` is told while the system holds the connection back.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) async fn connect(
     host: &str,
     port: u16,
     _race: Option<Race<'_>>,
+    held: &Held,
 ) -> Result<Stream, crate::Error> {
-    apple::connect(host, port).await
+    apple::connect(host, port, held).await
 }
 
 /// Connect to each address of `host` in turn.
