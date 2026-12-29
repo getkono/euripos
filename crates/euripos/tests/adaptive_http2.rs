@@ -56,7 +56,9 @@ async fn origin(name: &str) -> (SocketAddr, Certificate, JoinHandle<u32>) {
         tls.read_exact(&mut settings).await.expect("the settings");
         // Six bytes each, of which 4 is the initial window size.
         settings
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .find(|setting| setting[..2] == [0, 4])
             .and_then(|setting| setting.last_chunk().copied())
             .map(u32::from_be_bytes)

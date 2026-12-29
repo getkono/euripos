@@ -43,6 +43,7 @@ A connection whose PING is not answered closes. Its requests fail as `ErrorKind:
 - The first connection on a network the client knows nothing of has hyper's settings, and keeps them for as long as it lives, unless the app gave a prior (`Client::seed_network_quality`).
 - On Windows the round-trip time is unknown, so only a prior turns any of it on.
 - Where metering is unknown, as on Linux without NetworkManager, no PING is sent.
+- A network that becomes metered without changing, as `TemporarilyUnmetered` allows, keeps the PINGs of the connections already open.
 - hyper counts only what it receives. During a long upload the server may have nothing to say, so a PING is sent although the upload moves, and it waits behind what the system's send buffer holds. An uplink that takes longer than the answer may take to drain that buffer loses a healthy connection.
 - A client may hold up to 19 MiB for each HTTP/2 connection whose responses nobody reads.
 
@@ -68,4 +69,4 @@ The keepalive finds a connection that died without a word, which today holds a r
 
 `crates/euripos/tests/adaptive_http2.rs` opens a connection through the public API with the setting on and off. It ends early on a host with no network.
 
-Coverage gaps: no netlab result, so no claim that any of this is faster (#277).
+Coverage gaps: no netlab result, so no claim that any of this is faster (#277), and no test sends a request on a dead connection through the public API: the keepalive tests drive hyper with the settings `Sizing` gives it.

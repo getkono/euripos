@@ -4498,7 +4498,9 @@ mod tests {
                 // SETTINGS, of which 4 is the initial window size.
                 4 => {
                     stream = payload
-                        .chunks_exact(6)
+                        .as_chunks::<6>()
+                        .0
+                        .iter()
                         .find(|setting| setting[..2] == [0, 4])
                         .and_then(|setting| setting.last_chunk().copied())
                         .map(u32::from_be_bytes);
