@@ -1,5 +1,5 @@
-//! The parts of Network.framework's, libdispatch's, Core Foundation's and
-//! `CFNetwork`'s C API the Apple platform calls, declared by hand
+//! The parts of Network.framework's, libdispatch's, Core Foundation's,
+//! `CFNetwork`'s and libobjc's C API the Apple platform calls, declared by hand
 //! (docs/adr/0003-apple-network-framework.md, "Bindings").
 //!
 //! Every Network.framework object is an opaque reference-counted pointer,
@@ -319,6 +319,14 @@ unsafe extern "C" {
     pub(crate) static kCFProxyTypeSOCKS: CFStringRef;
     pub(crate) static kCFProxyTypeAutoConfigurationURL: CFStringRef;
     pub(crate) static kCFProxyTypeAutoConfigurationJavaScript: CFStringRef;
+}
+
+// Exported by libobjc for compilers, which call these for `@autoreleasepool`
+// (Clang's "Objective-C Automatic Reference Counting", "Runtime support").
+#[link(name = "objc")]
+unsafe extern "C" {
+    pub(crate) fn objc_autoreleasePoolPush() -> *mut c_void;
+    pub(crate) fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
 
 // libdispatch is part of libSystem, which every binary links.

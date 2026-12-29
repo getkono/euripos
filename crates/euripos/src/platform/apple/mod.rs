@@ -34,6 +34,29 @@ pub(crate) async fn proxy_routes(
         .map_err(|error| crate::Error::with_source(crate::ErrorKind::Connect, error))?
 }
 
+/// Run `call` with an autorelease pool on this thread, which releases what
+/// the frameworks autorelease in it, also where it panics. tokio's threads
+/// have no pool of their own, so without one such an object stays until its
+/// thread ends (docs/design/network-context.md, "Apple monitor").
+///
+/// `call` returns nothing it borrowed from a framework: the pool may have been
+/// all that kept it. An object it owns outlives the pool.
+fn with_autorelease_pool<T>(call: impl FnOnce() -> T) -> T {
+    /// Pops the pool it was pushed as, once.
+    struct Pool(*mut std::ffi::c_void);
+    impl Drop for Pool {
+        fn drop(&mut self) {
+            // SAFETY: the pool was pushed below on this thread, which the
+            // guard never leaves, and those pushed since are popped: each is
+            // held by a call of this function that has returned or unwound.
+            unsafe { ffi::objc_autoreleasePoolPop(self.0) }
+        }
+    }
+    // SAFETY: may be called on any thread; the guard pops the pool.
+    let _pool = Pool(unsafe { ffi::objc_autoreleasePoolPush() });
+    call()
+}
+
 /// An owned reference to a Network.framework object, released on drop.
 struct Owned(ffi::nw_object_t);
 
@@ -173,7 +196,9 @@ mod tests {
         use std::io::{self, Read as _, Write as _};
         use std::process::{Command, Stdio};
 
-        use crate::platform::apple::{connection, dnssd, network_source, proxy};
+        use crate::platform::apple::{
+            connection, dnssd, network_source, proxy, with_autorelease_pool,
+        };
 
         /// How the Objective-C runtime begins its report of an object
         /// autoreleased with no pool in place.
@@ -184,8 +209,6 @@ mod tests {
             fn objc_getClass(name: *const c_char) -> *mut c_void;
             fn class_createInstance(class: *mut c_void, extra: usize) -> *mut c_void;
             fn objc_autorelease(object: *mut c_void) -> *mut c_void;
-            fn objc_autoreleasePoolPush() -> *mut c_void;
-            fn objc_autoreleasePoolPop(pool: *mut c_void);
         }
 
         /// What a new process of this test binary prints when it runs the
@@ -229,44 +252,52 @@ mod tests {
         /// aside, in case the caller claims it, and reports it only when the
         /// thread's next autorelease or pool moves it on. A thread that ends
         /// first releases it with no report, so a pool is pushed at the end.
-        fn on_a_thread_with_no_pool(call: fn()) {
+        fn on_a_thread_with_no_pool(call: impl FnOnce() + Send + 'static) {
             let thread = std::thread::spawn(move || {
                 call();
-                // SAFETY: the pool is popped once, on this thread.
-                unsafe { objc_autoreleasePoolPop(objc_autoreleasePoolPush()) }
+                with_autorelease_pool(|| ());
             });
             thread.join().unwrap();
         }
 
-        // Shows that the check below can fail: the runtime reports the first
-        // object and the last, which no pool holds, and not the one in the
-        // pool.
+        // Shows that the check below can fail, and that a pool ends with its
+        // call: the runtime reports the first object and the last, which no
+        // pool holds, and neither of those in a pool. A pool that a panic left
+        // in place would hold the last one too.
         #[test]
         #[ignore = "leaks two objects; run by no_framework_call_needs_an_autorelease_pool"]
         fn objects_autoreleased_around_a_pool() {
             on_a_thread_with_no_pool(|| {
                 autorelease(c"NSObject");
-                // SAFETY: the pool is popped once, on the thread that pushed
-                // it.
-                unsafe {
-                    let pool = objc_autoreleasePoolPush();
-                    autorelease(c"NSObject");
-                    objc_autoreleasePoolPop(pool);
-                }
+                with_autorelease_pool(|| autorelease(c"NSObject"));
+                let unwound = std::panic::catch_unwind(|| {
+                    with_autorelease_pool(|| {
+                        autorelease(c"NSObject");
+                        // As a panic does, without its message.
+                        std::panic::resume_unwind(Box::new(()))
+                    })
+                });
+                assert!(unwound.is_err_and(|panic| panic.is::<()>()));
                 autorelease(c"NSObject");
             });
         }
 
         // One call or more into each framework, each on a thread where the
-        // last object is reported too. A line past the harness's capture
-        // names the call before its reports.
+        // last object is reported too, and each made twice, which tells what
+        // only the first leaves from what every one does. A line past the
+        // harness's capture names the call before its reports, and its thread
+        // as they do: a report from another one is of a framework's own.
         #[test]
         #[ignore = "run by no_framework_call_needs_an_autorelease_pool"]
         fn each_framework_call_on_its_own_thread() {
-            let calls: [(&str, fn()); 5] = [
+            let calls: [(&str, fn()); 6] = [
                 (
                     "connection",
                     connection::tests::bytes_go_both_ways_and_each_end_sees_the_other_close,
+                ),
+                (
+                    "round-trip time",
+                    connection::tests::a_peer_on_this_host_has_no_round_trip_time,
                 ),
                 ("DNS query", dnssd::tests::a_query_completes),
                 ("path monitor", || {
@@ -286,9 +317,15 @@ mod tests {
                 ),
             ];
             for (name, call) in calls {
-                let line = format!("calling: {name}\n");
-                io::stderr().write_all(line.as_bytes()).unwrap();
-                on_a_thread_with_no_pool(call);
+                on_a_thread_with_no_pool(move || {
+                    // SAFETY: has no requirements.
+                    let thread = unsafe { libc::pthread_self() };
+                    for time in ["first", "second"] {
+                        let line = format!("calling: {name}, {time} time, thread {thread:#x}\n");
+                        io::stderr().write_all(line.as_bytes()).unwrap();
+                        call();
+                    }
+                });
             }
         }
 

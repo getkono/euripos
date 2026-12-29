@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
 
 use super::path::endpoint_address;
-use super::{NwError, Owned, ffi, queue};
+use super::{NwError, Owned, ffi, queue, with_autorelease_pool};
 use crate::platform::{ConnectionPath, Held, PathState, RoundTrip};
 use crate::{Error, ErrorKind};
 
@@ -337,13 +337,16 @@ impl Stream {
 
     /// The address the connection sends to. `None` once it is over.
     fn peer(&self) -> Option<IpAddr> {
-        // SAFETY: the connection is live, and each copied object is owned here
-        // and live for the call it is given to.
-        unsafe {
-            let path = Owned::new(ffi::nw_connection_copy_current_path(self.connection.0))?;
-            let peer = Owned::new(ffi::nw_path_copy_effective_remote_endpoint(path.0))?;
-            endpoint_address(peer.0)
-        }
+        // One of these calls autoreleases a string.
+        with_autorelease_pool(|| {
+            // SAFETY: the connection is live, and each copied object is owned
+            // here and live for the call it is given to.
+            unsafe {
+                let path = Owned::new(ffi::nw_connection_copy_current_path(self.connection.0))?;
+                let peer = Owned::new(ffi::nw_path_copy_effective_remote_endpoint(path.0))?;
+                endpoint_address(peer.0)
+            }
+        })
     }
 
     /// A report of what the connection transfers from now on.
@@ -1000,7 +1003,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn a_peer_on_this_host_has_no_round_trip_time() {
+    pub(crate) async fn a_peer_on_this_host_has_no_round_trip_time() {
         let (mut stream, _peer) = connected().await;
         assert_eq!(stream.peer(), Some(std::net::Ipv4Addr::LOCALHOST.into()));
         assert_eq!(round_trip_time(&mut stream), Poll::Ready(None));
