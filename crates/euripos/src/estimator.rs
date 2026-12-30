@@ -1,5 +1,6 @@
 //! The network quality estimator: what the client has measured on each
-//! network it was on. It only observes: nothing in the client acts on it.
+//! network it was on. It only observes. A client that asks for it sets its
+//! HTTP/2 connections up by the estimates (docs/adr/0004-http2-flow-control.md).
 //!
 //! A transport feeds it [`Sample`]s through [`Estimator::record`]. The TCP one
 //! does so from [`Observed`], the stream under every connection, and
@@ -17,9 +18,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 
-use crate::NetworkId;
 use crate::monitor::{NetworkMonitor, Stay};
 use crate::platform::RoundTrip;
+use crate::{NetworkFacts, NetworkId};
 
 /// How long until a sample counts half as much as a new one: the value
 /// Chromium's estimator uses. This and the constants below are placeholders
@@ -317,11 +318,16 @@ impl Estimator {
 /// The network the monitor has published, without waiting for its first
 /// reading: this runs where the thread must not block.
 pub(crate) fn current_network() -> Option<NetworkId> {
+    current_facts()?.network()
+}
+
+/// The facts the monitor has published, without waiting either.
+pub(crate) fn current_facts() -> Option<NetworkFacts> {
     let mut watcher = NetworkMonitor::watch();
     // A new watcher has the latest reading still to give, so one poll gives
     // it.
     match pin!(watcher.next()).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(facts) => facts?.network(),
+        Poll::Ready(facts) => facts,
         Poll::Pending => None,
     }
 }

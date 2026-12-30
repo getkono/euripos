@@ -456,7 +456,7 @@ Coverage gaps: no test connects to an address with an IPv6 zone, or meets a pinn
 | Tower connector layers | Exclude | They make the connector and its stream type public, and both differ per platform |
 | `deflate` | Exclude | Servers disagree on whether it means zlib or raw deflate (RFC 9110 §8.4.1.2), and gzip is the same compression without the doubt |
 | HTTP/1 parser leniency | Exclude | Accepting malformed heads is how two parsers come to disagree about where a message ends, which is request and response smuggling |
-| Manual HTTP/2 window and keepalive | Exclude | The right value changes with the path, so the client sizes them, with evidence (#22, #104); a constant is right on one network |
+| Manual HTTP/2 window and keepalive | Exclude | The right value changes with the path, so the client sizes them, off by default until there is evidence (`adaptive_http2`, #277; #104); a constant is right on one network |
 
 ### Rationale
 

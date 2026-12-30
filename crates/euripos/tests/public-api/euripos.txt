@@ -278,6 +278,7 @@ impl !core::panic::unwind_safe::RefUnwindSafe for euripos::Client
 impl !core::panic::unwind_safe::UnwindSafe for euripos::Client
 pub struct euripos::ClientBuilder
 impl euripos::ClientBuilder
+pub fn euripos::ClientBuilder::adaptive_http2(self, bool) -> Self
 pub fn euripos::ClientBuilder::build(self) -> euripos::Client
 pub fn euripos::ClientBuilder::connect_timeout(self, core::time::Duration) -> Self
 pub fn euripos::ClientBuilder::cookie_store(self, bool) -> Self

@@ -51,7 +51,7 @@ A `429` or `503` with no body gives its connection back before the wait, so the 
 |---|---|---|
 | `NetworkChanged` | yes | none |
 | `Timeout` of kind `Connect`, `Tls` or `ReadStall` | yes | backoff |
-| `Connect`, `Tls` or `Protocol`, when an I/O error or an early close is the cause | yes | backoff |
+| `Connect`, `Tls` or `Protocol`, when an I/O error, an early close or an HTTP/2 PING that was not answered ([ADR 0004](../adr/0004-http2-flow-control.md)) is the cause | yes | backoff |
 | `429` or `503` | yes | `Retry-After`, then backoff |
 | `Connect`, `Tls` or `Protocol` for another reason: an unusable URI or proxy, a refused tunnel, an untrusted certificate, a malformed response | no | |
 | `Timeout(Total)`, `ProxyAuthRequired`, `Body`, `Redirect`, `Decode`, `Cancelled` | no | |
