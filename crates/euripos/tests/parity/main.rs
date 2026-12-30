@@ -17,10 +17,6 @@ enum Protocol {
     Http2,
 }
 
-// `headers` runs over HTTP/1.1 alone so far.
-mod headers;
-use http1::server;
-
 #[path = "."]
 mod http1 {
     const PROTOCOL: crate::Protocol = crate::Protocol::Http1;
@@ -29,10 +25,11 @@ mod http1 {
     mod cookies;
     mod decompress;
     mod form;
+    mod headers;
     mod json;
     mod multipart;
     mod redirect;
-    pub(crate) mod server;
+    mod server;
 }
 
 #[path = "."]
@@ -43,6 +40,7 @@ mod http2 {
     mod cookies;
     mod decompress;
     mod form;
+    mod headers;
     mod json;
     mod multipart;
     mod redirect;

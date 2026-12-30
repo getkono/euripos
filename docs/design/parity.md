@@ -6,7 +6,7 @@ Proxy authentication, the last item of #8, needed a proxy path to authenticate o
 
 Every feature here is in the public API on every platform and in every feature set: `cfg(feature)` on a public item is the same violation as `cfg(target_os)` (CONTRIBUTING.md, "Feature flags"), and `mise run api:cfg` renders each feature set to prove it. A Cargo feature therefore only ever adds behaviour behind an API that is always there.
 
-`tests/parity` runs each feature's tests twice, over HTTP/1.1 on TCP and over HTTP/2 on TLS, so what a section says under "Validated by" holds for both unless it names one. The exception is `tests/parity/headers.rs`, which runs over HTTP/1.1 only.
+`tests/parity` runs each feature's tests twice, over HTTP/1.1 on TCP and over HTTP/2 on TLS, so what a section says under "Validated by" holds for both unless it names one.
 
 ## Streaming bodies
 
